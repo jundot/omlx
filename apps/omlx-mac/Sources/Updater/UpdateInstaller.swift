@@ -1,13 +1,8 @@
 // Crash-safe bundle installer used by the in-app updater.
-//
-// The main app registers its own executable as a one-shot launchd job before
-// terminating. The worker mode waits for the app process to exit, atomically
-// exchanges the live and staged bundles, and relaunches the live path. launchd
-// gives the worker its own job and process coalition, so app teardown cannot
-// reap it as a process-scoped child.
 
 import Darwin
 import Foundation
+import os
 
 enum UpdateInstaller {
     static let workerModeArgument = "--omlx-update-worker"
@@ -26,7 +21,7 @@ enum UpdateInstaller {
         case invalidBundlePaths(String)
         case parentExitTimedOut(pid_t)
         case atomicSwapFailed(Int32, String)
-        case launchAgentFailed(String)
+        case workerLaunchFailed(String)
         case relaunchFailed(String)
 
         var errorDescription: String? {
@@ -41,15 +36,15 @@ enum UpdateInstaller {
                 return "Timed out waiting for oMLX process \(pid) to exit"
             case .atomicSwapFailed(let code, let message):
                 return "Atomic app swap failed with errno \(code): \(message)"
-            case .launchAgentFailed(let message):
-                return "Could not start the updater launch agent: \(message)"
+            case .workerLaunchFailed(let message):
+                return "Could not start the updater worker: \(message)"
             case .relaunchFailed(let message):
                 return "Could not relaunch oMLX: \(message)"
             }
         }
     }
 
-    private struct ProcessResult {
+    struct ProcessResult {
         let status: Int32
         let stdout: String
         let stderr: String
@@ -78,79 +73,24 @@ enum UpdateInstaller {
         return request
     }
 
-    /// Registers a non-keepalive LaunchAgent. Unlike `launchctl submit`, a
-    /// plist with `KeepAlive = false` runs exactly once even when the worker
-    /// exits before launchd's ten-second minimum-runtime threshold.
-    static func submitWorker(
-        parentPID: pid_t,
-        liveApp: URL,
-        stagedApp: URL,
-        executable: URL,
-        jobsDirectory: URL
-    ) throws {
+    // macOS: loginwindow ends the launchd jobs and processes attributed to a quit app about 3 s after it exits, so the worker starts through LaunchServices.
+    static func startWorker(parentPID: pid_t, liveApp: URL, stagedApp: URL) throws {
         let liveApp = liveApp.standardizedFileURL
         let stagedApp = stagedApp.standardizedFileURL
         try validateBundlePaths(liveApp: liveApp, stagedApp: stagedApp)
 
-        let fileManager = FileManager.default
-        try fileManager.createDirectory(
-            at: jobsDirectory,
-            withIntermediateDirectories: true
+        let result = try runProcess(
+            "/usr/bin/open",
+            arguments: [
+                "-n", "-g", liveApp.path, "--args",
+                workerModeArgument, String(parentPID), liveApp.path, stagedApp.path,
+            ]
         )
-
-        let identifier = UUID().uuidString.lowercased()
-        let label = "app.omlx.updater.\(identifier)"
-        let plistURL = jobsDirectory.appendingPathComponent("\(label).plist")
-        let plist = launchAgentPropertyList(
-            label: label,
-            executable: executable,
-            parentPID: parentPID,
-            liveApp: liveApp,
-            stagedApp: stagedApp
-        )
-        let data = try PropertyListSerialization.data(
-            fromPropertyList: plist,
-            format: .xml,
-            options: 0
-        )
-        try data.write(to: plistURL, options: .atomic)
-
-        do {
-            let result = try runProcess(
-                "/bin/launchctl",
-                arguments: ["bootstrap", launchDomain, plistURL.path]
+        guard result.status == 0 else {
+            throw InstallerError.workerLaunchFailed(
+                result.stderr.isEmpty ? result.stdout : result.stderr
             )
-            guard result.status == 0 else {
-                throw InstallerError.launchAgentFailed(
-                    result.stderr.isEmpty ? result.stdout : result.stderr
-                )
-            }
-        } catch {
-            try? fileManager.removeItem(at: plistURL)
-            throw error
         }
-    }
-
-    static func launchAgentPropertyList(
-        label: String,
-        executable: URL,
-        parentPID: pid_t,
-        liveApp: URL,
-        stagedApp: URL
-    ) -> [String: Any] {
-        [
-            "Label": label,
-            "ProgramArguments": [
-                executable.path,
-                workerModeArgument,
-                String(parentPID),
-                liveApp.path,
-                stagedApp.path,
-            ],
-            "RunAtLoad": true,
-            "KeepAlive": false,
-            "ProcessType": "Background",
-        ]
     }
 
     /// Removes inactive jobs from earlier updater runs. This is called only
@@ -190,11 +130,14 @@ enum UpdateInstaller {
     }
 
     static func runWorker(_ request: WorkerRequest) -> Int32 {
+        guard waitForProcessExit(request.parentPID, timeout: 60) else {
+            NSLog(
+                "oMLX updater: %@",
+                InstallerError.parentExitTimedOut(request.parentPID).localizedDescription
+            )
+            return EXIT_FAILURE
+        }
         do {
-            guard waitForProcessExit(request.parentPID, timeout: 60) else {
-                throw InstallerError.parentExitTimedOut(request.parentPID)
-            }
-
             try atomicSwap(
                 liveApp: request.liveApp,
                 stagedApp: request.stagedApp
@@ -286,8 +229,9 @@ enum UpdateInstaller {
         )
     }
 
+    // macOS: a plain `open` only activates a running instance of the bundle, and the worker is one.
     private static func relaunch(_ app: URL) throws {
-        let result = try runProcess("/usr/bin/open", arguments: [app.path])
+        let result = try runProcess("/usr/bin/open", arguments: ["-n", app.path])
         guard result.status == 0 else {
             throw InstallerError.relaunchFailed(
                 result.stderr.isEmpty ? result.stdout : result.stderr
@@ -295,7 +239,7 @@ enum UpdateInstaller {
         }
     }
 
-    private static func runProcess(
+    static func runProcess(
         _ executable: String,
         arguments: [String]
     ) throws -> ProcessResult {
@@ -306,20 +250,20 @@ enum UpdateInstaller {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+        let stderrReader = DispatchGroup()
+        let stderrData = OSAllocatedUnfairLock(initialState: Data())
         try process.run()
+        DispatchQueue.global(qos: .utility).async(group: stderrReader) {
+            let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            stderrData.withLock { $0 = data }
+        }
+        let stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let stdout = String(
-            data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        ) ?? ""
-        let stderr = String(
-            data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        ) ?? ""
+        stderrReader.wait()
         return ProcessResult(
             status: process.terminationStatus,
-            stdout: stdout,
-            stderr: stderr
+            stdout: String(data: stdout, encoding: .utf8) ?? "",
+            stderr: stderrData.withLock { String(data: $0, encoding: .utf8) ?? "" }
         )
     }
 }

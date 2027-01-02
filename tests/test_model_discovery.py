@@ -165,6 +165,27 @@ class TestDetectModelType:
 
         assert detect_model_type(tmp_path) == "llm"
 
+    def test_detect_kimi_k31_with_a_vision_tower_as_llm(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "kimi_k31", "vision_config": {"depth": 28}})
+        )
+
+        assert detect_model_type(tmp_path) == "llm"
+
+    def test_detect_nemotron_parse_vlm_without_vision_config(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "nemotron_parse_v3_5",
+                    "architectures": ["RadioMBartPrefixForCausalLM"],
+                    "encoder": {"hidden_size": 1152},
+                    "decoder": {"hidden_size": 1024},
+                }
+            )
+        )
+
+        assert detect_model_type(tmp_path) == "vlm"
+
     def test_detect_embedding_model_by_type(self, tmp_path):
         """Test detection of embedding model by model_type."""
         config = {
@@ -379,7 +400,13 @@ class TestDetectModelType:
 
     @pytest.mark.parametrize(
         "model_type,architecture",
-        [("cohere2_moe", "Cohere2MoeForCausalLM"), ("flint", "FlintForCausalLM")],
+        [
+            ("cohere2_moe", "Cohere2MoeForCausalLM"),
+            ("kolibri1", "Kolibri1ForCausalLM"),
+            ("minicpm5_moe", "MiniCPM5MoEForCausalLM"),
+            ("flint", "FlintForCausalLM"),
+            ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
+        ],
     )
     def test_detect_native_text_model_as_vlm(self, tmp_path, model_type, architecture):
         """Text-only families implemented by mlx-vlm route to the VLM engine."""
@@ -641,6 +668,40 @@ class TestDetectModelType:
         assert detect_model_type(model_dir) == "decision"
         assert decision_kind(model_dir) == "d3"
 
+    def test_detect_pplx_by_joint_config(self, tmp_path):
+        config = {
+            "model_type": "qwen3_5",
+            "architectures": ["Qwen3_5Model"],
+            "vision_config": {"depth": 12, "hidden_size": 768},
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        (tmp_path / "decision_config.json").write_text(
+            json.dumps({"format_version": 2})
+        )
+        (tmp_path / "joint_config.json").write_text(json.dumps({"version": 4}))
+        assert detect_model_type(tmp_path) == "vlm"
+        assert not _is_unsupported_model(tmp_path)
+
+        header = b'{"__metadata__":{"format":"pt"}}'
+        (tmp_path / "model.safetensors").write_bytes(
+            len(header).to_bytes(8, "little") + header
+        )
+        joint = {"version": 4, "readout_offset": 0}
+        (tmp_path / "joint_config.json").write_text(json.dumps(joint))
+        assert detect_model_type(tmp_path) == "decision"
+        assert decision_kind(tmp_path) == "pplx"
+        assert not _is_unsupported_model(tmp_path)
+        assert _is_hf_cache_mlx_compatible(tmp_path, "perplexity-ai/decider")
+
+        moe = {**config, "model_type": "qwen3_5_moe"}
+        for joint_version, model_config in ((3, config), (4, moe)):
+            (tmp_path / "config.json").write_text(json.dumps(model_config))
+            (tmp_path / "joint_config.json").write_text(
+                json.dumps({**joint, "version": joint_version})
+            )
+            assert decision_kind(tmp_path) is None
+            assert _is_unsupported_model(tmp_path)
+
     def test_detect_d1_by_d1model_on_lfm3_config(self, tmp_path):
         """LiquidAI d1 shares lfm3_vl / lfm3_omni configs with the LFM3 chat models."""
         vision = {"hidden_size": 1024, "num_hidden_layers": 14}
@@ -673,6 +734,52 @@ class TestDetectModelType:
         for path in (d1_vl, d1_omni):
             assert detect_model_type(path) == "decision"
             assert decision_kind(path) == "d1"
+
+    def test_detect_hindsight_by_decision_json(self, tmp_path):
+        config = {"model_type": "qwen3_5_text", "architectures": ["Qwen3_5ForCausalLM"]}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        typed = {"codes": "pairs", "plain_text": True}
+        settings = {"prompt_version": 2, "typed": typed}
+        (tmp_path / "decision.json").write_text("[]")
+        assert detect_model_type(tmp_path) == "llm"
+        for other in ({"prompt_version": 3}, {"typed": {"codes": "letters"}}):
+            (tmp_path / "decision.json").write_text(json.dumps({**settings, **other}))
+            assert decision_kind(tmp_path) is None
+
+        (tmp_path / "decision.json").write_text(json.dumps(settings))
+        assert detect_model_type(tmp_path) == "decision"
+        assert decision_kind(tmp_path) == "hindsight"
+
+    def test_detect_nemotron_decision_by_config_and_sidecars(self, tmp_path):
+        model_dir = tmp_path / "nemotron-decision"
+        model_dir.mkdir()
+        config = {
+            "model_type": "ministral3",
+            "architectures": ["NemotronForDecision"],
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        assert decision_kind(model_dir) is None
+        assert detect_model_type(model_dir) != "decision"
+
+        (model_dir / "decision.json").write_text(
+            json.dumps({"readout_token_id": 100, "noul_options": ["false", "true"]})
+        )
+        assert decision_kind(model_dir) is None
+
+        (model_dir / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert detect_model_type(model_dir) == "decision"
+        assert decision_kind(model_dir) == "nemotron"
+
+        plain_dir = tmp_path / "ministral3-chat"
+        plain_dir.mkdir()
+        (plain_dir / "config.json").write_text(
+            json.dumps(
+                {"model_type": "ministral3", "architectures": ["Ministral3ForCausalLM"]}
+            )
+        )
+        (plain_dir / "decision.json").write_text("{}")
+        (plain_dir / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert decision_kind(plain_dir) is None
 
     def test_detect_openjev_by_helper_or_directory_name(self, tmp_path):
         config = {
@@ -961,6 +1068,28 @@ class TestEstimateModelSize:
         size = estimate_model_size(tmp_path)
         # 3000 bytes + 5% overhead
         assert size == int(3000 * 1.05)
+
+    @pytest.mark.parametrize(
+        "files,expected_bytes",
+        [
+            (
+                {
+                    "consolidated.safetensors": 10_000,
+                    "model-00001-of-00002.safetensors": 1_000,
+                    "model-00002-of-00002.safetensors": 2_000,
+                },
+                3_000,
+            ),
+            ({"consolidated.safetensors": 5_000}, 5_000),
+        ],
+    )
+    def test_estimate_ignores_only_duplicate_consolidated_safetensors(
+        self, tmp_path, files, expected_bytes
+    ):
+        for name, size in files.items():
+            (tmp_path / name).write_bytes(b"0" * size)
+
+        assert estimate_model_size(tmp_path) == int(expected_bytes * 1.05)
 
     def test_estimate_from_single_safetensors(self, tmp_path):
         """Test size estimation from single safetensors file."""
@@ -1614,7 +1743,7 @@ class TestAdapterDetection:
         assert _is_adapter_dir(tmp_path) is False
 
     def test_discover_skips_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapter directories."""
+        """discover_models collects LoRA adapters apart from the models."""
         # Normal model
         model_dir = tmp_path / "llama-3b"
         model_dir.mkdir()
@@ -1628,12 +1757,14 @@ class TestAdapterDetection:
         (adapter_dir / "adapter_config.json").write_text("{}")
         (adapter_dir / "adapters.safetensors").write_bytes(b"0" * 100)
 
-        models = discover_models(tmp_path)
+        adapters = {}
+        models = discover_models(tmp_path, adapters=adapters)
         assert "llama-3b" in models
         assert "my-lora" not in models
+        assert adapters == {"my-lora": str(adapter_dir)}
 
     def test_discover_skips_nested_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapters in org folders."""
+        """discover_models collects LoRA adapters in org folders too."""
         org_dir = tmp_path / "my-org"
         org_dir.mkdir()
 
@@ -1649,9 +1780,11 @@ class TestAdapterDetection:
         (adapter_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}))
         (adapter_dir / "adapter_config.json").write_text("{}")
 
-        models = discover_models(tmp_path)
+        adapters = {}
+        models = discover_models(tmp_path, adapters=adapters)
         assert "llama-3b" in models
         assert "my-lora" not in models
+        assert adapters == {"my-lora": str(adapter_dir)}
 
 
 class TestDiscoveredModel:
@@ -1756,6 +1889,21 @@ class TestReadModelContextLength:
         (tmp_path / "config.json").write_text("{not valid json")
         assert _read_model_context_length(tmp_path) is None
 
+    def test_nemotron_context_length_capped_by_decision_json(self, tmp_path):
+        self._write(
+            tmp_path,
+            config={
+                "model_type": "ministral3",
+                "architectures": ["NemotronForDecision"],
+                "max_position_embeddings": 262144,
+            },
+        )
+        (tmp_path / "decision.json").write_text(
+            json.dumps({"max_input_tokens": 131072})
+        )
+        (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert _read_model_context_length(tmp_path) == 131072
+
 
 class TestTwoLevelDiscovery:
     """Tests for two-level model discovery."""
@@ -1836,6 +1984,7 @@ class TestTwoLevelDiscovery:
         assert models["llama-3b"].model_path == str(
             tmp_path / "mlx-community" / "llama-3b"
         )
+        assert models["llama-3b"].source_repo_id == "mlx-community/llama-3b"
 
 
 class TestDiscoverModelsFromDirs:
@@ -2345,6 +2494,102 @@ class TestHfCacheDiscovery:
             discovered
         )
 
+    @pytest.mark.parametrize(
+        "org, name, config, discovered",
+        [
+            (
+                "thinkingmachines",
+                "Inkling-2-Mini",
+                {
+                    "model_type": "inkling2_loop",
+                    "quantization_config": {"quant_method": "modelopt"},
+                },
+                True,
+            ),
+            (
+                "baidu",
+                "ERNIE-5.5-Flash-Preview",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                True,
+            ),
+            (
+                "acme",
+                "ERNIE-5.5-Channel-FP8",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [1, 128],
+                    },
+                },
+                False,
+            ),
+            (
+                "tencent",
+                "Hy4.1-flash-INT4",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "mixed-precision",
+                    },
+                },
+                True,
+            ),
+            (
+                "tencent",
+                "Hy4-FP8",
+                {
+                    "model_type": "hy_v4_vl",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "float-quantized",
+                    },
+                },
+                True,
+            ),
+            ("tencent", "Hy4.1-flash", {"model_type": "hy_v4_flash"}, True),
+            (
+                "acme",
+                "Hy4.1-flash-W4A16",
+                {
+                    "model_type": "hy_v4_flash",
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "format": "pack-quantized",
+                    },
+                },
+                False,
+            ),
+            (
+                "deepseek-ai",
+                "DeepSeek-V4-Flash-DSpark",
+                {
+                    "model_type": "deepseek_v4",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                False,
+            ),
+        ],
+    )
+    def test_hf_cache_repackable_release_needs_no_mlx_metadata(
+        self, tmp_path, org, name, config, discovered
+    ):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, org, name)
+        (snapshot / "config.json").write_text(json.dumps(config))
+        (snapshot / "model.safetensors").write_bytes(b"0" * 64)
+
+        assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
+
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""
         np = pytest.importorskip("numpy")
@@ -2489,10 +2734,65 @@ class TestTextOnlySizeEstimation:
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         assert _vision_weight_bytes(tmp_path) == 51200 + 5120
 
+    @pytest.mark.parametrize(
+        "family,expected",
+        [("muse_glimmer", 120), ("muse_spark", 28), ("mistral_large5", 28)],
+    )
+    def test_glimmer_vision_prefixes_are_scoped(self, tmp_path, family, expected):
+        model = tmp_path / family
+        model.mkdir()
+        (model / "config.json").write_text(
+            json.dumps({"model_type": family, "vision_config": {"hidden_size": 64}})
+        )
+        _write_safetensors(
+            model / "model.safetensors",
+            {
+                "vision_tower.patch.w": ("F16", [10]),
+                "model.vision_adapter.fc1.weight": ("F16", [20]),
+                "vision_projection.weight": ("F16", [30]),
+                "multi_modal_projector.weight": ("F16", [4]),
+                "language_model.model.embed_tokens.weight": ("F16", [100]),
+            },
+        )
+        entry = discover_models(tmp_path)[family]
+        assert entry.estimated_size - entry.text_only_size == int(expected * 1.05)
+        assert _vision_weight_bytes(model) == 28
+
+    @pytest.mark.parametrize("text_only", [True, False])
+    def test_glimmer_text_only_export_uses_vlm_engine(self, tmp_path, text_only):
+        """A text-only export is an LLM entry served by the VLM engine."""
+        model = tmp_path / "muse_glimmer"
+        model.mkdir()
+        config = {
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": {"hidden_size": 64},
+        }
+        if not text_only:
+            config["vision_config"] = {"hidden_size": 64}
+        (model / "config.json").write_text(json.dumps(config))
+        _write_safetensors(
+            model / "model.safetensors",
+            {"model.embed_tokens.weight": ("F16", [100])},
+        )
+        entry = discover_models(tmp_path)["muse_glimmer"]
+        assert entry.engine_type == "vlm"
+        assert entry.model_type == ("llm" if text_only else "vlm")
+
     def test_text_only_estimate_subtracts_vision(self, tmp_path):
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         full = estimate_model_size(tmp_path)
         text_only = estimate_text_only_model_size(tmp_path)
+        assert text_only == full - int((51200 + 5120) * 1.05)
+        assert 0 < text_only < full
+
+    def test_text_only_estimate_ignores_consolidated_duplicate(self, tmp_path):
+        _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
+        _write_safetensors(tmp_path / "consolidated.safetensors", self._TENSORS)
+
+        full = estimate_model_size(tmp_path)
+        text_only = estimate_text_only_model_size(tmp_path)
+
         assert text_only == full - int((51200 + 5120) * 1.05)
         assert 0 < text_only < full
 
@@ -2687,6 +2987,30 @@ class TestGgufDiscovery:
 
         assert sorted(models) == ["Q-UD-Q4_K_XL", "Tiny-4bit"]
 
+    def test_split_variant_projector_inside_the_variant_folder(
+        self, tmp_path, write_gguf
+    ):
+        org = tmp_path / "models" / "unsloth"
+        for variant in ("Q8_0", "UD-Q4_K_XL"):
+            for part in (1, 2):
+                write_gguf(
+                    org / variant / f"Q-{variant}-{part:05d}-of-00002.gguf",
+                    QWEN_GGUF,
+                )
+            write_gguf(org / variant / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+        write_gguf(org / "Text-Q4_K_M.gguf", QWEN_GGUF)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+
+        assert {
+            model_id: [path.resolve() for path in Path(info.model_path).glob("mmproj*")]
+            for model_id, info in models.items()
+        } == {
+            "Q-Q8_0": [(org / "Q8_0" / "mmproj-BF16.gguf").resolve()],
+            "Q-UD-Q4_K_XL": [(org / "UD-Q4_K_XL" / "mmproj-BF16.gguf").resolve()],
+            "Text-Q4_K_M": [],
+        }
+
     def test_gguf_folder_lists_one_model_per_gguf(self, tmp_path, write_gguf):
         models_dir = tmp_path / "models"
         repo = models_dir / "unsloth" / "Q-GGUF"
@@ -2713,6 +3037,7 @@ class TestGgufDiscovery:
             "qwen3_5",
         )
         assert model.source_path == str(repo / "Q-UD-Q4_K_M.gguf")
+        assert model.source_repo_id == "unsloth/Q-GGUF"
         name = model_display_name(
             model.model_id,
             model.model_path,

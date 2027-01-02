@@ -17,9 +17,18 @@ longer crash ``GenerationBatch._step``. oMLX still pins:
 
 from __future__ import annotations
 
-import pytest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import mlx.core as mx
+import numpy as np
+import pytest
+from mlx_lm.generate import GenerationBatch, StopSequences
+
+import omlx.scheduler as scheduler
+from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.exceptions import CACHE_CORRUPTION_PATTERNS, is_cache_corruption_error
+from omlx.request import SamplingParams
 
 
 class TestLogitsProcessorsCallShape:
@@ -65,6 +74,9 @@ class _RecordingMatcher:
         self.accepted.append(token_id)
         return True
 
+    def rollback(self, count):
+        del self.accepted[len(self.accepted) - count :]
+
     def is_terminated(self):
         return False
 
@@ -86,7 +98,80 @@ def _bare_grammar_processor(*, pending, allowed=None, vocab_size=64):
     proc._bitmask = np.full((1, (vocab_size + 31) // 32), -1, dtype=np.int32)
     proc._terminated = False
     proc._pending = pending
+    proc._base = None
+    proc._committed = 0
+    proc._speculative = []
     return proc
+
+
+class DfaMatcher:
+    stop_token_ids = (0,)
+
+    def __init__(self, transitions, terminal=()):
+        self._transitions = transitions
+        self._terminal = terminal
+        self._path = [0]
+
+    def accept_token(self, token_id):
+        state = self._transitions.get(self._path[-1], {}).get(token_id)
+        if state is None:
+            return False
+        self._path.append(state)
+        return True
+
+    def rollback(self, count):
+        if count >= len(self._path):
+            raise ValueError("rollback beyond the accepted tokens")
+        del self._path[len(self._path) - count :]
+
+    def is_terminated(self):
+        return self._path[-1] in self._terminal
+
+    def is_completed(self):
+        return 0 in self._transitions.get(self._path[-1], {})
+
+    def fill_next_token_bitmask(self, bitmask):
+        words = bitmask.view(np.uint32)
+        words[:] = 0
+        for token_id in self._transitions.get(self._path[-1], {}):
+            words[0, token_id // 32] |= np.uint32(1 << token_id % 32)
+
+
+def _apply_bitmask(bitmask, logits, vocab_size):
+    words = np.array(bitmask).view(np.uint32)[0]
+    allowed = ((words[:, None] >> np.arange(32, dtype=np.uint32)) & 1).reshape(-1)
+    return mx.where(mx.array(allowed[:vocab_size] == 1), logits, -mx.inf)
+
+
+def dfa_processor(transitions, terminal=(), vocab_size=64):
+    proc = _bare_grammar_processor(pending=False, vocab_size=vocab_size)
+    proc._matcher = DfaMatcher(transitions, terminal)
+    proc._apply_mask = _apply_bitmask
+    return proc
+
+
+def forced_dfa(tokens):
+    return {i: {token: i + 1} for i, token in enumerate(tokens)}
+
+
+def branchy_dfa(length=12):
+    transitions = {0: {3: ("p", 1)}}
+    for i in range(1, length - 1):
+        transitions[("p", i)] = {3 + i: ("p", i + 1), 4 + i: ("f", i + 1)}
+        transitions[("f", i + 1)] = {62: ("p", i + 2)}
+    transitions[("p", length - 1)] = {2 + length: ("p", length)}
+    return transitions
+
+
+class Unreadable:
+    def __init__(self, size):
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, key):
+        raise AssertionError("token history was read")
 
 
 def _grammar_batch(logits_processors, next_tokens):
@@ -97,6 +182,10 @@ def _grammar_batch(logits_processors, next_tokens):
         model=object(),
         uids=list(range(len(logits_processors))),
         logits_processors=logits_processors,
+        _token_context=[
+            SimpleNamespace(tokens=mx.array([], dtype=mx.int32))
+            for _ in logits_processors
+        ],
         _next_tokens=next_tokens,
     )
 
@@ -124,6 +213,82 @@ class TestGrammarRowAdvance:
 
         assert proc._matcher.accepted == [7]
         assert proc.pending is False
+
+    def test_committed_history_is_not_read(self):
+        proc = _bare_grammar_processor(pending=True)
+        batch = _grammar_batch([[proc]], mx.array([7], dtype=mx.uint32))
+        batch._token_context[0].tokens = Unreadable(4)
+        proc.sync(Unreadable(4))
+
+        for expected in ([7], [7, 7]):
+            batch._token_context[0].tokens = Unreadable(4 + len(expected) - 1)
+            scheduler._omlx_advance_grammar_rows(batch)
+            proc._pending = True
+            assert proc._matcher.accepted == expected
+
+    def test_matcher_ahead_of_the_committed_history_is_rewound(self):
+        proc = _bare_grammar_processor(pending=True)
+        proc.sync(mx.array([1, 2], dtype=mx.int32))
+        proc.sync(mx.array([1, 2, 5, 6], dtype=mx.int32))
+        assert proc._matcher.accepted == [5, 6]
+
+        batch = _grammar_batch([[proc]], mx.array([7], dtype=mx.uint32))
+        batch._token_context[0].tokens = mx.array([1, 2, 5], dtype=mx.int32)
+        scheduler._omlx_advance_grammar_rows(batch)
+
+        assert proc._matcher.accepted == [5, 7]
+
+    def test_verify_rows_are_masked_from_their_own_prefix(self):
+        proc = dfa_processor({0: {10: 1}, 1: {11: 2, 12: 3}, 2: {13: 4}, 3: {14: 4}})
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        assert allowed([7]) == {10}
+        assert allowed([7, 10]) == {11, 12}
+        assert allowed([7, 10, 11]) == {13}
+        assert allowed([7, 10, 12]) == {14}
+        assert allowed([7, 10]) == {11, 12}
+
+    def test_committed_stop_token_ends_history_reads(self):
+        proc = dfa_processor({0: {10: 1}, 1: {0: 2}}, terminal=(2,))
+        proc.sync(mx.array([7], dtype=mx.int32))
+        proc.accept_token(10)
+        proc.accept_token(0)
+        assert proc._terminated
+
+        logits = mx.zeros((64,))
+        assert proc(Unreadable(9), logits) is logits
+        proc.sync(Unreadable(12))
+
+    def test_matcher_stops_at_a_token_the_grammar_rejects(self):
+        proc = dfa_processor({0: {10: 1}, 1: {11: 2}, 2: {12: 3}})
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        allowed([7])
+        assert allowed([7, 10, 99, 11]) == {11}
+        assert allowed([7, 10, 11]) == {12}
+
+    def test_speculative_stop_token_is_rolled_back(self):
+        proc = dfa_processor({0: {10: 1}, 1: {0: 2, 11: 3}}, terminal=(2,))
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        assert allowed([7]) == {10}
+        assert allowed([7, 10]) == {0, 11}
+        allowed([7, 10, 0])
+        assert proc._terminated
+        assert allowed([7, 10, 11]) == set()
+        assert not proc._terminated
 
     def test_priming_step_does_not_accept_the_prompt_token(self):
         """``GenerationBatch.__init__`` steps once with the prompt's last
@@ -232,7 +397,7 @@ class TestGrammarRowAdvance:
         ).read_text()
         realign = scheduler_src.index("    _omlx_realign_generation_batch_rows(self)")
         advance = scheduler_src.index("    _omlx_advance_grammar_rows(self)")
-        step = scheduler_src.index("return _original_generation_batch_step(self)")
+        step = scheduler_src.index("_original_generation_batch_step(self)")
         assert realign < advance < step, (
             "_omlx_advance_grammar_rows must run after the row realignment "
             "(it indexes logits_processors by row) and before the wrapped "
@@ -335,6 +500,23 @@ class TestRowRealignment:
         # Alignment restored: exactly one slot per uid.
         assert len(batch.logits_processors) == len(batch.uids)
         assert len(batch.samplers) == len(batch.uids)
+
+    def test_first_step_reads_the_scores_of_the_prefill_once(self, monkeypatch):
+        def model(tokens):
+            return "forward"
+
+        monkeypatch.setattr(
+            scheduler,
+            "_original_generation_batch_step",
+            lambda batch: batch.model(None),
+        )
+        batch = SimpleNamespace(
+            model=model, uids=[7], logits_processors=[[]], samplers=[None]
+        )
+        batch._next_tokens = None
+        scheduler._register_uid_rows(model, [7], [None], [[]], "scores")
+        steps = [scheduler._patched_generation_batch_step(batch) for _ in range(2)]
+        assert steps == ["scores", "forward"]
 
     def test_registry_is_bounded(self):
         """A missed cleanup must never grow the registry unbounded."""
@@ -796,3 +978,269 @@ class TestRegistryCleanupPaths:
             "wholesale but leaves the registry rows behind; release by model "
             "so nothing survives a reset, recovery, or shutdown. See #1823."
         )
+
+
+def test_presence_penalty_covers_every_generated_token_but_not_the_prompt():
+    prompt, output = [5, 6], [1, 1, 2] + [3] * 300
+    built = scheduler.Scheduler(MagicMock(), MagicMock(), scheduler.SchedulerConfig())
+    _, processors = built._build_sampler_and_processors(
+        SamplingParams(presence_penalty=0.5), SimpleNamespace(prompt_token_ids=prompt)
+    )
+
+    def lowered(history):
+        logits = mx.full((1, 8), 20.0, dtype=mx.bfloat16)
+        for processor in processors:
+            logits = processor(mx.array(history), logits)
+        return (20.0 - logits.astype(mx.float32)).tolist()
+
+    assert lowered(prompt) == [[0.0] * 8]
+    assert lowered(prompt + output) == [[0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]]
+
+
+class _RowScriptCache:
+    def __init__(self, row_ids: list[int]):
+        self.row_ids = list(row_ids)
+
+    def filter(self, keep: list[int]) -> None:
+        self.row_ids = [self.row_ids[idx] for idx in keep]
+
+    def extend(self, other: _RowScriptCache) -> None:
+        self.row_ids.extend(other.row_ids)
+
+    def extract(self, idx: int) -> _RowScriptCache:
+        return _RowScriptCache([self.row_ids[idx]])
+
+
+class _ScriptedLogitsModel:
+    def __init__(
+        self,
+        scripts: dict[int, list[int]],
+        *,
+        default_token: int = 10,
+        vocab_size: int = 32,
+    ):
+        self._scripts = {k: list(v) for k, v in scripts.items()}
+        self._cursors = {k: 0 for k in scripts}
+        self._default_token = default_token
+        self._vocab_size = vocab_size
+
+    def __call__(self, inputs: mx.array, cache=None) -> mx.array:
+        row_ids = cache[0].row_ids if cache else list(range(inputs.shape[0]))
+        rows = []
+        for row_id in row_ids:
+            seq = self._scripts.get(row_id, [])
+            pos = self._cursors.get(row_id, 0)
+            target = seq[pos] if pos < len(seq) else self._default_token
+            self._cursors[row_id] = pos + 1
+            row = np.zeros(self._vocab_size, dtype=np.float32)
+            row[target] = 10.0
+            rows.append(row)
+        return mx.array(np.stack(rows)[:, None, :])
+
+
+class _RecordingBudgetProcessor(ThinkingBudgetProcessor):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gpu_calls = 0
+        self.host_calls = 0
+
+    def __call__(self, tokens, logits):
+        if isinstance(tokens, mx.array):
+            self.gpu_calls += 1
+        else:
+            self.host_calls += 1
+        return super().__call__(tokens, logits)
+
+
+def _greedy(logprobs: mx.array) -> mx.array:
+    return mx.argmax(logprobs, axis=-1)
+
+
+def _make_generation_batch(
+    model,
+    uids: list[int],
+    prompts: list[list[int]],
+    logits_processors: list[list],
+    max_tokens: list[int],
+) -> GenerationBatch:
+    return GenerationBatch(
+        model=model,
+        uids=list(uids),
+        inputs=mx.array([p[-1] for p in prompts], dtype=mx.uint32),
+        prompt_cache=[_RowScriptCache(uids)],
+        tokens=[list(p[:-1]) for p in prompts],
+        samplers=[None] * len(uids),
+        fallback_sampler=_greedy,
+        logits_processors=logits_processors,
+        stop_sequences=[StopSequences(None) for _ in uids],
+        max_tokens=list(max_tokens),
+    )
+
+
+class TestInertThinkingBudgetDeferral:
+    THINK_START_ID = 1
+    THINK_END_ID = 2
+
+    def test_inert_to_active_transition_enforces_budget_and_context_parity(self):
+        model = _ScriptedLogitsModel({1: [10] * 12})
+        proc = _RecordingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=4,
+            think_start_token_ids=[self.THINK_START_ID],
+            start_in_thinking=True,
+        )
+        batch = _make_generation_batch(
+            model,
+            uids=[1],
+            prompts=[[5, 6, 7, self.THINK_START_ID]],
+            logits_processors=[[proc]],
+            max_tokens=[12],
+        )
+        assert proc.gpu_calls == 0
+        assert proc.host_calls == 1
+        assert batch._token_context[0].tokens.tolist() == batch.tokens[0]
+
+        emitted = []
+        gpu_calls_per_step = []
+        for _ in range(6):
+            before = proc.gpu_calls
+            resps = batch.next()
+            emitted.append(resps[0].token)
+            gpu_calls_per_step.append(proc.gpu_calls - before)
+            assert batch._token_context[0].tokens.tolist() == batch.tokens[0]
+
+        assert emitted == [10, 10, 10, self.THINK_END_ID, 10, 10]
+        assert gpu_calls_per_step == [0, 0, 1, 1, 0, 0]
+        assert proc._done
+
+    def test_mixed_rows_filter_and_extend_preserve_alignment(self):
+        model = _ScriptedLogitsModel({1: [10] * 10, 2: [11] * 10, 3: [12] * 10})
+        other_calls = []
+
+        def active_proc(tokens, logits):
+            other_calls.append(len(tokens))
+            return logits
+
+        proc1 = _RecordingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=10,
+            think_start_token_ids=[self.THINK_START_ID],
+        )
+        proc2 = _RecordingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=4,
+            think_start_token_ids=[self.THINK_START_ID],
+        )
+        batch = _make_generation_batch(
+            model,
+            uids=[1, 2],
+            prompts=[[5, 6, self.THINK_START_ID], [7, 8, 9, self.THINK_START_ID]],
+            logits_processors=[[active_proc, proc1], [proc2]],
+            max_tokens=[2, 8],
+        )
+        assert [c.tokens.tolist() for c in batch._token_context] == batch.tokens
+        assert proc1.gpu_calls == 0
+        assert proc2.gpu_calls == 0
+
+        emitted: dict[int, list[int]] = {1: [], 2: [], 3: []}
+        for r in batch.next():
+            emitted[r.uid].append(r.token)
+        assert [c.tokens.tolist() for c in batch._token_context] == batch.tokens
+
+        proc3 = _RecordingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=3,
+            think_start_token_ids=[self.THINK_START_ID],
+        )
+        extra = _make_generation_batch(
+            model,
+            uids=[3],
+            prompts=[[20, self.THINK_START_ID]],
+            logits_processors=[[proc3]],
+            max_tokens=[6],
+        )
+        batch.extend(extra)
+        assert [c.tokens.tolist() for c in batch._token_context] == batch.tokens
+
+        for r in batch.next():
+            emitted[r.uid].append(r.token)
+        assert sorted(batch.uids) == [2, 3]
+        assert [c.tokens.tolist() for c in batch._token_context] == batch.tokens
+
+        for _ in range(4):
+            for r in batch.next():
+                emitted[r.uid].append(r.token)
+            assert [c.tokens.tolist() for c in batch._token_context] == batch.tokens
+
+        assert emitted[1] == [10, 10]
+        assert emitted[2] == [11, 11, 11, self.THINK_END_ID, 11, 11]
+        assert emitted[3] == [12, 12, self.THINK_END_ID, 12, 12]
+        assert other_calls == [3, 4, 5]
+        assert proc1.gpu_calls == 0
+        assert proc2._done
+        assert proc3._done
+
+    def test_first_sent_preappended_tokens_preserves_natural_close(self):
+        model = _ScriptedLogitsModel({1: [10, self.THINK_END_ID, 11, 12, 13, 14]})
+        proc = _RecordingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=4,
+            think_start_token_ids=[self.THINK_START_ID],
+            start_in_thinking=True,
+        )
+        batch = _make_generation_batch(
+            model,
+            uids=[1],
+            prompts=[[5, 6, 7, self.THINK_START_ID]],
+            logits_processors=[[proc]],
+            max_tokens=[12],
+        )
+        first_token = int(batch._next_tokens[0].item())
+        batch.tokens[0].append(first_token)
+        batch._num_tokens[0] += 1
+        emitted = [first_token]
+
+        pre_len = len(batch.tokens[0])
+        batch._step()
+        del batch.tokens[0][pre_len:]
+        assert batch._token_context[0].tokens.tolist() == batch.tokens[0]
+
+        for _ in range(4):
+            resps = batch.next()
+            emitted.append(resps[0].token)
+            assert batch._token_context[0].tokens.tolist() == batch.tokens[0]
+
+        assert emitted == [10, self.THINK_END_ID, 11, 12, 13]
+        assert proc._done
+        assert proc._thinking_tokens == 2
+        assert proc.gpu_calls == 0
+
+    def test_prefill_prompt_logits_first_step_defers_inert_processor(self):
+        model = _ScriptedLogitsModel({1: [10] * 8})
+        proc = _RecordingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=4,
+            think_start_token_ids=[self.THINK_START_ID],
+            start_in_thinking=True,
+        )
+        first_row = np.zeros((1, 1, 32), dtype=np.float32)
+        first_row[0, 0, 9] = 10.0
+        scheduler._register_uid_rows(
+            model, [1], [None], [[proc]], mx.array(first_row)
+        )
+        try:
+            batch = _make_generation_batch(
+                model,
+                uids=[1],
+                prompts=[[5, 6, 7, self.THINK_START_ID]],
+                logits_processors=[[proc]],
+                max_tokens=[8],
+            )
+            assert model._cursors[1] == 0
+            assert proc.gpu_calls == 0
+            assert proc.host_calls == 1
+            emitted = [batch.next()[0].token for _ in range(5)]
+            assert emitted == [9, 10, 10, self.THINK_END_ID, 10]
+            assert proc._done
+        finally:
+            scheduler._unregister_uid_row(model, 1)

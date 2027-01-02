@@ -7,13 +7,19 @@ from pathlib import Path
 
 import pytest
 
+from omlx.exceptions import InvalidRequestError
 from omlx.model_profiles import filter_profile_fields, rename_legacy_fields
 from omlx.model_settings import (
+    PROFILES_VERSION,
     SETTINGS_VERSION,
     ModelSettings,
     ModelSettingsManager,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
+    lora_adapter_conflict,
+    merge_chat_template_request_kwargs,
+    resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
 )
@@ -428,7 +434,11 @@ class TestModelSettingsManager:
             settings_file.write_text("{not json")
             manager = ModelSettingsManager(Path(tmpdir))
 
-            assert manager.add_initial_settings({"new": {"top_k": 20}}) == []
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+
+            assert result.added == []
+            assert result.pending == ["new"]
+            assert result.error
             assert settings_file.read_text() == "{not json"
 
     def test_initial_settings_keep_records_on_disk(self):
@@ -441,15 +451,31 @@ class TestModelSettingsManager:
             )
             manager = ModelSettingsManager(Path(tmpdir))
 
-            added = manager.add_initial_settings(
+            result = manager.add_initial_settings(
                 {"old": {"top_k": 1}, "broken": {"top_k": 1}, "new": {"top_k": 20}}
             )
 
-            assert added == ["new"]
+            assert result.added == ["new"]
+            assert result.pending == []
+            assert result.error is None
             models = json.loads(settings_file.read_text())["models"]
             assert models["old"] == old
             assert models["broken"] == broken
             assert models["new"]["top_k"] == 20
+
+    @pytest.mark.parametrize("mode", [0o000, 0o555])
+    def test_initial_settings_blocked_directory_reports_pending(self, tmp_path, mode):
+        manager = ModelSettingsManager(tmp_path)
+        tmp_path.chmod(mode)
+        try:
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+        finally:
+            tmp_path.chmod(0o755)
+
+        assert result.added == []
+        assert result.pending == ["new"]
+        assert "Permission denied" in result.error
+        assert not manager.has_settings("new")
 
     def test_set_settings(self):
         """Test setting and saving settings."""
@@ -559,6 +585,26 @@ class TestModelSettingsManager:
             assert manager.get_settings("model-1").is_default is False
             assert manager.get_settings("model-2").is_default is True
 
+    def test_failed_save_preserves_settings_and_default(self, tmp_path, monkeypatch):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("first", ModelSettings(is_default=True))
+        manager.set_settings("second", ModelSettings(temperature=0.3))
+        before = manager.get_all_settings()
+
+        def fail_write(data):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_write_settings_file", fail_write)
+            with pytest.raises(OSError, match="disk full"):
+                manager.set_settings("second", ModelSettings(is_default=True))
+
+        assert manager.get_all_settings() == before
+        manager.set_settings("third", ModelSettings())
+        restored = ModelSettingsManager(tmp_path)
+        assert restored.get_default_model_id() == "first"
+        assert restored.get_settings("second") == before["second"]
+
     def test_multiple_pinned(self):
         """Test multiple models can be pinned."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -639,6 +685,24 @@ class TestModelSettingsManager:
             assert loaded.forced_ct_kwargs == ["enable_thinking"]
             assert loaded.chat_template_kwargs == {"enable_thinking": False}
 
+    def test_get_settings_does_not_share_mutable_fields(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "test-model",
+            ModelSettings(
+                chat_template_kwargs={"nested": {"flag": True}},
+                forced_ct_kwargs=["enable_thinking"],
+            ),
+        )
+
+        returned = manager.get_settings("test-model")
+        returned.chat_template_kwargs["nested"]["flag"] = False
+        returned.forced_ct_kwargs.append("other")
+
+        stored = manager.get_settings("test-model")
+        assert stored.chat_template_kwargs == {"nested": {"flag": True}}
+        assert stored.forced_ct_kwargs == ["enable_thinking"]
+
     def test_model_alias_persist(self):
         """Test model_alias survives save/load cycle."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -664,6 +728,21 @@ class TestModelSettingsManager:
             manager.set_settings("test-model", settings)
             loaded = manager.get_settings("test-model")
             assert loaded.model_alias is None
+
+    def test_additional_aliases_persist_and_resolve(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ModelSettingsManager(Path(tmpdir))
+            manager.set_settings(
+                "test-model",
+                ModelSettings(model_alias="main", additional_aliases=["a", "b"]),
+            )
+
+            manager2 = ModelSettingsManager(Path(tmpdir))
+            loaded = manager2.get_settings("test-model")
+            assert loaded.additional_aliases == ["a", "b"]
+            assert manager2.get_model_id_for_alias("main") == "test-model"
+            assert manager2.get_model_id_for_alias("b") == "test-model"
+            assert manager2.get_model_id_for_alias("c") is None
 
     def test_model_type_override_persist(self):
         """Test model_type_override survives save/load cycle."""
@@ -740,6 +819,12 @@ class TestModelSettingsManager:
         assert merge_chat_template_request_kwargs(settings) == {
             "enable_thinking": True
         }
+
+    def test_merge_chat_template_request_kwargs_rejects_chat_template(self):
+        with pytest.raises(InvalidRequestError):
+            merge_chat_template_request_kwargs(
+                ModelSettings(), {"chat_template": "{{ messages }}"}
+            )
 
     def test_merge_chat_template_request_kwargs_respects_forced_keys(self):
         """Forced keys block request-level chat-template overrides."""
@@ -955,6 +1040,57 @@ def test_prefill_conflict_resolution_leaves_clean_dicts_alone():
         assert resolved is data
 
 
+def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
+    """Paths that skip the wrapped projections cannot run with an adapter; a
+    profile merged over such a base keeps the adapter and drops the others."""
+    with pytest.raises(ValueError, match="VLM MTP"):
+        ModelSettings(lora_adapter="/a", vlm_mtp_enabled=True)
+    resolved, names = resolve_lora_conflicts(
+        {
+            "lora_adapter": "/a",
+            "vlm_mtp_enabled": True,
+            "prefill_helper_node_id": "m5",
+            "max_tokens": 4,
+        }
+    )
+    assert names == ["vlm_mtp_enabled", "prefill_helper_node_id"]
+    settings = ModelSettings.from_dict(resolved)
+    assert (settings.vlm_mtp_enabled, settings.prefill_helper_node_id) == (False, None)
+    assert (settings.lora_adapter, settings.max_tokens) == ("/a", 4)
+
+    # A hand-edited file keeps the model's other settings.
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps(
+            {
+                "version": SETTINGS_VERSION,
+                "models": {"m": {"lora_adapter": "/a", "vlm_mtp_enabled": True}},
+            }
+        )
+    )
+    loaded = ModelSettingsManager(tmp_path).get_settings("m")
+    assert (loaded.lora_adapter, loaded.vlm_mtp_enabled) == ("/a", False)
+
+
+def test_lora_adapter_runs_with_dflash():
+    """DFlash verifies with the target's own wrapped projections."""
+    data = {"lora_adapter": "/a", "dflash_enabled": True}
+    assert lora_adapter_conflict(data) is None
+    assert resolve_lora_conflicts(data) == (data, [])
+    settings = ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    assert (settings.lora_adapter, settings.dflash_enabled) == ("/a", True)
+
+
+def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():
+    splash = {"lora_adapter": "/a", "external_engine": "splash"}
+    assert lora_adapter_conflict(splash) is None
+    assert resolve_lora_conflicts(splash) == (splash, [])
+
+    other = {"lora_adapter": "/a", "external_engine": "transformers"}
+    assert lora_adapter_conflict(other) == "an external engine"
+    resolved, names = resolve_lora_conflicts(other)
+    assert (resolved["external_engine"], names) == (None, ["external_engine"])
+
+
 def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):
     """The load path has to survive a settings file written by an older build
     or hand-edited: the model keeps its settings, minus the losing toggle."""
@@ -1011,6 +1147,84 @@ def test_old_a8_setting_names_still_load(tmp_path):
     assert rename_legacy_fields(both) == {"a8_prefill_enabled": False}
 
 
+@pytest.mark.parametrize(("version", "expected"), [(2, None), (SETTINGS_VERSION, 3)])
+def test_ui_default_mtp_depth_loads_as_the_model_default(tmp_path, version, expected):
+    """UIs before settings v3 saved depth 3 for "Default"; it loads unset so the
+    model's own ceiling applies, while a 3 saved since then is a real choice."""
+    depth = {"mtp_enabled": True, "mtp_adaptive_max_depth": 3}
+    models = {"m": depth, "deep": {**depth, "mtp_adaptive_max_depth": 5}}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    record = {
+        "name": "p",
+        "display_name": "P",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(depth),
+    }
+    store_version = 1 if version < SETTINGS_VERSION else 2
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps({"version": store_version, "profiles": {"m": {"p": record}}})
+    )
+    (tmp_path / "global_templates.json").write_text(
+        json.dumps({"version": store_version, "templates": {"t": record}})
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert manager.get_settings("m").mtp_adaptive_max_depth == expected
+    assert manager.get_settings("deep").mtp_adaptive_max_depth == 5
+    profile = manager.get_profile("m", "p")["settings"]
+    assert profile.get("mtp_adaptive_max_depth") == expected
+    template = manager.get_template("t")["settings"]
+    assert template.get("mtp_adaptive_max_depth") == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"), [(3, None), (SETTINGS_VERSION, False)]
+)
+def test_older_files_lose_the_dflash_values_the_ui_wrote(tmp_path, version, expected):
+    retired = {
+        "dflash_draft_quant_weight_bits": 8,
+        "dflash_draft_quant_group_size": 32,
+        "dflash_draft_window_size": 1024,
+        "dflash_block_size": 8,
+        "dflash_verify_mode": "dflash",
+    }
+    off = {"dflash_draft_quant_enabled": False, **retired}
+    models = {"m": off, "on": {"dflash_draft_quant_enabled": True}}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    record = {
+        "name": "p",
+        "display_name": "P",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(off),
+    }
+    store_version = 2 if version < SETTINGS_VERSION else PROFILES_VERSION
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps({"version": store_version, "profiles": {"m": {"p": record}}})
+    )
+    (tmp_path / "global_templates.json").write_text(
+        json.dumps({"version": store_version, "templates": {"t": record}})
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert manager.get_settings("m").dflash_draft_quant_enabled is expected
+    assert dflash_draft_quant_on(manager.get_settings("m")) is (expected is None)
+    assert manager.get_settings("on").dflash_draft_quant_enabled is True
+    profile = manager.get_profile("m", "p")["settings"]
+    assert profile.get("dflash_draft_quant_enabled") is expected
+    template = manager.get_template("t")["settings"]
+    assert template.get("dflash_draft_quant_enabled") is expected
+    kept = retired if version == SETTINGS_VERSION else dict.fromkeys(retired)
+    stored = vars(manager.get_settings("m"))
+    for values in (stored, profile, template):
+        assert {field: values.get(field) for field in retired} == kept
+
+
 def test_oq_a8_exposes_no_kernel_choice():
     """There is one kernel, so there is nothing for a user to pick.
 
@@ -1062,3 +1276,67 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+UNLOADABLE = {"max_concurrent_requests": 0, "temperature": 0.7}
+
+
+def _write_models(base_path, models, version=SETTINGS_VERSION):
+    (base_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    return ModelSettingsManager(base_path)
+
+
+def _saved_models(base_path):
+    return json.loads((base_path / "model_settings.json").read_text())["models"]
+
+
+@pytest.mark.parametrize(
+    ("version", "ui_values"),
+    [
+        (SETTINGS_VERSION, {}),
+        (2, {"mtp_adaptive_max_depth": 3, "dflash_block_size": 8}),
+    ],
+)
+def test_save_preserves_records_that_failed_to_load(tmp_path, version, ui_values):
+    manager = _write_models(tmp_path, {"b": {**UNLOADABLE, **ui_values}}, version)
+    manager.set_settings("a", ModelSettings(temperature=0.9))
+    saved = _saved_models(tmp_path)
+    assert saved["a"]["temperature"] == 0.9
+    assert saved["b"] == UNLOADABLE
+
+
+def test_delete_settings_removes_a_record_that_failed_to_load(tmp_path):
+    manager = _write_models(tmp_path, {"b": UNLOADABLE})
+    assert manager.delete_settings("b")
+    manager.set_settings("a", ModelSettings())
+    assert set(_saved_models(tmp_path)) == {"a"}
+
+
+def test_failed_save_keeps_the_record_that_failed_to_load(tmp_path, monkeypatch):
+    record = {**UNLOADABLE, "is_default": True}
+    manager = _write_models(tmp_path, {"b": record})
+
+    def fail_write(data):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_write_settings_file", fail_write)
+        for model_id in ("a", "b"):
+            with pytest.raises(OSError, match="disk full"):
+                manager.set_settings(model_id, ModelSettings(is_default=True))
+    manager.set_settings("a", ModelSettings())
+    assert _saved_models(tmp_path)["b"] == record
+
+
+def test_reassigned_default_and_alias_survive_the_record_loading_again(tmp_path):
+    record = {**UNLOADABLE, "is_default": True, "model_alias": "x"}
+    manager = _write_models(tmp_path, {"b": record})
+    manager.set_settings("a", ModelSettings(is_default=True, model_alias="x"))
+    repaired = _saved_models(tmp_path)
+    repaired["b"]["max_concurrent_requests"] = 1
+    manager = _write_models(tmp_path, repaired)
+    assert not manager.get_settings("b").is_default
+    assert manager.get_default_model_id() == "a"
+    assert manager.get_model_id_for_alias("x") == "a"

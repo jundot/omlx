@@ -81,7 +81,7 @@ def test_a_refusal_reports_the_closest_pipeline_not_the_last_tensor_attempt():
     assert fit.closest_strategy == "pipeline"
     assert fit.closest_nodes_required == 2
     assert fit.shortfall_bytes == 8 * GiB
-    assert "8.0 GiB more" in fit.reason
+    assert "8.0 GB more" in fit.reason
     assert "2-Mac pipeline" in fit.reason
     assert "additional bytes" not in fit.reason
 
@@ -389,9 +389,11 @@ def test_the_interface_can_grey_out_an_unsplittable_model():
     layout = _model(200)
     object.__setattr__(layout, "supports_pipeline", False)
     object.__setattr__(layout, "supports_tensor_parallel", False)
+    object.__setattr__(layout, "unsupported_reason", "convert the checkpoint first")
     payload = assess_model(layout, _nodes(128, 128), model_id="m").to_dict()
     assert payload["splittable"] is False
     assert payload["fits"] is False
+    assert "convert the checkpoint first" in payload["reason"]
 
 
 # --- Fast-link recommendation -----------------------------------------------

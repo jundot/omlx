@@ -1,0 +1,43 @@
+<!-- A Linux or Windows PC with an NVIDIA GPU, or a DGX Spark, as a Prefill
+     Accelerator helper: the commands to run on it, ready to copy. -->
+<div class="text-left" data-cluster-cuda-guide>
+    <button type="button" @click="cudaGuideOpen = !cudaGuideOpen" :aria-expanded="cudaGuideOpen"
+            class="btn btn--sm w-full justify-between px-0">
+        <span class="inline-flex items-center gap-1.5">
+            <i data-lucide="server"></i>
+            {{ t('cluster.cuda_guide.title') }}
+        </span>
+        <i data-lucide="chevron-down" class="transition-transform"
+           :class="cudaGuideOpen ? 'rotate-180' : ''"></i>
+    </button>
+    <div x-show="cudaGuideOpen" x-cloak class="mt-2">
+        <p class="text-xs text-neutral-500">{{ t('cluster.cuda_guide.blurb') }}</p>
+        <div class="segmented segmented--sm mt-3">
+            <template x-for="os in ['linux', 'windows', 'spark']" :key="os">
+                <button type="button" @click="cudaGuideOs = os"
+                        class="segmented__item"
+                        :class="cudaGuideOs === os ? 'segmented__item--active' : ''"
+                        x-text="window.t('cluster.cuda_guide.os_' + os)"></button>
+            </template>
+        </div>
+        <ol class="mt-3 space-y-3">
+            <template x-for="(step, index) in cudaGuideSteps()" :key="cudaGuideOs + index">
+                <li>
+                    <div class="flex items-start gap-2 text-xs text-neutral-900">
+                        <span class="w-4 h-4 rounded-full bg-neutral-900 text-white text-caption font-semibold flex items-center justify-center flex-shrink-0 mt-0.5"
+                              x-text="index + 1"></span>
+                        <span x-text="window.t(step.text)"></span>
+                    </div>
+                    <div x-show="step.command" class="mt-1.5 flex items-start gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2">
+                        <pre class="flex-1 text-left text-caption font-mono text-neutral-900 whitespace-pre-wrap break-all select-all" x-text="step.command"></pre>
+                        <button type="button" @click="copyCudaGuide(step.command, cudaGuideOs + index)"
+                                class="btn btn--sm btn--secondary">
+                            <i data-lucide="copy"></i>
+                            <span x-text="cudaGuideCopied === cudaGuideOs + index ? window.t('cluster.common.copied') : window.t('cluster.common.copy')"></span>
+                        </button>
+                    </div>
+                </li>
+            </template>
+        </ol>
+    </div>
+</div>

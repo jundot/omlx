@@ -11,6 +11,7 @@ output magnitude ~5), so those cases assert a rounding-scale tolerance —
 head-room for kernel choice, not for wrong experts, which show as O(1).
 """
 
+import errno
 import gc
 import json
 import threading
@@ -22,6 +23,8 @@ import pytest
 try:
     import mlx.core as mx
     import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_lm.models import nemotron_h
     from mlx_lm.models.switch_layers import SwitchGLU
 
     HAS_MLX = True
@@ -33,6 +36,7 @@ pytestmark = pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 if HAS_MLX:
     from omlx.custom_kernels.moe_staging import Staging
     from omlx.patches import moe_expert_offload as offload_module
+    from omlx.patches import moe_verify_gather
     from omlx.patches.moe_expert_offload import (
         CheckpointExpertStore,
         OffloadSwitchGLU,
@@ -43,9 +47,11 @@ if HAS_MLX:
         estimate_offload_admission_bytes,
         moe_offload_caches,
         moe_offload_stats,
+        releasable_moe_offload_bytes,
         release_moe_offload_slots,
         restore_moe_offload_slots,
     )
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 # toy geometry: E large enough that a 25% fraction clears the capacity floor
 E, D, INTER, K, GROUP = 32, 64, 32, 2, 32
@@ -144,6 +150,19 @@ class TestCheckpointExpertStore:
             assert store.has(k)
             assert bool(mx.array_equal(store.fetch_expert(k, 2), t[k][2]))
 
+    def test_indexed_shards_with_relative_paths(self, tmp_path):
+        for name in ("x", "y", "mtp"):
+            mx.save_safetensors(
+                str(tmp_path / f"{name}.safetensors"), {name: mx.ones((2, 4))}
+            )
+        weight_map = {"x": "./x.safetensors", "y": "./y.safetensors"}
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+        store = CheckpointExpertStore(tmp_path)
+        assert store.has("x") and store.has("y")
+        assert not store.has("mtp")
+
     def test_empty_dir_is_falsy(self, tmp_path):
         assert not CheckpointExpertStore(tmp_path)
 
@@ -165,6 +184,25 @@ class TestApplyAndForward:
         for layer in model.layers:
             assert isinstance(layer.experts.switch_glu, OffloadSwitchGLU)
             assert layer.experts.switch_glu.cache.capacity == 8  # 25% of 32
+
+    def test_materialize_bounds_each_eval_to_one_layer(self, tmp_path, monkeypatch):
+        model, _ = self._wrapped_model(tmp_path)
+        apply_moe_expert_offload(model, tmp_path, resident_fraction=0.25)
+        cache = model.layers[0].experts.switch_glu.cache
+        layer_bytes = cache.capacity * cache.expert_bytes + cache.map.nbytes
+        submitted = []
+        evaluate = mx.eval
+
+        def measure(*args):
+            submitted.append(
+                sum(a.nbytes for _, a in tree_flatten(args) if isinstance(a, mx.array))
+            )
+            evaluate(*args)
+
+        monkeypatch.setattr(mx, "eval", measure)
+        offload_module.materialize_offload_state(model)
+        assert sum(submitted) == 2 * layer_bytes
+        assert max(submitted) <= layer_bytes
 
     def test_materialize_reaches_every_cache_the_module_walk_cannot(self):
         """The caches' slot maps and resident slots live on plain attributes,
@@ -216,6 +254,150 @@ class TestApplyAndForward:
             assert bool(mx.array_equal(ref, got))
         stats = moe_offload_stats(model)
         assert stats["layers"] == 2 and stats["misses"] > 0
+
+    @pytest.fixture
+    def native_switch(self, tmp_path):
+        if offload_module.load_routes is None:
+            pytest.skip("native route reads not built")
+        mx.random.seed(19)
+        glu = SwitchGLU(512, 320, E)
+        glu.set_dtype(mx.bfloat16)
+        glu.gate_proj = glu.gate_proj.to_quantized(group_size=64, bits=3)
+        glu.up_proj = glu.up_proj.to_quantized(group_size=64, bits=4)
+        glu.down_proj = glu.down_proj.to_quantized(group_size=32, bits=8)
+        _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+        model = _MiniMoE([glu])
+        apply_moe_expert_offload(model, tmp_path, 0.25)
+        switch = model.layers[0].experts.switch_glu
+        cache = switch.cache
+        cache.ensure(mx.arange(8))
+        mx.eval(cache.resident, cache.map)
+        mx.synchronize()
+        return switch, glu
+
+    @pytest.mark.parametrize(
+        "routes",
+        [
+            [[[7, 9], [9, 6], [12, 7]]],
+            [[[7, 9], [12, 6]], [[9, 7], [6, 12]]],
+            [[[7, 9], [12, 6], [9, 7]], [[6, 12], [7, 12], [6, 9]]],
+        ],
+    )
+    def test_verify_finishes_mixed_expert_reads_on_forward_error(
+        self, native_switch, routes
+    ):
+        switch, glu = native_switch
+        cache = switch.cache
+        ids = mx.array(routes, dtype=mx.uint32)
+        x = mx.random.normal((*ids.shape[:2], 512)).astype(mx.bfloat16)
+        with (
+            pytest.raises(RuntimeError, match="later layer"),
+            moe_verify_gather.read_scope(True),
+        ):
+            result = switch(x, ids)
+            assert (cache.hits, cache.misses) == (0, 8)
+            raise RuntimeError("later layer")
+        assert (cache.hits, cache.misses) == (2, 10)
+        expected = glu(x, ids)
+        assert mx.array_equal(result.view(mx.uint16), expected.view(mx.uint16)).item()
+        assert mx.array_equal(switch(x, ids), expected).item()
+        assert (cache.hits, cache.misses) == (6, 10)
+
+    @pytest.mark.parametrize("tokens", [1, 5])
+    def test_next_layer_waits_for_pending_reads(self, tmp_path, monkeypatch, tokens):
+        load = offload_module.load_routes
+        if load is None:
+            pytest.skip("native route reads not built")
+        glus = []
+        for _ in range(2):
+            glu = SwitchGLU(512, 320, E)
+            glu.set_dtype(mx.bfloat16)
+            nn.quantize(glu, group_size=64, bits=4)
+            glus.append(glu)
+        tensors = {}
+        for i, glu in enumerate(glus):
+            tensors |= _glu_tensors(glu, f"layers.{i}.experts.switch_glu")
+        _save_checkpoint(tmp_path, tensors)
+        model = _MiniMoE(glus)
+        apply_moe_expert_offload(model, tmp_path, 0.25)
+        offload_module.materialize_offload_state(model)
+        mx.synchronize()
+        ids = mx.array([[[7, 9]] * tokens], dtype=mx.uint32)
+        x = mx.random.normal((1, tokens, 512)).astype(mx.bfloat16)
+        with moe_verify_gather.read_scope(True):
+            mx.eval(model(x, ids))
+        mx.synchronize()
+        settle = moe_verify_gather.ExpertReads.settle
+        results, waits = [], []
+
+        def slow_load(indices, *args):
+            assert len(waits) == len(results)
+            busy = mx.ones((2048, 2048))
+            for _ in range(40):
+                busy = busy @ busy * 0
+            slots, result = load(indices + busy[0, 0].astype(mx.uint32), *args)
+            results.append(result)
+            return slots, result
+
+        def spy(reads):
+            if reads.slots is not None:
+                with pytest.raises(RuntimeError, match="still pending"):
+                    results[-1]()
+                waits.append(reads.slots)
+            settle(reads)
+
+        monkeypatch.setattr(offload_module, "load_routes", slow_load)
+        monkeypatch.setattr(moe_verify_gather.ExpertReads, "settle", spy)
+        with moe_verify_gather.read_scope(True):
+            for layer in model.layers:
+                x = x + layer.experts.switch_glu(x, ids).sum(axis=-2)
+                ids = ids + (x * 0).sum().astype(mx.uint32)
+        mx.eval(x)
+        assert (len(results), len(waits)) == (2, 1)
+
+    def test_read_scope_serves_experts_outside_the_affine_kernel(self, tmp_path):
+        glu = SwitchGLU(512, 320, E)
+        glu.set_dtype(mx.bfloat16)
+        nn.quantize(glu, group_size=32, bits=4, mode="mxfp4")
+        _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+        model = _MiniMoE([glu])
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        ids = mx.array([[[7, 9]]], dtype=mx.uint32)
+        with moe_verify_gather.read_scope(True):
+            got = model.layers[0].experts.switch_glu(x, ids)
+        assert mx.array_equal(got, glu(x, ids)).item()
+
+    def test_routes_beyond_the_slots_leave_the_cache_untouched(self, native_switch):
+        switch, glu = native_switch
+        cache = switch.cache
+        before = (cache.map.tolist(), cache.score.tolist(), cache.misses)
+        reads = moe_verify_gather.ExpertReads()
+        with pytest.raises(ValueError, match="too many distinct experts"), reads:
+            switch._schedule_reads(mx.arange(4, 13, dtype=mx.uint32), reads)
+        assert (cache.map.tolist(), cache.score.tolist(), cache.misses) == before
+        ids = mx.array([[[0, 7]]], dtype=mx.uint32)
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        assert mx.array_equal(switch(x, ids), glu(x, ids)).item()
+        assert cache.misses == before[2]
+
+    def test_short_read_drops_overwritten_slots(self, native_switch, tmp_path):
+        switch, glu = native_switch
+        shard = tmp_path / "model.safetensors"
+        saved = shard.read_bytes()
+        last = max((p for _, _, p in switch.cache._plans(9)), key=lambda p: p.offset)
+        shard.write_bytes(saved[: last.offset + last.nbytes // 2])
+        ids = mx.array([[[7, 9]]], dtype=mx.uint32)
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        with pytest.raises(OSError) as exc, moe_verify_gather.read_scope(True):
+            switch(x, ids)
+        assert exc.value.errno == errno.EIO
+        assert switch.cache.map.tolist() == [7, 6, 5, 4, 3, 2, -1, 0] + [-1] * 24
+        shard.write_bytes(saved)
+        ids = mx.array([[[6, 9]]], dtype=mx.uint32)
+        with moe_verify_gather.read_scope(True):
+            result = switch(x, ids)
+        assert mx.array_equal(result, glu(x, ids)).item()
 
     def test_chunked_prefill_bit_exact_below_sort_threshold(self, tmp_path):
         # 27 tokens x k=2 = 54 indices: below the sort threshold, above the
@@ -685,6 +867,178 @@ class TestApplyAndForward:
         assert apply_moe_expert_offload(model, tmp_path, 0.25) == 2
         # OffloadSwitchGLU is not `type(...) is SwitchGLU`; nothing to rewrap
         assert apply_moe_expert_offload(model, tmp_path, 0.25) == 0
+
+
+def _assert_slot_state(cache, glu):
+    """slot_of, slot_expert, map and free agree, and each slot holds its expert."""
+    used = {s: e for e, s in cache.slot_of.items()}
+    assert len(used) == len(cache.slot_of)  # no slot shared by two experts
+    assert sorted(cache.free) == [s for s in range(cache.capacity) if s not in used]
+    assert cache.slot_expert.tolist() == [
+        used.get(s, -1) for s in range(cache.capacity)
+    ]
+    assert cache.map.tolist() == [cache.slot_of.get(e, -1) for e in range(E)]
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        lin = getattr(glu, proj)
+        for slots, field in zip(cache.resident[proj], ("weight", "scales", "biases")):
+            if slots is None:
+                continue
+            assert slots.shape[0] == cache.capacity
+            held = np.array(slots)[list(cache.slot_of.values())]
+            assert np.array_equal(held, np.array(lin[field])[list(cache.slot_of)])
+
+
+class TestSlotRelease:
+    """A sized release keeps the hottest experts, and restore keeps them all."""
+
+    def _switch(self, tmp_path, seed, n_layers=1, fraction=0.75):
+        glus = [_make_glu(seed=seed + i) for i in range(n_layers)]
+        tensors = {}
+        for i, g in enumerate(glus):
+            tensors.update(_glu_tensors(g, f"layers.{i}.experts.switch_glu"))
+        _save_checkpoint(tmp_path, tensors)
+        model = _MiniMoE(glus)
+        assert apply_moe_expert_offload(model, tmp_path, fraction) == n_layers
+        return model, glus
+
+    @staticmethod
+    def _count_reads(cache):
+        reads = []
+        inner = cache.disk.plan
+
+        def spy(proj, field, e):
+            if proj == "gate_proj" and field == "weight":
+                reads.append(e)
+            return inner(proj, field, e)
+
+        cache.disk.plan = spy
+        return reads
+
+    def test_release_keeps_the_hottest_experts_without_reads(self, tmp_path):
+        model, (glu,) = self._switch(tmp_path, seed=40)
+        cache = model.layers[0].experts.switch_glu.cache
+        assert (cache.capacity, cache.floor) == (24, 8)
+        cache.ensure(mx.arange(24))
+        hot = [1, 4, 6, 9, 13, 17, 20, 22, 23, 2, 11, 15]
+        for _ in range(2):
+            cache.ensure(mx.array(hot))
+        reads = self._count_reads(cache)
+        assert cache.release_slots(12) == 12 * cache.expert_bytes
+        assert cache.capacity == 12
+        assert sorted(cache.slot_of) == sorted(hot)
+        assert reads == []
+        _assert_slot_state(cache, glu)
+        hits = cache.hits
+        cache.ensure(mx.array(hot))
+        assert (cache.hits - hits, reads) == (12, [])
+
+    def test_in_place_release_frees_active_memory(self, tmp_path):
+        model, _ = self._switch(tmp_path, seed=45)
+        cache = model.layers[0].experts.switch_glu.cache
+        cache.ensure(mx.arange(24))
+        hot = cache.slot_expert[:12].tolist()
+        cache.ensure(mx.array(hot))
+        mx.eval(cache.map, cache.resident)
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        freed = cache.release_slots(12)
+        mx.synchronize()
+        mx.clear_cache()
+        assert before - mx.get_active_memory() >= freed
+        assert cache.slot_expert.tolist() == hot
+
+    def test_restore_keeps_every_resident_expert(self, tmp_path):
+        model, (glu,) = self._switch(tmp_path, seed=41)
+        cache = model.layers[0].experts.switch_glu.cache
+        cache.ensure(mx.arange(24))
+        cache.release_slots(12)
+        kept = dict(cache.slot_of)
+        reads = self._count_reads(cache)
+        assert cache.restore_slots() == 12 * cache.expert_bytes
+        assert cache.capacity == 24
+        assert cache.slot_of == kept  # same experts in the same slots
+        assert sorted(cache.free) == list(range(12, 24))
+        _assert_slot_state(cache, glu)
+        # The new misses fill the free slots; no kept expert is evicted.
+        new = [e for e in range(E) if e not in kept][:12]
+        cache.ensure(mx.array(new))
+        assert sorted(reads) == new
+        assert set(kept) <= set(cache.slot_of) and not cache.free
+        _assert_slot_state(cache, glu)
+        assert cache.restore_slots() == 0
+
+    def test_failed_resize_keeps_the_old_slots(self, tmp_path, monkeypatch):
+        model, (glu,) = self._switch(tmp_path, seed=42)
+        cache = model.layers[0].experts.switch_glu.cache
+        cache.ensure(mx.arange(24))
+
+        def fail(*arrays):
+            raise RuntimeError("[metal::malloc] Unable to allocate")
+
+        with monkeypatch.context() as m:
+            m.setattr(mx, "eval", fail)
+            with pytest.raises(RuntimeError):
+                cache.release_slots(12)
+        assert cache.capacity == 24
+        _assert_slot_state(cache, glu)
+
+    def test_sized_release_steps_cover_the_shortfall(self, tmp_path):
+        """Each sized release takes the smallest quarter step of the slots above
+        the floor that covers the shortfall, counting what was already given up."""
+        model, _ = self._switch(tmp_path, seed=43, n_layers=2)
+        caches = moe_offload_caches(model)
+        for c in caches:
+            c.ensure(mx.arange(24))
+        b = caches[0].expert_bytes
+        reclaims = []
+
+        def release(need):
+            freed = release_moe_offload_slots(caches, need, lambda: reclaims.append(1))
+            return freed, [c.capacity for c in caches]
+
+        assert release(0) == (0, [24, 24])
+        assert releasable_moe_offload_bytes(caches) == 2 * 16 * b
+        assert release(1) == (2 * 4 * b, [20, 20])  # 1/4 of the 16 above the floor
+        assert len(reclaims) == 2  # once per cache that shrank
+        assert release(2 * 4 * b + 1) == (2 * 8 * b, [12, 12])  # 3/4: 1/2 is short
+        assert release(1) == (2 * 4 * b, [8, 8])  # 1/2 frees nothing more
+        assert releasable_moe_offload_bytes(caches) == 0
+        assert release(10**12) == (0, [8, 8])
+        restore_moe_offload_slots(caches, lambda: reclaims.append(1))
+        assert [c.capacity for c in caches] == [24, 24]
+        assert len(reclaims) == 2 + 2 + 2 + 2
+        assert release(10**12) == (2 * 16 * b, [8, 8])  # past every step: floor
+        restore_moe_offload_slots(caches)
+        assert release_moe_offload_slots(caches) == 2 * 16 * b  # unsized: floor
+
+    def test_random_release_restore_matches_resident(self, tmp_path):
+        """Releases and restores interleaved with decode and prefill calls keep
+        the slot state consistent and every output equal to the resident model."""
+        seed = 1  # Reaches every _resize path, partly empty caches included.
+        model, (glu,) = self._switch(tmp_path, seed=44 + seed)
+        ref_glu = _make_glu(seed=44 + seed)
+        switch = model.layers[0].experts.switch_glu
+        cache = switch.cache
+        rng = np.random.default_rng(seed)
+        mx.random.seed(seed)
+        for _ in range(40):
+            op = rng.integers(4)
+            if op == 0:
+                cache.release_slots(int(rng.integers(cache.floor, cache.capacity + 1)))
+            elif op == 1:
+                cache.restore_slots()
+            else:
+                n_tok = 1 if op == 2 else int(rng.integers(2, 40))
+                x = mx.random.normal((1, n_tok, D))
+                idx = mx.array(rng.integers(0, E, (1, n_tok, K)), dtype=mx.int32)
+                got, ref = switch(x, idx), ref_glu(x, idx)
+                mx.eval(got, ref)
+                if n_tok * K < 64:  # unsorted kernel on both sides: bit-exact
+                    assert bool(mx.array_equal(got, ref))
+                else:
+                    assert mx.allclose(got, ref, rtol=1e-4, atol=1e-5).item()
+            _assert_slot_state(cache, glu)
 
 
 class TestParallelFetch:
@@ -1377,6 +1731,76 @@ def test_mtp_resident_keeps_native_head_unwrapped(tmp_path, mtp_resident):
     assert isinstance(model.layers[0].experts.switch_glu, OffloadSwitchGLU)
     assert (model.mtp.layers[0].experts.switch_glu is head) is mtp_resident
     assert (priced > streamed) is mtp_resident
+
+
+@pytest.mark.parametrize("latent", [None, 32])
+def test_nemotron_h_streams_two_projection_experts(tmp_path, latent):
+    config = {
+        "model_type": "nemotron_h",
+        "vocab_size": 64,
+        "hidden_size": 64,
+        "intermediate_size": 64,
+        "max_position_embeddings": 128,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "attention_bias": False,
+        "mamba_num_heads": 4,
+        "mamba_head_dim": 32,
+        "mamba_proj_bias": False,
+        "ssm_state_size": 32,
+        "conv_kernel": 4,
+        "n_groups": 1,
+        "mlp_bias": False,
+        "layer_norm_epsilon": 1e-5,
+        "use_bias": False,
+        "use_conv_bias": True,
+        "hybrid_override_pattern": "ME*E",
+        "moe_intermediate_size": 64,
+        "moe_shared_expert_intermediate_size": 64,
+        "moe_latent_size": latent,
+        "n_group": 1,
+        "topk_group": 1,
+        "n_routed_experts": E,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": K,
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 2.5,
+        "quantization": {"group_size": GROUP, "bits": 4},
+    }
+    mx.random.seed(7)
+    model = nemotron_h.Model(nemotron_h.ModelArgs.from_dict(config))
+    moe = [model.backbone.layers[i].mixer for i in (1, 3)]
+    for block in moe:
+        block.gate.weight = mx.random.normal(block.gate.weight.shape)
+        nn.quantize(block.switch_mlp, group_size=GROUP, bits=4)
+    _save_checkpoint(tmp_path, dict(tree_flatten(model.parameters())))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    expert_bytes = sum(
+        a.nbytes for m in moe for _, a in tree_flatten(m.switch_mlp.parameters())
+    )
+    prompt, token = mx.arange(48)[None], mx.array([[5]])
+
+    def run():
+        cache = model.make_cache()
+        logits = [model(prompt, cache=cache), model(token, cache=cache)]
+        mx.eval(logits)
+        return logits
+
+    expected = run()
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    assert (
+        estimate_offload_admission_bytes(tmp_path, 10**9, 0.25)
+        == 10**9 - expert_bytes * 3 // 4
+    )
+    assert apply_moe_expert_offload(model, tmp_path, 0.25) == 2
+    prefill, decode = run()
+    assert moe[0].switch_mlp.cache.misses > moe[0].switch_mlp.cache.capacity
+    assert mx.allclose(prefill, expected[0], rtol=1e-4, atol=1e-5).item()
+    assert mx.allclose(decode, expected[1], rtol=1e-4, atol=1e-5).item()
+
+    config["hybrid_override_pattern"] = "M-*-"
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert not moe_offload_compatibility(tmp_path)[0]
 
 
 def _offloaded_switch(tmp_path, glu, fraction):

@@ -254,7 +254,7 @@ def _closest_failure(
     amount = shortfall / 1024**3
     topology = "one Mac" if used == 1 else f"a {used}-Mac {strategy} plan"
     reason = (
-        f"Needs at least {amount:.1f} GiB more usable model memory for "
+        f"Needs at least {amount:.1f} GB more usable model memory for "
         f"{topology} at the minimum {_MIN_CONTEXT_TOKENS:,}-token context."
     )
     return reason, shortfall, strategy, used
@@ -476,25 +476,24 @@ def assess_model(
                 standalone_context = _MIN_CONTEXT_TOKENS
             break
 
+        refusal = "This model cannot combine Macs: " + (
+            layout.unsupported_reason
+            or "mlx-lm supports neither pipelining nor tensor parallelism for this "
+            "architecture"
+        )
         if standalone_node_id:
             failure_kind = "single_node_only"
             context = (
                 f" at up to {standalone_context:,} tokens" if standalone_context else ""
             )
             last_reason = (
-                "This model cannot combine Macs because mlx-lm supports neither "
-                "pipelining nor tensor parallelism for this architecture. "
-                f"It does fit on {standalone_node_id} by itself{context}."
+                f"{refusal}. It does fit on {standalone_node_id} by itself{context}."
             )
         else:
             failure_kind = "cannot_split"
             # It failed on memory for every individual node, and adding Macs
             # cannot help because the architecture has no way to be split.
-            last_reason = (
-                "This model cannot combine Macs because mlx-lm supports neither "
-                "pipelining nor tensor parallelism for this architecture, and it "
-                "does not fit on any one Mac."
-            )
+            last_reason = f"{refusal}. It does not fit on any one Mac."
     return ModelFit(
         model_id=name,
         weight_bytes=weight_bytes,

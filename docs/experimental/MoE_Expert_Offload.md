@@ -2,7 +2,7 @@
 
 For Mixture-of-Experts models, most parameters sit idle on any given token —
 only the routed experts do work. Expert offload keeps a configurable fraction
-of each layer's experts resident in a fixed slot cache and streams the rest
+of routed experts resident in per-layer slot caches and streams the rest
 **from the checkpoint's own safetensors** on demand (positional `pread`
 slab reads — no converted copy, no extra disk). Routing is computed exactly as shipped: a
 cache miss changes *when* an expert's weights are read, never *which* expert
@@ -49,6 +49,8 @@ Missing experts are read by 12 threads, with at most 48 experts' reads in flight
 
 ## Performance
 
+Offloaded Mistral Large 5 processes 8,192 tokens per prefill step on every Mac. With context priority, the memory guard shrinks the step when it does not fit. Speed priority keeps the step and refuses a prompt that cannot fit. The prefix cache uses blocks of the same size. Attention and routing keep the configured chunk size, and compatible chunks share a pass over the expert weights. A short final chunk runs separately if it would otherwise use a different expert kernel. oQh experts run the whole step, attention included, in one pass, which needs more memory.
+
 `gemma-4-26b-a4b-it-4bit`, 585-token prompt, 256 generated tokens, warm
 cache (second request; the cold first request additionally pays the initial
 fill):
@@ -85,7 +87,7 @@ A miss evicts the resident expert with the lowest decayed routing count: each ro
 
 A call's misses are read in parallel with `os.pread` on a shared thread pool. `ensure()` protects every expert the call routes to, so a miss never evicts one of them, then schedules the missing experts before the serial install loop. Slot writes, eviction state, and hit/miss counters stay on the calling thread. In an over-capacity prefill, the reads of the next expert-major chunk's first misses start before the current chunk is evaluated; their slot writes still wait for it.
 
-An expert-major prefill forward streams almost every expert once, so a wider prefill step reads the experts fewer times. With offload active, `qwen4_exp` uses the 8192-token prefill step on every host (otherwise only NAX hosts with 64 GB or more), the first chunk included. When the memory guard has no headroom for a chunk, the prefill headroom ladder releases the requesting model's offload slots right after the pooled-buffer reclaim, before the hot cache or any idle model gives way: each cache shrinks to its routing top-k floor and returns to its full capacity at the engine's next decode step. The release is skipped while another request runs on the engine.
+An expert-major prefill forward streams almost every expert once, so a wider prefill step reads the experts fewer times. With offload active, `qwen4_exp` uses the 8192-token prefill step on every host (otherwise only NAX hosts with 64 GB or more), the first chunk included. When the memory guard has no headroom for a chunk, the prefill headroom ladder releases the requesting model's offload slots right after the pooled-buffer reclaim, before the hot cache or any idle model gives way. The release is sized from the shortfall the ladder measured: every cache gives up the smallest quarter, half, three quarters or all of its slots above the routing top-k floor that covers it, keeps the experts with the highest routing counts, and repeats with the next step while the chunk still does not fit. A pause whose ladder releases slots does not count toward the request's two prefill pauses (at most one such pause per step), so a long prompt reaches the floor with the same pauses left as a single release to the floor would leave it. The caches return to their full capacity at the engine's next decode step and keep the experts they hold, so decode does not restart from an empty cache. The release is skipped while another request runs on the engine.
 
 Measured on `Qwen3.8-Flash-Next-oQ4e` as a 24 GB host emulated on an M3 Ultra: system RAM, Metal working set (16 GiB) and VM statistics faked to 24 GB, every expert read from the SSD (`F_NOCACHE` after dropping the shards' page cache), 10% residency, PLE on SSD, Lightning MTP, aggressive memory tier, greedy, two runs each. Before is the common adapter as it was (LRU, no in-call protection, 2048-token prefill steps):
 
@@ -112,9 +114,19 @@ In decode, a slow read no longer leaves the GPU idle. The routing readback class
 
 ## Supported models
 
-The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, and `glm5_next` checkpoints whose expert tensor layout passes validation. Dense Gemma models and other model types do not show the toggle. The settings API and model loader use the same eligibility check.
+The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, `ernie5_5_moe`, `flint`, and `nemotron_h` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
+
+For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, RecursiveSI Flint and Mistral Large 5 (NemoChonk). The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers; Mistral Large 5 needs every routed backbone layer trellis coded. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
+
+Each trellis slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
+
+Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, quantized `w1` and `w2` projections in every routed backbone layer, and oQh checkpoints with the trellis `gate_up_proj` and `down_proj` stacks, where `gate_up_proj` holds `w1` alone. The resident fraction applies to these experts. Shared experts, routers, attention and the latent projections stay in memory. With Lightning MTP enabled, the bundled draft head also stays resident. Verification covers up to eight rows, including the confirmed token.
+
+On Nano with equally sized experts, the fraction sets the total budget across the 28 routed layers. At 50%, the first nine routed layers keep all 512 experts, fourteen keep 135 each, and five keep 134 each. That is 7,168 slots, the same as 256 per layer. The memory guard can still release slots from any of these layers.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
+
+ERNIE 5.5 Flash streams routed experts from the FP4 release checkpoint (per-expert mxfp4 under the original HF names, fetched as pure byte views) and from MLX-converted builds with stacked quantized `switch_mlp` projections (oQ, oQe and equivalent conversions; oQh v2 builds stream through the trellis path). The FP8 release is not streamable yet. With the toggle on, the release loader skips the expert tables entirely: a 162 GB checkpoint reaches serving state in seconds at 44 GB resident with 25% residency. Lightning MTP cannot be combined with offload for this family.
 
 The common adapter supports stacked `[num_experts, ...]` quantized
 `SwitchGLU` projections and the per-expert layout used by OLMoE conversions.
@@ -171,6 +183,25 @@ counts its packed weight plus BF16 scales and biases toward the resident set.
 The resident fraction applies to the routed experts in each backbone layer,
 with capacity floored at the number selected by one token. Shared experts,
 attention, and other backbone weights remain resident.
+
+The same slots also support oQh v1. Row-scale oQh
+stores packed codes plus one scale per output row, so an expert's slab is the
+same contiguous range an affine one is and lands in the slot buffer byte for
+byte. The rotation signs cover the whole input axis and have no expert axis:
+the plan reads them once per projection and keeps them resident, and the
+offloaded expert reinstalls the shared input rotation of `w1`/`w3` that the
+oQh load hook would otherwise have bound. Every projection is checked against
+`omlx_oqh.tensors` for its own bit width, so a mixed 2/3/4-bit export streams
+as shipped. V4.1 oQh exports keep the row scale throughout: oQ4 keeps the
+source FP4 experts, so no V4.1 export carries group scales.
+
+Decode reads each route with the per-row kernel, so a streamed oQh expert
+returns the resident bits. A prefill splits its routes into slot-sized
+chunks, and the gather order changes with them, so two residencies round
+differently like any other layout. On a 128-token probe of a 291 GiB
+checkpoint, 12.5% and 25% residency differed by 0.62 per logit on average
+(an affine checkpoint of the same size: 0.76), while decode stayed
+identical; each setting is deterministic.
 
 Non-resident experts are read with positional `pread` calls on a small
 reader pool of their own, not through the Engram row-gather mapping: an

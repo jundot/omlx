@@ -42,7 +42,6 @@ final class MenubarController: NSObject {
     private let openModelSettings: (String) -> Void
     private let openAppView: () -> Void
     private let openAppearanceSettings: () -> Void
-    private let requestQuit: () -> Void
 
     private var statusItem: NSStatusItem
     private let menu = NSMenu()
@@ -87,6 +86,7 @@ final class MenubarController: NSObject {
     private var systemStatsTimer: Timer?
     private var systemStatsTimerInterval: TimeInterval = 0
     private var systemStatsSubmenuOpen = false
+    private var mainMenuOpen = false
     private var lastSystemTickAt: Date?
     private var cpuPanelHost: NSHostingView<AnyView>?
     private var gpuPanelHost: NSHostingView<AnyView>?
@@ -109,8 +109,7 @@ final class MenubarController: NSObject {
         client: OMLXClient? = nil,
         openModelSettings: @escaping (String) -> Void = { _ in },
         openAppView: @escaping () -> Void = {},
-        openAppearanceSettings: @escaping () -> Void = {},
-        requestQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+        openAppearanceSettings: @escaping () -> Void = {}
     ) {
         self.server = server
         self.config = config
@@ -120,7 +119,6 @@ final class MenubarController: NSObject {
         self.openModelSettings = openModelSettings
         self.openAppView = openAppView
         self.openAppearanceSettings = openAppearanceSettings
-        self.requestQuit = requestQuit
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -160,6 +158,9 @@ final class MenubarController: NSObject {
 
         metricItemsController = MenubarMetricItemsController(
             store: metricsStore,
+            serverIsRunning: { [weak self] in
+                self?.server?.state.isRunningLike ?? false
+            },
             openAppearanceSettings: { [weak self] in
                 self?.openAppearanceSettings()
             },
@@ -790,6 +791,10 @@ final class MenubarController: NSObject {
 
         guard let server else { return }
 
+        if !server.state.isRunningLike {
+            metricsStore.clearModelIsLoaded()
+        }
+
         // Drop cached model state when the server is no longer serving so a
         // stale list can't linger (or flash on the next start) and any in-flight
         // fetch is cancelled rather than landing against a dead endpoint.
@@ -841,14 +846,16 @@ final class MenubarController: NSObject {
             alltime: tickOK
                 ? MenubarMetricsStore.averageRates(from: statsPoller?.alltimeStats)
                 : nil,
-            serverRunning: serverIsRunning && tickOK
+            serverRunning: serverIsRunning && tickOK,
+            modelsLoaded: tickOK && server?.state.isRunningLike == true
+                ? statsPoller?.sessionStats?.modelsLoaded
+                : nil
         )
         metricItemsController.sync()
-        // Stats only need to redraw if the submenu is open or about to open;
-        // menuWillOpen (NSMenuDelegate) handles the latter, so for now we
-        // rebuild eagerly — the next render will pick up fresh values.
         refreshMenuState()
-        rebuildStatsSubmenu()
+        if mainMenuOpen {
+            rebuildStatsSubmenu()
+        }
     }
 
     @objc private func updateStateChanged(_ note: Notification) {
@@ -937,6 +944,8 @@ final class MenubarController: NSObject {
         } ?? String(localized: "menubar.alert.pid_unknown",
                     defaultValue: "unknown PID",
                     comment: "Substring used when the conflicting process PID couldn't be determined")
+
+        let canAct = conflict.isOMLX && conflict.pid != nil
         alert.informativeText = conflict.isOMLX
             ? String(localized: "menubar.alert.port_in_use.omlx",
                      defaultValue: "Another oMLX server is already running on this port (\(pidStr)). Stop it before starting a new instance, or change the port in Settings.",
@@ -944,11 +953,38 @@ final class MenubarController: NSObject {
             : String(localized: "menubar.alert.port_in_use.other",
                      defaultValue: "Another process (\(pidStr)) is listening on port \(String(port)). Choose a different port in Settings or terminate that process.",
                      comment: "Port-conflict alert body when an unrelated process owns the port")
-        alert.addButton(withTitle: String(localized: "menubar.alert.ok",
-                                          defaultValue: "OK",
-                                          comment: "Default dismiss button on the port-conflict alert"))
+
+        if canAct {
+            alert.addButton(withTitle: String(localized: "menubar.alert.take_over",
+                                              defaultValue: "Take Over",
+                                              comment: "Port-conflict alert button that adopts the already-running oMLX server instead of starting a new one"))
+            alert.addButton(withTitle: String(localized: "menubar.alert.stop_it",
+                                              defaultValue: "Stop It",
+                                              comment: "Port-conflict alert button that terminates the conflicting oMLX server"))
+            alert.addButton(withTitle: String(localized: "common.cancel", defaultValue: "Cancel"))
+        } else {
+            alert.addButton(withTitle: String(localized: "menubar.alert.ok",
+                                              defaultValue: "OK",
+                                              comment: "Default dismiss button on the port-conflict alert"))
+        }
         alert.window.level = .floating
-        alert.runModal()
+
+        guard canAct else {
+            alert.runModal()
+            return
+        }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            _ = server?.adoptExternal(conflict)
+        case .alertSecondButtonReturn:
+            guard let server else { break }
+            _ = server.adoptExternal(conflict)
+            Task { @MainActor in
+                await server.stop()
+            }
+        default:
+            lastPresentedPortConflictKey = nil
+        }
     }
 
     private func presentServerFailureAlert(message: String, logURL: URL) {
@@ -1037,11 +1073,7 @@ final class MenubarController: NSObject {
     }
 
     @objc private func quitApp() {
-        // Real quit (menubar item) — calls AppDelegate.requestQuit which
-        // sets the explicit-quit flag and then terminates. Cmd-Q / Dock →
-        // Quit go through `applicationShouldTerminate` and are intercepted
-        // to close the window only.
-        requestQuit()
+        NSApp.terminate(nil)
     }
 
     // MARK: - Models submenu
@@ -1496,6 +1528,7 @@ extension MenubarController: NSMenuDelegate {
         // on a click that lands on our own main status item.
         metricItemsController.closeAllPopovers()
         systemItemsController.closeAllPopovers()
+        mainMenuOpen = true
         refreshMenuState()
         rebuildStatsSubmenu()
         rebuildModelsSubmenu()
@@ -1503,6 +1536,9 @@ extension MenubarController: NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu {
+            mainMenuOpen = false
+        }
         // The submenu posts its own close; the main-menu close is the
         // belt-and-suspenders for teardown paths that skip it.
         if menu === systemStatsSubmenu || menu === self.menu {

@@ -40,6 +40,7 @@ from functools import lru_cache
 from typing import Optional
 
 import mlx.core as mx
+import numpy as np
 
 from omlx.custom_kernels.nax import is_nax_available
 
@@ -68,7 +69,15 @@ constexpr int glm_bytes_per_pack() {
 template <typename T, int values_per_thread, int bits>
 inline float glm_load_vector(const device T* x, thread float* x_thread) {
   float sum = 0;
-  if (bits == 3) {
+  if (bits == 2) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 4.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 64.0f;
+    }
+  } else if (bits == 3) {
     for (int i = 0; i < values_per_thread; i += 8) {
       sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
           float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
@@ -128,7 +137,15 @@ inline float glm_qdot(
     float bias,
     float sum) {
   float accum = 0;
-  if (bits == 3) {
+  if (bits == 2) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (w[i] & 0x03) +
+           x_thread[4 * i + 1] * (w[i] & 0x0c) +
+           x_thread[4 * i + 2] * (w[i] & 0x30) +
+           x_thread[4 * i + 3] * (w[i] & 0xc0));
+    }
+  } else if (bits == 3) {
     for (int i = 0; i < (values_per_thread / 8); i++) {
       x_thread += 8 * i;
       w += 3 * i;
@@ -202,8 +219,8 @@ inline void glm_qmv_rows(
     const device T* x,
     uint simd_lid,
     thread float* result) {
-  constexpr int packs_per_thread = bits == 2 ? 1 : 2;
   constexpr int pack_factor = glm_pack_factor<bits>();
+  constexpr int packs_per_thread = bits == 2 || K % (64 * pack_factor) ? 1 : 2;
   constexpr int bytes_per_pack = glm_bytes_per_pack<bits>();
   constexpr int values_per_thread = pack_factor * packs_per_thread;
   constexpr int block_size = values_per_thread * 32;
@@ -230,6 +247,36 @@ inline void glm_qmv_rows(
     ws += block_size * bytes_per_pack / pack_factor;
     scales += block_size / group_size;
     biases += block_size / group_size;
+    x += block_size;
+  }
+}
+
+// glm_qmv_rows for oQh rows: codes q with one scale per row, w = s * (q - center).
+// The caller multiplies each row's partial sums by its scale.
+template <typename T, int K, int bits, int RPS>
+inline void glm_oqh_rows(
+    const device uint8_t* ws,
+    const device T* x,
+    uint simd_lid,
+    thread float* result) {
+  constexpr int pack_factor = glm_pack_factor<bits>();
+  constexpr int packs_per_thread = bits == 2 || K % (64 * pack_factor) ? 1 : 2;
+  constexpr int bytes_per_pack = glm_bytes_per_pack<bits>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * 32;
+  constexpr int in_vec_size_w = K * bytes_per_pack / pack_factor;
+  constexpr float center = float((1 << bits) - 1) / 2.0f;
+
+  thread float x_thread[values_per_thread];
+  ws += simd_lid * packs_per_thread * bytes_per_pack;
+  x += simd_lid * values_per_thread;
+  for (int k = 0; k < K; k += block_size) {
+    float sum = glm_load_vector<T, values_per_thread, bits>(x, x_thread);
+    for (int row = 0; row < RPS; row++) {
+      result[row] += glm_qdot<values_per_thread, bits>(
+          ws + row * in_vec_size_w, x_thread, 1.0f, -center, sum);
+    }
+    ws += block_size * bytes_per_pack / pack_factor;
     x += block_size;
   }
 }
@@ -341,7 +388,36 @@ inline T glm_maximum(T x, T y) {
 // argpartition order of the biased scores, i.e. descending values with ties
 // to the lower expert index and NaNs last (lowest index first). Every lane
 // ends with the same picked[].
-template <int E, int TOPK, typename P>
+// With GROUPS > 1 only the experts of the KEEP groups with the largest sum of
+// their two best scores compete.
+template <int E, int GROUPS, int KEEP, int PER>
+inline void glm_router_groups(thread float (&vals)[PER], uint lane) {
+  constexpr int ROWS = E / GROUPS / 32;
+  float rank[GROUPS];
+  for (int g = 0; g < GROUPS; g++) {
+    float first = -INFINITY;
+    float second = -INFINITY;
+    for (int j = g * ROWS; j < (g + 1) * ROWS; j++) {
+      second = max(second, min(first, vals[j]));
+      first = max(first, vals[j]);
+    }
+    const float best = simd_max(first);
+    const bool owner = first == best;
+    const bool keeps = owner && simd_prefix_exclusive_sum(uint(owner)) == 0;
+    rank[g] = best + simd_max(keeps ? second : first);
+  }
+  for (int g = 0; g < GROUPS; g++) {
+    int ahead = 0;
+    for (int o = 0; o < GROUPS; o++) {
+      ahead += rank[o] > rank[g] || (rank[o] == rank[g] && o > g);
+    }
+    for (int j = g * ROWS; ahead >= KEEP && j < (g + 1) * ROWS; j++) {
+      vals[j] = -INFINITY;
+    }
+  }
+}
+
+template <int E, int TOPK, int GROUPS, int KEEP, typename P>
 inline void glm_router_topk(P bz, uint lane, thread int* picked) {
   constexpr int PER = (E + 31) / 32;
   float vals[PER];
@@ -350,6 +426,9 @@ inline void glm_router_topk(P bz, uint lane, thread int* picked) {
     const int e = j * 32 + int(lane);
     vals[j] = e < E ? bz[e] : -INFINITY;
     taken[j] = e >= E;
+  }
+  if constexpr (GROUPS > 1) {
+    glm_router_groups<E, GROUPS, KEEP, PER>(vals, lane);
   }
   for (int r = 0; r < TOPK; r++) {
     float best = -INFINITY;
@@ -392,10 +471,12 @@ inline void glm_router_topk(P bz, uint lane, thread int* picked) {
 
 // Glm5NextClampedSwiGLU / Glm5NextMLP epilogue on bfloat16 projections:
 //   silu(minimum(gate, limit)) * minimum(maximum(up, -limit), limit)
-template <typename T>
+// POST clamps after SiLU instead: minimum(silu(gate), limit) * ...
+template <typename T, bool POST = false>
 inline T glm_clamped_swiglu(T gate, T up, T limit, T neg_limit) {
-  T g = glm_minimum(gate, limit);
+  T g = POST ? gate : glm_minimum(gate, limit);
   T s = g * glm_sigmoid(g);
+  s = POST ? glm_minimum(s, limit) : s;
   T u = glm_minimum(glm_maximum(up, neg_limit), limit);
   return s * u;
 }
@@ -449,7 +530,7 @@ _GATE_UP_SOURCE = r"""
     }
     if (k_lane == 0) {
       for (int v = 0; v < NTOK; v++) {
-        shared_out[size_t(v) * N + row] = glm_clamped_swiglu<T>(
+        shared_out[size_t(v) * N + row] = glm_clamped_swiglu<T, POST_CLAMP>(
             static_cast<T>(g_res[v]), static_cast<T>(u_res[v]), lim, neg_lim);
       }
     }
@@ -472,7 +553,7 @@ _GATE_UP_SOURCE = r"""
     // biased sigmoid scores (no separate select dispatch); slot 0 / tile 0
     // publishes the routes and routing weights for the down kernel.
     int picked[TOPK];
-    glm_router_topk<NE, TOPK>(sel_biased, simd_lid, picked);
+    glm_router_topk<NE, TOPK, GROUPS, KEEP>(sel_biased, simd_lid, picked);
     const int expert = picked[r];
     if (z == 0 && tile == 0 && simd_gid == 0 && simd_lid == 0) {
       float total = 0.0f;
@@ -492,17 +573,34 @@ _GATE_UP_SOURCE = r"""
     const int expert = int(indices[token * TOPK + r]);
 #endif
     constexpr int WB = K * RBITS / 8;   // bytes per weight row
-    constexpr int G = K / RGS;          // groups per row
     // ESTRIDE rows per expert; a fused [gate; up] tensor (ESTRIDE = 2N) is
     // passed as both gate and up with the up rows UP_OFF = N further on.
     const size_t row0 = size_t(expert) * ESTRIDE + out_row;
     const size_t urow0 = row0 + UP_OFF;
+#if ROUTED_OQH
+    // oQh experts read the rotated input; the shared expert keeps x.
+    const device T* xq = x_rot + token * K;
+    glm_oqh_rows<T, K, RBITS, RPS>((const device uint8_t*)gate_w + row0 * WB, xq, simd_lid, g_res);
+    glm_oqh_rows<T, K, RBITS, RPS>((const device uint8_t*)up_w + urow0 * WB, xq, simd_lid, u_res);
+    for (int row = 0; row < RPS; row++) {
+      g_res[row] *= float(gate_rs[row0 + row]);
+      u_res[row] *= float(up_rs[urow0 + row]);
+    }
+#else
+    constexpr int G = K / RGS;          // groups per row
+#if ROUTED_ROT
+    // Group-scale oQh experts: affine codes on the rotated input.
+    const device T* xa = x_rot + token * K;
+#else
+    const device T* xa = xr;
+#endif
     glm_qmv_rows<T, K, RGS, RBITS, RPS>(
         (const device uint8_t*)gate_w + row0 * WB, gate_s + row0 * G,
-        gate_b + row0 * G, xr, simd_lid, g_res);
+        gate_b + row0 * G, xa, simd_lid, g_res);
     glm_qmv_rows<T, K, RGS, RBITS, RPS>(
         (const device uint8_t*)up_w + urow0 * WB, up_s + urow0 * G,
-        up_b + urow0 * G, xr, simd_lid, u_res);
+        up_b + urow0 * G, xa, simd_lid, u_res);
+#endif
   } else {
 #if HAS_SHARED
     constexpr int WB = K * SBITS / 8;
@@ -521,7 +619,7 @@ _GATE_UP_SOURCE = r"""
     float gv = simd_sum(g_res[row]);
     float uv = simd_sum(u_res[row]);
     if (simd_lid == 0) {
-      o[row] = glm_clamped_swiglu<T>(static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
+      o[row] = glm_clamped_swiglu<T, POST_CLAMP>(static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
     }
   }
 """
@@ -556,7 +654,7 @@ _SHARED_GATE_UP_SOURCE = r"""
     float gv = simd_sum(g_res[row]);
     float uv = simd_sum(u_res[row]);
     if (simd_lid == 0) {
-      o[row] = glm_clamped_swiglu<T>(static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
+      o[row] = glm_clamped_swiglu<T, POST_CLAMP>(static_cast<T>(gv), static_cast<T>(uv), lim, neg_lim);
     }
   }
 """
@@ -573,7 +671,9 @@ def _shared_gate_up_kernel():
     )
 
 
-def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array]:
+def mlp_gate_up_swiglu(
+    x: mx.array, gate, up, limit: float, post_clamp: bool = False
+) -> Optional[mx.array]:
     """One token of Glm5NextMLP's gate/up projections and clamped SwiGLU in
     one dispatch (the shared-expert gate/up kernel): ``silu(min(gate(x),
     limit)) * clip(up(x), -limit, limit)`` for ``x`` [1, K], each projection
@@ -599,7 +699,7 @@ def mlp_gate_up_swiglu(x: mx.array, gate, up, limit: float) -> Optional[mx.array
     return _shared_gate_up_kernel()(
         inputs=[x, mx.array([limit], dtype=mx.float32), gw, gs, gb, uw, us, ub],
         template=[("T", x.dtype), ("K", K), ("N", N), ("SBITS", bits), ("SGS", gsz),
-                  ("RPS", rps), ("NSG", nsg)],
+                  ("RPS", rps), ("NSG", nsg), ("POST_CLAMP", post_clamp)],
         grid=(32, (N // (rps * nsg)) * nsg, 1),
         threadgroup=(32, nsg, 1),
         output_shapes=[(1, N)],
@@ -627,14 +727,30 @@ _DOWN_SOURCE = r"""
 
   float acc[RPS] = {0};
   constexpr int WB = K * RBITS / 8;
-  constexpr int G = K / RGS;
   for (int r = 0; r < TOPK; r++) {
     const int expert = int(indices[token * TOPK + r]);
     const size_t row0 = size_t(expert) * N + out_row;
     float res[RPS] = {0};
+#if ROUTED_OQH
+    // act_rot holds the rotated routed activations, [T, TOPK, K].
+    glm_oqh_rows<T, K, RBITS, RPS>(
+        (const device uint8_t*)down_w + row0 * WB,
+        act_rot + (size_t(token) * TOPK + r) * K, simd_lid, res);
+    for (int row = 0; row < RPS; row++) {
+      res[row] *= float(down_rs[row0 + row]);
+    }
+#else
+    constexpr int G = K / RGS;
+#if ROUTED_ROT
+    // Group-scale oQh experts read act_rot like the row-scale ones.
+    const device T* xa = act_rot + (size_t(token) * TOPK + r) * K;
+#else
+    const device T* xa = act + (size_t(token) * RT + r) * K;
+#endif
     glm_qmv_rows<T, K, RGS, RBITS, RPS>(
         (const device uint8_t*)down_w + row0 * WB, down_s + row0 * G,
-        down_b + row0 * G, act + (size_t(token) * RT + r) * K, simd_lid, res);
+        down_b + row0 * G, xa, simd_lid, res);
+#endif
     const float score = scores[token * TOPK + r];
     for (int row = 0; row < RPS; row++) {
       float v = simd_sum(res[row]);
@@ -714,14 +830,21 @@ def _gate_up_kernel(
     shared_wide: bool = False,
     slot_major: bool = False,
     select: bool = False,
+    oqh: Optional[str] = None,
 ):
+    """``oqh``: None for affine experts, "rows" or "groups" for oQh experts."""
     routes = ["sel_sig", "sel_biased", "sel_scaling"] if select else ["indices"]
-    inputs = ["x"] + routes + ["limit", "gate_w", "gate_s", "gate_b", "up_w", "up_s", "up_b"]
+    if oqh == "rows":
+        routed = ["gate_w", "gate_rs", "up_w", "up_rs"]
+    else:
+        routed = ["gate_w", "gate_s", "gate_b", "up_w", "up_s", "up_b"]
+    inputs = ["x"] + (["x_rot"] if oqh else []) + routes + ["limit"] + routed
     if has_shared or shared_wide:
         inputs += ["sh_gate_w", "sh_gate_s", "sh_gate_b", "sh_up_w", "sh_up_s", "sh_up_b"]
     suffix = "_widesh" if shared_wide else ("_shared" if has_shared else "")
     suffix += "_sm" if slot_major else ""
     suffix += "_select" if select else ""
+    suffix += f"_oqh_{oqh}" if oqh else ""
     outputs = ["out", "shared_out"] if shared_wide else ["out"]
     if select:
         outputs += ["sel_indices", "sel_scores"]
@@ -736,6 +859,8 @@ def _gate_up_kernel(
             SHARED_WIDE=int(shared_wide),
             SLOT_MAJOR=int(slot_major),
             SELECT=int(select),
+            ROUTED_OQH=int(oqh == "rows"),
+            ROUTED_ROT=int(oqh == "groups"),
         ),
     )
 
@@ -746,8 +871,11 @@ def _down_kernel(
     add_shared_y: bool,
     slot_major: bool = False,
     shared_wide: bool = False,
+    oqh: Optional[str] = None,
 ):
-    inputs = ["act", "indices", "scores", "down_w", "down_s", "down_b"]
+    """``oqh``: None for affine experts, "rows" or "groups" for oQh experts."""
+    routed = ["down_w", "down_rs"] if oqh == "rows" else ["down_w", "down_s", "down_b"]
+    inputs = ["act"] + (["act_rot"] if oqh else []) + ["indices", "scores"] + routed
     if has_shared:
         inputs += ["sh_down_w", "sh_down_s", "sh_down_b"]
         if shared_wide:
@@ -758,6 +886,7 @@ def _down_kernel(
         "_shared" if has_shared else ("_add" if add_shared_y else "")
     )
     suffix += "_sm" if slot_major else ""
+    suffix += f"_oqh_{oqh}" if oqh else ""
     return mx.fast.metal_kernel(
         name=f"glm5_moe_down_combine{suffix}",
         input_names=inputs,
@@ -769,6 +898,8 @@ def _down_kernel(
             ADD_SHARED_Y=int(add_shared_y and not has_shared),
             SLOT_MAJOR=int(slot_major),
             SHARED_WIDE_DOWN=int(shared_wide),
+            ROUTED_OQH=int(oqh == "rows"),
+            ROUTED_ROT=int(oqh == "groups"),
         ),
     )
 
@@ -785,6 +916,22 @@ def _qmv_fast_ok(bits: int, group_size: int, n: int, k: int) -> bool:
     return n % 8 == 0 and k % (values_per_thread * 32) == 0
 
 
+def _expert_qmv_ok(bits: int, group_size: int, n: int, k: int) -> bool:
+    if _qmv_fast_ok(bits, group_size, n, k):
+        return True
+    if bits not in (2, 3, 4, 5, 6, 8) or group_size not in (32, 64, 128):
+        return False
+    pack_factor = 8 if bits in (3, 5) else (4 if bits == 6 else 32 // bits)
+    return group_size % pack_factor == 0 and n % 8 == 0 and k % (pack_factor * 32) == 0
+
+
+def _oqh_parts(layer):
+    """(weight, rscale, bits) of oQh experts: uniform codes with one scale per row."""
+    if "rscale" not in layer or "oqh_signs" not in layer:
+        return None
+    return layer["weight"], layer["rscale"], int(layer.bits)
+
+
 def _affine_parts(layer):
     """(weight, scales, biases, bits, group_size) of an affine quantized layer."""
     if getattr(layer, "mode", "affine") != "affine":
@@ -793,6 +940,77 @@ def _affine_parts(layer):
     if biases is None or "bias" in layer:
         return None
     return layer["weight"], layer["scales"], biases, int(layer.bits), int(layer.group_size)
+
+
+def _oqh_group_parts(layer):
+    """(weight, scales, biases, bits, group_size) of oQh experts with group scales."""
+    if "oqh_scales" not in layer or "oqh_signs" not in layer:
+        return None
+    return (
+        layer["weight"],
+        layer["oqh_scales"],
+        layer["oqh_biases"],
+        int(layer.bits),
+        int(layer.group_size),
+    )
+
+
+_ROUTED_PARTS = {None: _affine_parts, "rows": _oqh_parts, "groups": _oqh_group_parts}
+
+
+def _oqh_mode(layer, rotated) -> Optional[str]:
+    """None for affine experts; for oQh ones (a rotated input) "rows" or "groups"."""
+    if rotated is None:
+        return None
+    return "rows" if "rscale" in layer else "groups"
+
+
+def _expert_view(a: mx.array) -> mx.array:
+    if a.ndim < 3 or a.shape[0] <= 1:
+        return a
+    try:
+        view = a[:1]
+        mx.eval(view)
+        whole, first = memoryview(a), memoryview(view)
+        if (
+            whole.c_contiguous
+            and first.c_contiguous
+            and np.frombuffer(first, dtype=np.uint8).ctypes.data
+            == np.frombuffer(whole, dtype=np.uint8).ctypes.data
+        ):
+            return view
+    except (RuntimeError, ValueError, TypeError):
+        return a
+    return a
+
+
+def _cached_expert_views(layer, arrays: tuple[mx.array, ...]) -> list[mx.array]:
+    cached = getattr(layer, "_omlx_expert_views", None)
+    if cached is not None and cached[0] == tuple(id(a) for a in arrays):
+        return cached[1]
+    views = [_expert_view(a) for a in arrays]
+    object.__setattr__(layer, "_omlx_expert_views", (tuple(id(a) for a in arrays), views))
+    return views
+
+
+def prepare_moe_views(mlp) -> None:
+    """Pre-build 1-expert views outside ``mx.compile`` traces."""
+    sw = getattr(mlp, "switch_mlp", None)
+    if sw is None:
+        return
+    for name in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+        proj = getattr(sw, name, None)
+        if proj is None or getattr(proj, "_omlx_expert_views", None) is not None:
+            continue
+        w = proj.get("weight") if hasattr(proj, "get") else getattr(proj, "weight", None)
+        if not isinstance(w, mx.array) or w.ndim != 3 or w.shape[0] <= 1:
+            continue
+        arrays = [w]
+        for field in ("scales", "biases", "rscale"):
+            arr = proj.get(field) if hasattr(proj, "get") else getattr(proj, field, None)
+            if isinstance(arr, mx.array) and arr.ndim >= 2:
+                arrays.append(arr)
+        _cached_expert_views(proj, tuple(arrays))
 
 
 def moe_gate_up_swiglu(
@@ -808,6 +1026,9 @@ def moe_gate_up_swiglu(
     nsg: int = 2,
     shared_wide: bool = False,
     select=None,
+    x_rot: Optional[mx.array] = None,
+    groups: tuple[int, int] = (1, 1),
+    post_clamp: bool = False,
 ):
     """Clamped-SwiGLU activations for every (token, routed expert[, shared]).
 
@@ -824,6 +1045,11 @@ def moe_gate_up_swiglu(
     threadgroup replays the router's top-k selection, and the call returns
     ``(act, indices [1, top_k] uint32, scores [1, top_k] fp32)`` like
     ``moe_router`` + this kernel, or None when not covered.
+
+    ``x_rot`` (x in the experts' oQh basis) means the routed experts are oQh:
+    they read it with their row or group scales, while the shared expert
+    reads ``x``. ``groups`` is ``moe_router``'s. ``post_clamp`` clamps the gate
+    after SiLU; an infinite ``limit`` is the plain SwiGLU.
     """
     if select is not None:
         if shared_wide or x.ndim != 2 or x.shape[0] != 1:
@@ -834,14 +1060,26 @@ def moe_gate_up_swiglu(
             return None
         if sig.dtype != mx.float32 or biased.dtype != mx.float32 or E_r > 1024:
             return None
+        if not _groups_ok(groups, E_r):
+            return None
         indices = mx.zeros((1, sel_topk), dtype=mx.uint32)  # shape only
+    oqh = _oqh_mode(routed_gate, x_rot)
     fused_gu = routed_up is None
-    parts = [_affine_parts(m) for m in ((routed_gate,) if fused_gu else (routed_gate, routed_up))]
+    routed = (routed_gate,) if fused_gu else (routed_gate, routed_up)
+    parts = [_ROUTED_PARTS[oqh](m) for m in routed]
     if any(p is None for p in parts) or x.ndim != 2 or indices.ndim != 2:
         return None
     if fused_gu:
         parts = parts * 2
-    (gw, gs, gb, rbits, rgs), (uw, us, ub, ubits, ugs) = parts
+    if oqh and (x_rot.shape != x.shape or x_rot.dtype != x.dtype):
+        return None
+    if oqh == "rows":
+        # Any group width that the row layout divides passes the shape check.
+        (gw, gs, rbits), (uw, us, ubits) = parts
+        gb = ub = None
+        rgs = ugs = 128
+    else:
+        (gw, gs, gb, rbits, rgs), (uw, us, ub, ubits, ugs) = parts
     if (rbits, rgs) != (ubits, ugs) or gw.shape != uw.shape or gw.ndim != 3:
         return None
     T, K = x.shape
@@ -855,7 +1093,7 @@ def moe_gate_up_swiglu(
     topk = indices.shape[1]
     if x.dtype not in (mx.bfloat16, mx.float16) or gs.dtype != x.dtype or us.dtype != x.dtype:
         return None
-    if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
+    if not _expert_qmv_ok(rbits, rgs, N, K) or N % (rps * nsg):
         return None
     has_shared = shared_gate is not None
     if shared_wide and (not has_shared or not 2 <= T <= 8 or rps != 4):
@@ -864,13 +1102,30 @@ def moe_gate_up_swiglu(
         routes = [sig, biased, mx.array([sel_scaling], dtype=mx.float32)]
     else:
         routes = [indices]
-    inputs = [x] + routes + [mx.array([limit], dtype=mx.float32), gw, gs, gb, uw, us, ub]
+    limits = [mx.array([limit], dtype=mx.float32)]
+    if oqh == "rows":
+        g_views = _cached_expert_views(routed_gate, (gw, gs))
+        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us))
+        rows = g_views + u_views
+    else:
+        g_views = _cached_expert_views(routed_gate, (gw, gs, gb))
+        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us, ub))
+        rows = g_views + u_views
+    inputs = [x] + ([x_rot] if oqh else []) + routes + limits + rows
     template = [
         ("T", x.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
-        ("RGS", rgs), ("RPS", rps), ("NSG", nsg), ("ESTRIDE", estride), ("UP_OFF", up_off),
+        ("RPS", rps), ("NSG", nsg), ("ESTRIDE", estride), ("UP_OFF", up_off),
+        ("POST_CLAMP", post_clamp),
     ]
+    if oqh != "rows":
+        template.append(("RGS", rgs))
     if select is not None:
-        template += [("NE", E_r), ("SEL_NORM", int(bool(sel_norm) and sel_topk > 1))]
+        template += [
+            ("NE", E_r),
+            ("SEL_NORM", int(bool(sel_norm) and sel_topk > 1)),
+            ("GROUPS", groups[0]),
+            ("KEEP", groups[1]),
+        ]
     if has_shared:
         sparts = [_affine_parts(m) for m in (shared_gate, shared_up)]
         if any(p is None for p in sparts):
@@ -884,12 +1139,12 @@ def moe_gate_up_swiglu(
             # qmv_wide: groups decoded in 8-value sub-chunks, 8 lanes per row.
             if sbits not in (4, 5, 6, 8) or sgsz % 8 or K % sgsz or (K // sgsz) < 1:
                 return None
-        elif not _qmv_fast_ok(sbits, sgsz, N, K):
+        elif not _expert_qmv_ok(sbits, sgsz, N, K):
             return None
         inputs += [sgw, sgs, sgb, suw, sus, sub]
         template += [("SBITS", sbits), ("SGS", sgsz)]
     slot_major = _slot_major(T)
-    kernel = _gate_up_kernel(has_shared, shared_wide, slot_major, select is not None)
+    kernel = _gate_up_kernel(has_shared, shared_wide, slot_major, select is not None, oqh)
     STATS["moe_gate_up"] += 1
     tiles = N // (rps * nsg)
     slots = T * topk + 1 if shared_wide else T * (topk + int(has_shared))
@@ -942,8 +1197,9 @@ def moe_down_combine(
     shared_y: Optional[mx.array] = None,
     *,
     shared_act: Optional[mx.array] = None,
-    rps: int = 4,
+    rps: Optional[int] = None,
     nsg: int = 2,
+    act_rot: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
     """Routed down projections combined with the routing weights (+ shared).
 
@@ -952,30 +1208,46 @@ def moe_down_combine(
     last activation slot (``shared_down``), from ``shared_act`` [T, K] (the
     ``shared_wide`` gate/up output, with the multi-row qmv_wide arithmetic)
     or added from a precomputed ``shared_y`` [T, N].  Returns [T, N] in
-    ``act.dtype``.
+    ``act.dtype``. ``act_rot`` [T, TOPK, K] (the routed activations in the
+    experts' oQh basis) means the routed experts are oQh.
     """
-    p = _affine_parts(routed_down)
+    oqh = _oqh_mode(routed_down, act_rot)
+    p = _ROUTED_PARTS[oqh](routed_down)
     if p is None or act.ndim != 3 or scores.dtype != mx.float32:
         return None
-    dw, ds, db, rbits, rgs = p
+    if oqh == "rows":
+        dw, ds, rbits = p
+        db, rgs = None, 128
+    else:
+        dw, ds, db, rbits, rgs = p
     T, rt, K = act.shape
     E, N, _ = dw.shape
     topk = indices.shape[1]
     has_shared = shared_down is not None
     shared_wide = shared_act is not None
+    if rps is None:
+        rps = 2 if (T == 1 and not shared_wide and is_nax_available()) else 4
     if shared_wide and (not has_shared or shared_y is not None or rps != 4):
         return None
     if shared_wide and not 2 <= T <= 8:
         return None
     if rt != topk + int(has_shared and not shared_wide) or ds.dtype != act.dtype:
         return None
-    if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
+    if not _expert_qmv_ok(rbits, rgs, N, K) or N % (rps * nsg):
         return None
-    inputs = [act, indices, scores, dw, ds, db]
+    if oqh and (act_rot.shape != (T, topk, K) or act_rot.dtype != act.dtype):
+        return None
+    if oqh == "rows":
+        rows = _cached_expert_views(routed_down, (dw, ds))
+    else:
+        rows = _cached_expert_views(routed_down, (dw, ds, db))
+    inputs = [act] + ([act_rot] if oqh else []) + [indices, scores] + rows
     template = [
         ("T", act.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
-        ("RGS", rgs), ("RPS", rps), ("NSG", nsg),
+        ("RPS", rps), ("NSG", nsg),
     ]
+    if oqh != "rows":
+        template.append(("RGS", rgs))
     if has_shared:
         sp = _affine_parts(shared_down)
         if sp is None:
@@ -988,7 +1260,7 @@ def moe_down_combine(
                 return None
             if sbits not in (4, 5, 6, 8) or sgsz % 8 or K % sgsz or K in (64, 128):
                 return None
-        elif not _qmv_fast_ok(sbits, sgsz, N, K):
+        elif not _expert_qmv_ok(sbits, sgsz, N, K):
             return None
         inputs += [sdw, sds, sdb] + ([shared_act] if shared_wide else [])
         template += [("SBITS", sbits), ("SGS", sgsz)]
@@ -997,7 +1269,7 @@ def moe_down_combine(
             return None
         inputs.append(shared_y)
     slot_major = _slot_major(T)
-    kernel = _down_kernel(has_shared, shared_y is not None, slot_major, shared_wide)
+    kernel = _down_kernel(has_shared, shared_y is not None, slot_major, shared_wide, oqh)
     STATS["moe_down"] += 1
     if shared_wide:
         STATS["moe_down_shared_wide"] += 1
@@ -1245,7 +1517,7 @@ _DSA_SCORES_SOURCE = r"""
         accum += max(hs[h][row][j], 0.0f) * weight;
       }
       const bool valid = key < pool_len && (key + 1) * KPOOL - 1 <= qpos0 + row;
-      scores[size_t(row) * P + key] = valid ? static_cast<T>(accum) : static_cast<T>(-1e30f);
+      scores[size_t(row) * P + key] = valid ? static_cast<O>(accum) : static_cast<O>(-1e30f);
     }
   }
 """
@@ -1271,13 +1543,14 @@ def dsa_decode_scores(
     kpool: int,
     *,
     nsg: int = 8,
+    out_dtype: Optional[mx.Dtype] = None,
 ) -> Optional[mx.array]:
     """Masked indexer scores for L <= 8 query rows of one sequence.
 
     ``q`` [1, L, H, D], ``pool_keys`` [1, P, D],
     ``weights`` [1, L, H] (already scaled, q dtype).  Returns [1, L, P]
     scores equal to the padded Steel kernel followed by the validity
-    ``mx.where``.
+    ``mx.where``, in ``out_dtype`` (fp32: the unrounded head sum) or q's dtype.
     """
     if q.ndim != 4 or q.shape[0] != 1 or pool_keys.ndim != 3 or pool_keys.shape[0] != 1:
         return None
@@ -1298,11 +1571,14 @@ def dsa_decode_scores(
             mx.array([query_pos0], dtype=mx.int32),
             mx.array([pool_len, P], dtype=mx.int32),
         ],
-        template=[("T", q.dtype), ("L", L), ("HEADS", H), ("DIM", D), ("NSG", nsg), ("KPOOL", kpool)],
+        template=[
+            ("T", q.dtype), ("O", out_dtype or q.dtype), ("L", L), ("HEADS", H),
+            ("DIM", D), ("NSG", nsg), ("KPOOL", kpool),
+        ],
         grid=(32 * ((P + 7) // 8), nsg, 1),
         threadgroup=(32, nsg, 1),
         output_shapes=[(1, L, P)],
-        output_dtypes=[q.dtype],
+        output_dtypes=[out_dtype or q.dtype],
     )[0]
 
 
@@ -1809,7 +2085,7 @@ _DSA_ROWS_SCORES_SOURCE = r"""
   const device T* qr = q + size_t(row) * H * D;
   threadgroup T qs[TH * LDS];
   threadgroup T ks[TK * LDS];
-  const float sbf = static_cast<float>(scale[0]);
+  const float sbf = FP32 ? 1.0f : static_cast<float>(scale[0]);
   const short qid = short(lane / 4);
   const short fm = (qid & 4) + short((lane / 2) % 4);
   const short fn = (qid & 2) * 2 + short(lane % 2) * 2;
@@ -1854,7 +2130,8 @@ _DSA_ROWS_SCORES_SOURCE = r"""
       simdgroup_multiply_accumulate(acc[1], a, b[1], acc[1]);
     }
   }
-  const T lowest = lowest_in[0];
+  using S = metal::conditional_t<FP32, float, T>;
+  const S lowest = lowest_in[0];
   const int h = h0 + sh * 8 + fm;
   for (int j = 0; j < 2; j++) {
     const int k = k0 + (sk * 2 + j) * 8 + fn;
@@ -1865,7 +2142,8 @@ _DSA_ROWS_SCORES_SOURCE = r"""
 #else
         const bool ok = sel[k + e] >= 0;
 #endif
-        const T v = static_cast<T>(acc[j].thread_elements()[e]);
+        const float dot = acc[j].thread_elements()[e];
+        const S v = static_cast<S>(FP32 ? dot * scale[0] : dot);
         scores[(size_t(row) * H + h) * W + k + e] = ok ? v : lowest;
       }
     }
@@ -1882,7 +2160,7 @@ _DSA_ROWS_PV_SOURCE = r"""
   const int row = int(threadgroup_position_in_grid.z);
   const int kv_len = int(kv_lens[row]);
   const device int* sel = idx + size_t(row) * W;
-  const device T* pr = probs + size_t(row) * H * W;
+  const device auto* pr = probs + size_t(row) * H * W;
   const short qid = short(lane / 4);
   const short fm = (qid & 4) + short((lane / 2) % 4);
   const short fn = (qid & 2) * 2 + short(lane % 2) * 2;
@@ -1900,13 +2178,13 @@ _DSA_ROWS_PV_SOURCE = r"""
   auto fetch = [&](int k) {
     const int ka = k + fn;
     for (int i = 0; i < 2; i++) {
-      const device T* prow = pr + size_t(h0 + i * 8 + fm) * W;
+      const device auto* prow = pr + size_t(h0 + i * 8 + fm) * W;
       na[i][0] = ka < W ? static_cast<float>(prow[ka]) : 0.0f;
       na[i][1] = ka + 1 < W ? static_cast<float>(prow[ka + 1]) : 0.0f;
     }
     const int kr = k + fm;
     const int raw = kr < W ? sel[kr] : 0;
-    const device T* vrow = kv + size_t(metal::min(metal::max(raw, 0), kv_len - 1)) * D;
+    const device T* vrow = kv + size_t(metal::min(metal::max(raw, 0), kv_len - 1)) * KD;
     for (int j = 0; j < 2; j++) {
       const int d = d0 + j * 8 + fn;
       nb[j][0] = kr < W ? static_cast<float>(vrow[d]) : 0.0f;
@@ -2001,6 +2279,9 @@ def dsa_attention_rows(
     kv_lens: mx.array,
     scale: float,
     valid: Optional[mx.array] = None,
+    *,
+    fp32_scores: bool = False,
+    value_dim: Optional[int] = None,
 ) -> Optional[mx.array]:
     """Sparse attention of R one-token rows over their selected latent rows,
     each row as its decode step computes it (gather + SDPA fallback).
@@ -2009,52 +2290,61 @@ def dsa_attention_rows(
     ``idx`` [R, W] int32 selected rows (-1 = unused), ``kv_lens`` [R] int32
     (each row's keys, for the index clamp), ``valid`` [R, W] bool for a
     row's mask beyond ``idx >= 0``. Returns [R, H, D] or None when not
-    covered (NAX GPUs run other GEMMs; W <= 512 changes their kernels)."""
+    covered (NAX GPUs run other GEMMs; W <= 512 changes their kernels).
+    ``fp32_scores`` keeps scores and probabilities in fp32, on every GPU, and
+    ``value_dim`` reads only the leading columns of ``kv`` as values."""
     if q_lat.ndim != 3 or kv.ndim != 2 or idx.ndim != 2 or idx.dtype != mx.int32:
         return None
     R, H, D = q_lat.shape
     W = idx.shape[1]
     if kv.shape[1] != D or idx.shape[0] != R or kv_lens.shape != (R,):
         return None
-    if kv.dtype != q_lat.dtype or not dsa_attention_rows_supported(
-        H, D, W, q_lat.dtype
-    ):
+    values = value_dim or D
+    if fp32_scores:
+        covered = H % 16 == 0 and D % 32 == 0 and q_lat.dtype in (mx.bfloat16, mx.float16)
+    else:
+        covered = dsa_attention_rows_supported(H, D, W, q_lat.dtype)
+    if kv.dtype != q_lat.dtype or values % 16 or not covered:
         return None
+    score_dtype = mx.float32 if fp32_scores else q_lat.dtype
     masked = valid is not None
     inputs = [
         q_lat,
         kv,
         idx,
         kv_lens.astype(mx.int32),
-        mx.array([scale], dtype=q_lat.dtype),
-        mx.array([mx.finfo(q_lat.dtype).min], dtype=q_lat.dtype),
+        mx.array([scale], dtype=score_dtype),
+        mx.array([mx.finfo(score_dtype).min], dtype=score_dtype),
     ]
     if masked:
         inputs.append(valid)
     STATS["dsa_rows_attention"] += 1
     scores = _dsa_rows_scores_kernel(masked)(
         inputs=inputs,
-        template=[("T", q_lat.dtype), ("H", H), ("D", D), ("W", W)],
+        template=[
+            ("T", q_lat.dtype), ("H", H), ("D", D), ("W", W), ("FP32", fp32_scores)
+        ],
         grid=(128 * ((W + 31) // 32), H // 16, R),
         threadgroup=(128, 1, 1),
         output_shapes=[(R, H, W)],
-        output_dtypes=[q_lat.dtype],
+        output_dtypes=[score_dtype],
     )[0]
     probs = mx.softmax(scores, axis=-1, precise=True)
-    parts, size = _splitk_partitions(H, D, W)
+    parts, size = _splitk_partitions(H, values, W)
     return _dsa_rows_pv_kernel()(
         inputs=[probs, kv, idx, kv_lens.astype(mx.int32)],
         template=[
             ("T", q_lat.dtype),
             ("H", H),
-            ("D", D),
+            ("D", values),
+            ("KD", D),
             ("W", W),
             ("NP", parts),
             ("PSZ", size),
         ],
-        grid=(32 * parts * (D // 16), H // 16, R),
+        grid=(32 * parts * (values // 16), H // 16, R),
         threadgroup=(32 * parts, 1, 1),
-        output_shapes=[(R, H, D)],
+        output_shapes=[(R, H, values)],
         output_dtypes=[q_lat.dtype],
     )[0]
 
@@ -2064,8 +2354,8 @@ def dsa_attention_rows(
 # ---------------------------------------------------------------------------
 #
 # Everything between the fused input projection and o_proj of a
-# Glm5NextLinearAttention layer, for one sequence and T <= 8 tokens, in one
-# dispatch with one 1024-thread threadgroup per head:
+# Glm5NextLinearAttention layer, for B sequences of T <= 8 tokens each, in one
+# dispatch with one 1024-thread threadgroup per (head, sequence):
 #
 #   1. depthwise short conv over [conv_state, q|k|v] + SiLU (bf16), and the
 #      new conv state (MLX depthwise_conv_1d + the compiled nn.silu);
@@ -2083,6 +2373,23 @@ def dsa_attention_rows(
 # to its dtype here too and products are never contracted into the adds that
 # consumed them in a different kernel.
 _KDA_SOURCE = r"""
+  // Per-sequence rows (grid y); B == 1 reads row 0 only.
+  const size_t bb = size_t(threadgroup_position_in_grid.y);
+  const device T* proj = proj_rows + bb * size_t(TOK * PROJ_W);
+#if HAS_CONV_STATE
+  const device T* conv_state = conv_state_rows + bb * size_t(9 * QKV);
+#endif
+#if HAS_STATE
+  const device float* state_in = state_in_rows + bb * size_t(QKV) * size_t(DK);
+#endif
+#if PRE_AG
+  const device T* a_pre = a_pre_rows + bb * size_t(TOK * QKV);
+  const device T* gate_pre = gate_pre_rows + bb * size_t(TOK * QKV);
+#endif
+  device T* y = y_rows + bb * size_t(TOK * QKV);
+  device T* conv_state_out = conv_state_out_rows + bb * size_t(9 * QKV);
+  device float* state_out = state_out_rows + bb * size_t(QKV) * size_t(DK);
+
   constexpr int CK = 4;
   constexpr int NROW = CK - 1 + TOK;
   constexpr int NP = 3 * QKV;
@@ -2343,13 +2650,13 @@ def _kda_kernel(
     pre_ag: bool,
     gate5: bool = False,
 ):
-    inputs = ["proj", "conv_w", "a_log", "dt_bias", "norm_w", "consts"]
+    inputs = ["proj_rows", "conv_w", "a_log", "dt_bias", "norm_w", "consts"]
     if has_conv_state:
-        inputs.append("conv_state")
+        inputs.append("conv_state_rows")
     if has_state:
-        inputs.append("state_in")
+        inputs.append("state_in_rows")
     if pre_ag:
-        inputs += ["a_pre", "gate_pre"]
+        inputs += ["a_pre_rows", "gate_pre_rows"]
     else:
         inputs += ["fb_w", "fb_s", "fb_b", "gb_w", "gb_s", "gb_b"]
     return mx.fast.metal_kernel(
@@ -2358,7 +2665,7 @@ def _kda_kernel(
             f"{'_q5' if gate5 else ''}"
         ),
         input_names=inputs,
-        output_names=["y", "conv_state_out", "state_out"],
+        output_names=["y_rows", "conv_state_out_rows", "state_out_rows"],
         header=_QMV_HEADER,
         source=_source(
             _KDA_SOURCE,
@@ -2393,18 +2700,19 @@ def kda_decode_step(
     a_pre: Optional[mx.array] = None,
     gate_pre: Optional[mx.array] = None,
 ):
-    """Fused KDA layer body for one sequence and T <= 8 tokens.
+    """Fused KDA layer body for B sequences of T <= 8 tokens each.
 
-    ``proj`` is the fused q|k|v|f_a|g_a|b projection [1, T, W] (bf16/fp16).
+    ``proj`` is the fused q|k|v|f_a|g_a|b projection [B, T, W] (bf16/fp16).
     The forget/output gate projections are either the affine quantized
     ``f_b``/``g_b`` layers (K == 128, 4- or 8-bit: MLX's qmv_quad path) or
-    precomputed ``a_pre``/``gate_pre`` [1, T, H * Dk]. Returns
-    ``(y [1, T, H * Dk], conv_state [1, 3, 3 * H * Dk], state [1, H, Dk, Dk])``
-    or None when the shapes are not covered.
+    precomputed ``a_pre``/``gate_pre`` [B, T, H * Dk]. Returns
+    ``(y [B, T, H * Dk], conv_state [B, 3, 3 * H * Dk], state [B, H, Dk, Dk])``
+    or None when the shapes are not covered. Each sequence's rows equal the
+    B == 1 call on that sequence's inputs.
     """
-    if proj.ndim != 3 or proj.shape[0] != 1 or proj.dtype not in (mx.bfloat16, mx.float16):
+    if proj.ndim != 3 or proj.dtype not in (mx.bfloat16, mx.float16):
         return None
-    _, T, width = proj.shape
+    B, T, width = proj.shape
     qkv = heads * head_dim
     if not 1 <= T <= 8 or head_dim != 128 or heads < 1:
         return None
@@ -2417,11 +2725,11 @@ def kda_decode_step(
     if dt_bias.size != qkv or dt_bias.dtype != mx.float32:
         return None
     if conv_state is not None and (
-        conv_state.shape != (1, 3, 3 * qkv) or conv_state.dtype != proj.dtype
+        conv_state.shape != (B, 3, 3 * qkv) or conv_state.dtype != proj.dtype
     ):
         return None
     if state is not None and (
-        state.shape != (1, heads, head_dim, head_dim) or state.dtype != mx.float32
+        state.shape != (B, heads, head_dim, head_dim) or state.dtype != mx.float32
     ):
         return None
     pre = a_pre is not None
@@ -2429,7 +2737,7 @@ def kda_decode_step(
     template = [("T", proj.dtype), ("TOK", T), ("DK", head_dim), ("QKV", qkv),
                 ("PROJ_W", width), ("OFF_FA", off_fa), ("OFF_GA", off_ga), ("OFF_B", off_b)]
     if pre:
-        if gate_pre is None or a_pre.shape != (1, T, qkv) or gate_pre.shape != (1, T, qkv):
+        if gate_pre is None or a_pre.shape != (B, T, qkv) or gate_pre.shape != (B, T, qkv):
             return None
         if a_pre.dtype != proj.dtype or gate_pre.dtype != proj.dtype:
             return None
@@ -2469,9 +2777,9 @@ def kda_decode_step(
     y, conv_out, state_out = kernel(
         inputs=inputs,
         template=template,
-        grid=(1024 * heads, 1, 1),
+        grid=(1024 * heads, B, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(1, T, qkv), (1, 3, 3 * qkv), (1, heads, head_dim, head_dim)],
+        output_shapes=[(B, T, qkv), (B, 3, 3 * qkv), (B, heads, head_dim, head_dim)],
         output_dtypes=[proj.dtype, proj.dtype, mx.float32],
     )
     return y, conv_out, state_out
@@ -2546,57 +2854,9 @@ _ROUTER_LOGITS_SOURCE = r"""
 _ROUTER_SELECT_SOURCE = r"""
   const uint lane = thread_index_in_simdgroup;
   const int tok = int(threadgroup_position_in_grid.x);
-  constexpr int PER = (E + 31) / 32;
-  const device float* bz = biased + size_t(tok) * E;
   const device float* sz = sig + size_t(tok) * E;
-  float vals[PER];
-  bool taken[PER];
-  for (int j = 0; j < PER; j++) {
-    const int e = j * 32 + int(lane);
-    vals[j] = e < E ? bz[e] : -INFINITY;
-    taken[j] = e >= E;
-  }
   int picked[TOPK];
-  for (int r = 0; r < TOPK; r++) {
-    // Best remaining candidate of this lane: highest value, lowest index.
-    float best = -INFINITY;
-    int best_e = 0x7fffffff;
-    for (int j = 0; j < PER; j++) {
-      const int e = j * 32 + int(lane);
-      if (!taken[j] && !isnan(vals[j]) &&
-          (best_e == 0x7fffffff || vals[j] > best || (vals[j] == best && e < best_e))) {
-        best = vals[j];
-        best_e = e;
-      }
-    }
-    for (ushort off = 16; off >= 1; off >>= 1) {
-      float ob = simd_shuffle_xor(best, off);
-      int oe = simd_shuffle_xor(best_e, off);
-      const bool other_better = oe != 0x7fffffff &&
-          (best_e == 0x7fffffff || ob > best || (ob == best && oe < best_e));
-      if (other_better) {
-        best = ob;
-        best_e = oe;
-      }
-    }
-    if (best_e == 0x7fffffff) {
-      // Only NaNs remain (uniform branch): argpartition's sort places them
-      // after every number, lowest index first.
-      for (int j = 0; j < PER; j++) {
-        const int e = j * 32 + int(lane);
-        if (!taken[j] && e < best_e) {
-          best_e = e;
-        }
-      }
-      for (ushort off = 16; off >= 1; off >>= 1) {
-        best_e = min(best_e, simd_shuffle_xor(best_e, off));
-      }
-    }
-    picked[r] = best_e;
-    if ((best_e % 32) == int(lane)) {
-      taken[best_e / 32] = true;
-    }
-  }
+  glm_router_topk<E, TOPK, GROUPS, KEEP>(biased + size_t(tok) * E, lane, picked);
   if (lane == 0) {
     float total = 0.0f;
     float gathered[TOPK];
@@ -2631,6 +2891,7 @@ def _router_select_kernel():
         name="glm5_router_select",
         input_names=["sig", "biased", "scaling"],
         output_names=["indices", "scores"],
+        header=_QMV_HEADER,
         source=_ROUTER_SELECT_SOURCE,
     )
 
@@ -2663,6 +2924,11 @@ def moe_router_logits(x: mx.array, weight: mx.array, bias: mx.array):
     return sig, biased
 
 
+def _groups_ok(groups: tuple[int, int], experts: int) -> bool:
+    count, keep = groups
+    return count == 1 or (experts % (32 * count) == 0 and 1 <= keep <= count)
+
+
 def moe_router(
     x: mx.array,
     weight: mx.array,
@@ -2670,8 +2936,10 @@ def moe_router(
     top_k: int,
     scaling: float,
     norm_topk_prob: bool,
+    groups: tuple[int, int] = (1, 1),
 ):
-    """``group_expert_select(x.astype(f32) @ weight.T, bias, ...)`` for n_group == 1.
+    """``group_expert_select(x.astype(f32) @ weight.T, bias, ...)`` with ``groups``
+    = ``(n_group, topk_group)``.
 
     ``x`` [T, K] (one-token rows; bf16/fp16/fp32), ``weight`` [E, K] fp32
     (or ``router_weights``' BF16 copy of it), ``bias`` [E] fp32. Returns
@@ -2693,7 +2961,7 @@ def moe_router(
     # E < 4096 and K < 16 * E; full 128-wide blocks and whole 16-row tiles.
     if E < 16 or E >= 4096 or K >= 16 * E or K <= 64 or K % 128 or E % 16:
         return None
-    if not 1 <= top_k <= min(32, E) or E > 1024:
+    if not 1 <= top_k <= min(32, E) or E > 1024 or not _groups_ok(groups, E):
         return None
     rows_per_simd = 1
     sig, biased = _router_logits_kernel()(
@@ -2707,7 +2975,13 @@ def moe_router(
     threads = 32  # one simdgroup per token (eight selection rounds)
     indices, scores = _router_select_kernel()(
         inputs=[sig, biased, mx.array([scaling], dtype=mx.float32)],
-        template=[("E", E), ("TOPK", top_k), ("NORM", int(bool(norm_topk_prob) and top_k > 1))],
+        template=[
+            ("E", E),
+            ("TOPK", top_k),
+            ("NORM", int(bool(norm_topk_prob) and top_k > 1)),
+            ("GROUPS", groups[0]),
+            ("KEEP", groups[1]),
+        ],
         grid=(threads * T, 1, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[(T, top_k), (T, top_k)],

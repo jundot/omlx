@@ -193,6 +193,12 @@ def test_nax_packed_attention_matches_native(start, length, pooled_count):
     assert nax is not None
     diff = mx.linalg.norm(nax.astype(mx.float32) - native) / mx.linalg.norm(native)
     assert float(diff) < 5e-3
+    head, tail = mx.split(q, [448], axis=-1)
+    split = nax_packed_sparse_attention(
+        mx.concatenate([head, mx.zeros_like(tail)], axis=-1),
+        window, pooled, ci, sinks, 512**-0.5, start, 4, 128, q_tail=tail,
+    )
+    assert mx.array_equal(split, nax)
 
 
 @pytest.mark.skipif(
@@ -211,3 +217,5 @@ def test_short_chunk_over_long_context_keeps_the_native_kernel():
             q, window, pooled, ci, sinks, 512**-0.5, rows * 4, 4, 128
         )
         assert (out is not None) == used
+    wide = (q, window, pooled, ci, sinks, 512**-0.5, rows * 4, 4, 128)
+    assert nax_packed_sparse_attention(*wide, wide=True) is not None

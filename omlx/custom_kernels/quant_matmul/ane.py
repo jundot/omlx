@@ -281,6 +281,23 @@ def ane_available() -> bool:
     )
 
 
+def ane_fw_events_available() -> bool:
+    """Whether ANE firmware-to-firmware shared Metal events are usable."""
+    return bool(
+        _ext is not None
+        and hasattr(_ext, "ane_fw_events_available")
+        and _ext.ane_fw_events_available()
+    )
+
+
+def ane_pair_shared_inputs(model0, model1) -> bool:
+    """Share one input IOSurface across a dual-ANE procedure pair."""
+    if _ext is None or not hasattr(_ext, "ane_pair_shared_inputs"):
+        return False
+    _ext.ane_pair_shared_inputs(model0, model1)
+    return True
+
+
 def ane_hybrid_nax_enabled() -> bool:
     """Whether ANE hybrid GPU suffixes currently select bundled NAX QMM."""
     return bool(
@@ -720,4 +737,67 @@ def ane_dual_cpu_fp16_q4_swiglu_down_t(
         group_size,
         cpu_threads,
         cpu_shared_resource,
+    )
+
+
+def ane_dual_only_t(
+    x: mx.array,
+    ane_model0,
+    ane_model1,
+    *,
+    fuse_swiglu: bool = False,
+    profile_category: int = 0,
+) -> mx.array:
+    if _ext is None or not hasattr(_ext, "ane_dual_only_t"):
+        raise RuntimeError("Dual ANE-only native kernel is unavailable")
+    return _ext.ane_dual_only_t(
+        x,
+        ane_model0,
+        ane_model1,
+        fuse_swiglu,
+        profile_category,
+    )
+
+
+def ane_dual_launch(
+    x: mx.array,
+    ane_model0,
+    ane_model1,
+    *,
+    slot: int = 0,
+    profile_category: int = 0,
+) -> mx.array:
+    if _ext is None or not hasattr(_ext, "ane_dual_launch"):
+        raise RuntimeError("Dual ANE async launch native kernel is unavailable")
+    return _ext.ane_dual_launch(
+        x,
+        ane_model0,
+        ane_model1,
+        slot,
+        profile_category,
+    )
+
+
+def ane_dual_consume(
+    token: mx.array,
+    ane_model0,
+    ane_model1,
+    *,
+    slot: int = 0,
+    fuse_swiglu: bool = False,
+    profile_category: int = 0,
+    gpu_suffix: mx.array | None = None,
+    output_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    if _ext is None or not hasattr(_ext, "ane_dual_consume"):
+        raise RuntimeError("Dual ANE async consume native kernel is unavailable")
+    return _ext.ane_dual_consume(
+        token,
+        ane_model0,
+        ane_model1,
+        slot,
+        fuse_swiglu,
+        profile_category,
+        gpu_suffix,
+        output_dtype,
     )

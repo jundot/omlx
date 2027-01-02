@@ -74,10 +74,7 @@ _RUSAGE_INFO_V4 = 4
 _PROC_PGRP_ONLY = 2
 
 
-# task_vm_info from /usr/include/mach/task_info.h (rev7). Metal buffers are
-# charged to ledger_tag_graphics_footprint, so phys_footprint minus that tag
-# is the CPU-side footprint. The kernel fills only whole revisions that fit
-# the caller's count, so the struct must span a complete revision.
+# macOS: task_info (mach/task_info.h, rev7) fills only whole revisions that fit.
 class _TaskVMInfo(ctypes.Structure):
     _fields_ = [
         ("virtual_size", ctypes.c_uint64),
@@ -256,6 +253,20 @@ def get_lifetime_max_phys_footprint(pid: int | None = None) -> int:
     return info.ri_lifetime_max_phys_footprint
 
 
+def get_non_graphics_footprint() -> int:
+    """Return the part of phys_footprint outside Metal allocations.
+
+    Read all three counters together. A buffer can move from resident to
+    compressed graphics between two task_info calls without leaving MLX.
+    """
+    info = _read_task_vm_info()
+    if info is None:
+        return get_phys_footprint()
+    resident = max(0, int(info.ledger_tag_graphics_footprint))
+    compressed = max(0, int(info.ledger_tag_graphics_footprint_compressed))
+    return max(0, int(info.phys_footprint) - resident - compressed)
+
+
 def get_graphics_footprint() -> int:
     """Return this process's graphics (Metal/IOGPU) footprint in bytes.
 
@@ -267,16 +278,27 @@ def get_graphics_footprint() -> int:
         Bytes, or 0 on non-Darwin platforms, older kernels without the rev3
         ledger fields, or if the task_info call fails.
     """
+    info = _read_task_vm_info()
+    return max(0, int(info.ledger_tag_graphics_footprint)) if info else 0
+
+
+def get_graphics_footprint_compressed() -> int:
+    """Return this process's compressed graphics footprint in bytes."""
+    info = _read_task_vm_info()
+    return max(0, int(info.ledger_tag_graphics_footprint_compressed)) if info else 0
+
+
+def _read_task_vm_info() -> "_TaskVMInfo | None":
     if _task_info is None or _mach_task_self is None:
-        return 0
+        return None
     info = _TaskVMInfo()
     count = ctypes.c_uint(_TASK_VM_INFO_COUNT)
     rc = _task_info(
         _mach_task_self.value, _TASK_VM_INFO, ctypes.byref(info), ctypes.byref(count)
     )
     if rc != 0 or count.value < _TASK_VM_INFO_GRAPHICS_COUNT:
-        return 0
-    return max(0, int(info.ledger_tag_graphics_footprint))
+        return None
+    return info
 
 
 def release_free_malloc_memory() -> None:

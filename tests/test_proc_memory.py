@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from omlx.utils import metal_sync
 from omlx.utils.proc_memory import (
     get_lifetime_max_phys_footprint,
     get_phys_footprint,
@@ -125,6 +126,17 @@ class TestMetalReleaseLag:
         graphics[0] = 13.1 * self.GB
         assert metal_sync.unreleased_graphics_bytes(13 * self.GB) == 0
 
+    def test_pytorch_mps_bytes_are_live_not_pending_release(self, monkeypatch):
+        graphics = [4.1 * self.GB]
+        monkeypatch.setattr(
+            metal_sync, "get_graphics_footprint", lambda: int(graphics[0])
+        )
+        monkeypatch.setattr(metal_sync, "_torch_mps_bytes", 0)
+        assert metal_sync.unreleased_graphics_bytes(4 * self.GB) == 0
+        graphics[0] = 13.1 * self.GB
+        metal_sync.record_torch_mps_bytes(9 * self.GB)
+        assert metal_sync.unreleased_graphics_bytes(4 * self.GB) == 0
+
     def test_settled_level_follows_the_recent_window(self, monkeypatch):
         from omlx.utils import metal_sync
 
@@ -138,3 +150,15 @@ class TestMetalReleaseLag:
         assert metal_sync.unreleased_graphics_bytes(18 * self.GB) == 1 * self.GB
         now[0] += metal_sync._RESIDUAL_WINDOW_S
         assert metal_sync.unreleased_graphics_bytes(18 * self.GB) == 0
+
+    def test_cached_lag_decays_as_graphics_footprint_settles(self, monkeypatch):
+        graphics = [20 * self.GB]
+        monkeypatch.setattr(metal_sync, "get_graphics_footprint", lambda: graphics[0])
+        metal_sync.unreleased_graphics_bytes(20 * self.GB)
+        assert metal_sync.unreleased_graphics_bytes(12 * self.GB) == 8 * self.GB
+        for footprint, lag in ((20, 8), (15, 3), (12, 0), (16, 0)):
+            graphics[0] = footprint * self.GB
+            assert (
+                metal_sync.unreleased_graphics_bytes(12 * self.GB, fresh=False)
+                == lag * self.GB
+            )

@@ -10,6 +10,9 @@ from typing import Any
 
 import mlx.core as mx
 
+from ..._torch_stub import install as install_torch_stub
+from ...model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+
 logger = logging.getLogger(__name__)
 
 _VENDOR_MLX_VLM = Path(__file__).resolve().parent / "vendor" / "mlx_vlm"
@@ -32,12 +35,16 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         return False
 
     try:
+        # transformers: import-checks remote tokenizer code; xgrammar imports torch.
+        install_torch_stub()
         import mlx_vlm
         import mlx_vlm.models
 
         _append_package_path(mlx_vlm, _VENDOR_MLX_VLM)
         _append_package_path(mlx_vlm.models, _VENDOR_MLX_VLM / "models")
         importlib.import_module("mlx_vlm.models.qwen4_exp")
+        for model_type in QWEN4_EXP_MODEL_TYPES:
+            mlx_vlm.utils.MODEL_REMAPPING.setdefault(model_type, "qwen4_exp")
         from mlx_vlm.models.qwen3_5 import language as qwen35_language
 
         from ..mlx_vlm_mtp import (
@@ -98,7 +105,7 @@ def _patch_prompt_utils() -> None:
         return
 
     def get_message_json(model_type, *args, **kwargs):
-        if model_type == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_type):
             model_type = "qwen3_5_moe"
         return current(model_type, *args, **kwargs)
 
@@ -170,6 +177,7 @@ def configure_qwen4_exp_runtime(
     mode: str | None = None,
     *,
     mtp_enabled: bool = False,
+    mtp_head_kv_bits: int | None = None,
 ) -> str:
     """Select PLE storage and optional Lightning MTP before construction."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -179,7 +187,9 @@ def configure_qwen4_exp_runtime(
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
-    mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
+    mtp_runtime = configure_mtp_runtime(
+        model_path, enabled=mtp_enabled, head_kv_bits=mtp_head_kv_bits
+    )
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(

@@ -164,7 +164,7 @@ def test_preflight_does_not_charge_a_resumed_request_for_its_own_reserve():
     cache = KVCache()
     keys = mx.zeros((1, 1, 256, 8), dtype=mx.float16)
     cache.update_and_fetch(keys, keys)
-    sched_mod._grow_kv_capacity(cache, 4096)
+    sched_mod.grow_kv_capacity(cache, 4096)
     spare = sched_mod._reserved_spare_bytes([cache])
     assert spare == (4096 - 256) * 8 * 2 * 2
 
@@ -263,6 +263,38 @@ def test_current_usage_discounts_pool_release_the_kernel_still_charges():
         assert scheduler._current_usage_bytes() == 40 * gb
         # MLX released its 8 GB pool; the ledgers still charge it.
         assert scheduler._current_usage_bytes() == 32 * gb
+
+
+def test_current_usage_counts_a_kept_turn_until_its_store_releases_it():
+    gb = 1024**3
+    scheduler = _make_scheduler()
+    scheduler._kept_turn_cache = SimpleNamespace(request_id="turn", nbytes=4 * gb)
+    scheduler.requests = {"turn": object()}
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=9 * gb),
+        patch("omlx.scheduler.get_phys_footprint", return_value=10 * gb),
+    ):
+        assert scheduler._current_usage_bytes() == 10 * gb
+        scheduler.requests.clear()
+        assert scheduler._current_usage_bytes() == 6 * gb
+
+
+def test_route_preflight_usage_does_not_double_subtract_settled_metal_lag():
+    gb = 1024**3
+    scheduler = _make_scheduler()
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=22 * gb),
+        patch("omlx.scheduler.mx.get_cache_memory", side_effect=[8 * gb, 0]),
+        patch("omlx.scheduler.get_phys_footprint", return_value=40 * gb) as phys,
+        patch(
+            "omlx.utils.metal_sync.get_graphics_footprint", return_value=30 * gb
+        ) as graphics,
+    ):
+        scheduler._current_usage_bytes()
+        assert scheduler._current_usage_bytes() == 32 * gb
+        phys.return_value = 32 * gb
+        graphics.return_value = 22 * gb
+        assert scheduler._current_usage_bytes(refresh_mlx_active=False) == 32 * gb
 
 
 def test_current_usage_falls_back_to_local_hot_cache_counter():
@@ -614,6 +646,58 @@ def test_preflight_rejection_path_invokes_release_helper():
 
     release_spy.assert_any_call(req.request_id)
     assert req.request_id not in scheduler.requests
+
+
+def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "unused",
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=10 * 1024**2,
+        hot_cache_only=True,
+    )
+    cache = BlockAwarePrefixCache(
+        model=SimpleNamespace(layers=[object()]),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    scheduler = _make_scheduler()
+    scheduler.model.restore_cache = None
+    scheduler.block_aware_cache = cache
+    scheduler.paged_cache_manager = paged
+    scheduler.batch_generator = MagicMock()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    keys = mx.ones((1, 1, 8, 1))
+    kv = [{"state": (keys, keys), "meta_state": (8,), "class_name": "KVCache"}]
+    req = _make_request(16)
+    scheduler.requests[req.request_id] = req
+    scheduler.waiting.append(req)
+    scheduler.running["first"] = _make_request(1)
+
+    try:
+        stored = cache.store_cache("stored", list(range(8)), kv)
+        prefix_hashes = {paged.blocks[i].block_hash for i in stored.block_ids}
+        cache.clear_request_entry("stored")
+        paged.release_for_eviction(stored.block_ids)
+        with (
+            patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+            patch("omlx.scheduler.get_phys_footprint", return_value=0),
+            patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+        ):
+            scheduler._schedule_waiting()
+            assert list(scheduler.waiting) == [req]
+            assert req.cached_tokens == 0
+            assert scheduler.get_active_hot_cache_block_hashes() == prefix_hashes
+
+            scheduler._memory_hard_limit_bytes = 10**18
+            scheduler._prepare_prefix_cache_for_request(req, admitted=1)
+
+        assert req.cached_tokens == 8
+    finally:
+        ssd.close()
 
 
 def test_vlm_preflight_rejects_oversize_request():
@@ -1076,6 +1160,32 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
     assert current + old_peak > limit
 
 
+def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size():
+    cached = 32768
+    scheduler = _make_scheduler()
+    scheduler._prefill_min_chunk_tokens = 32
+    scheduler.model = SimpleNamespace(config=_ModelConfig(), layers=[])
+    scheduler._set_model_info_for_monitor()
+    scheduler._prefill_transient_tracker = None
+    baseline = scheduler._predicted_chunk_transient(512, cached)
+    reserve = 225 * 1024**2
+    scheduler.model._language_model = SimpleNamespace(
+        _omlx_prefill_scratch_bytes=reserve, _omlx_prefill_scratch_min_tokens=512
+    )
+    scheduler._set_model_info_for_monitor()
+
+    assert scheduler._predicted_chunk_transient(512, cached) == pytest.approx(
+        baseline + reserve * Scheduler._PREFILL_TRANSIENT_SAFETY
+    )
+    headroom = baseline + reserve / 2
+    fitting = scheduler._largest_fitting_prefill_chunk(
+        4096, 32, headroom, cached, gathered_core=False
+    )
+    assert fitting == 480
+    assert scheduler._predicted_chunk_transient(fitting, cached) <= headroom
+    assert scheduler._predicted_chunk_transient(fitting + 32, cached) > headroom
+
+
 def test_preflight_charges_observed_max_transient():
     """A session's observed max chunk transient converts a would-be
     mid-prefill abort into an upfront 400."""
@@ -1222,13 +1332,6 @@ def _attach_qwen4_profile(scheduler: Scheduler) -> None:
 
 
 def test_qwen4_admission_prices_the_gathered_route():
-    """Admission prices the floor chunk by the shared execution predicate.
-
-    Execution gathers every text chunk, with or without images elsewhere in
-    the prompt, so the request's media type must not change the admission
-    price. Image-region chunks are re-priced exactly by the per-chunk guard,
-    which sees each real chunk's mRoPE position_ids.
-    """
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     current = 147 * 1024**3
@@ -1264,32 +1367,12 @@ def test_qwen4_pricing_tracks_execution_route():
     assert route(query_tokens=15, cache_tokens=2048) is False
     assert route(query_tokens=16, cache_tokens=2048) is True
 
-    # Without position info the chunk is assumed text: execution gathers it.
-    assert route(query_tokens=2048, cache_tokens=2048) is True
-
-    # VLM text chunks (broadcast-identical mRoPE planes) gather exactly like
-    # execution; image-region chunks (differing planes) stay dense-priced.
-    n = 32
-    equal = mx.zeros((3, 1, n), dtype=mx.int64)
-    differing = mx.zeros((3, 1, n), dtype=mx.int64)
-    differing[2] = differing[2] + 1
-    assert route(query_tokens=n, cache_tokens=2048, position_ids=equal) is True
-    assert route(query_tokens=n, cache_tokens=2048, position_ids=differing) is False
-
-    # Runtime requires the exact floating-point QSA cache type. Quantized QSA
-    # caches use the official dense path and must be priced that way before it runs.
     assert route(
-        query_tokens=n,
-        cache_tokens=2048,
-        position_ids=equal,
-        prompt_cache=[QSAKVCache()],
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAKVCache()]
     ) is True
     assert route(
-        query_tokens=n,
-        cache_tokens=2048,
-        position_ids=equal,
-        prompt_cache=[QSAQuantizedKVCache()],
-    ) is False
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAQuantizedKVCache()]
+    ) is True
 
 
 def test_qwen4_preflight_doors_admit_at_the_gathered_price():
@@ -1317,12 +1400,6 @@ def test_qwen4_preflight_doors_admit_at_the_gathered_price():
 
 
 def test_qwen4_image_request_preflight_admits_at_gathered_price():
-    """Image-bearing requests admit at the gathered price.
-
-    Their text chunks execute gathered; the mid-prefill guard prices the
-    actual image-region chunks dense via their mRoPE position_ids (covered
-    by test_qwen4_pricing_tracks_execution_route).
-    """
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     scheduler._prefill_memory_guard = True
@@ -1383,3 +1460,44 @@ def test_post_prefill_guard_uses_stable_physical_cap(
     else:
         check()
     assert scheduler._reclaim_prefill_headroom.call_count == reclaims
+
+
+def test_hot_cache_credit_is_not_reduced_by_the_new_prefill_kv():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._prefill_headroom_safety = 1.0
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch("omlx.scheduler.get_phys_footprint", return_value=0),
+    ):
+        est = scheduler._admission_estimate(
+            num_prompt_tokens=32768, cached_tokens=0, current=0
+        )
+        held = est.kv_exact
+        scheduler._memory_hot_cache_reserved_bytes = held
+        scheduler.config.hot_cache_budget = SimpleNamespace(
+            total_bytes=held, releasable_bytes=lambda protected: held
+        )
+        scheduler._memory_hard_limit_bytes = est.estimated - held
+        scheduler._memory_hard_watermark_bytes = est.estimated - held
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)
+
+
+def test_route_preflight_lends_offload_slots_to_the_transient_only():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._current_usage_bytes = MagicMock(return_value=0)
+    est = scheduler._admission_estimate(
+        num_prompt_tokens=32768, cached_tokens=0, current=0
+    )
+    assert est.transient > 0
+    scheduler._memory_hard_limit_bytes = est.kv_exact
+    scheduler._memory_hard_watermark_bytes = est.kv_exact
+    scheduler.moe_offload_releasable = lambda: est.estimated
+    scheduler.preflight_or_raise(num_prompt_tokens=32768)
+    scheduler._memory_hard_watermark_bytes = est.kv_exact - 1
+    with pytest.raises(PrefillMemoryExceededError):
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)

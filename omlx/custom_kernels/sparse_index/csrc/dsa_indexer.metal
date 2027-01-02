@@ -19,11 +19,11 @@ struct OMLXDSATopKParams {
 #include "steel_dsa_indexer_score.h"
 #undef DSATopKParams
 
-#define instantiate_dsa_indexer_score(iname, itype, bm, bn, bk, wm, wn) \
+#define instantiate_dsa_indexer_score(iname, itype, otype, bm, bn, bk, wm, wn) \
   instantiate_kernel(                                                   \
       "steel_dsa_indexer_score_" #iname                                 \
       "_bm" #bm "_bn" #bn "_bk" #bk "_wm" #wm "_wn" #wn,              \
-      dsa_indexer_score, itype, bm, bn, bk, wm, wn)
+      dsa_indexer_score, itype, otype, bm, bn, bk, wm, wn)
 
 #define instantiate_qwen4_qsa_indexer_score(iname, itype, bm, bn, bk, wm, wn) \
   instantiate_kernel(                                                        \
@@ -48,8 +48,10 @@ struct OMLXDSATopKParams {
 // NOTE: a K-panel hoist (resident B tile across heads) was tried and
 // REVERTED: the 27KB threadgroup footprint collapses occupancy to 1
 // threadgroup/core (32KB budget) and costs ~18% despite the traffic saving.
-instantiate_dsa_indexer_score(float16, half, 64, 64, 16, 2, 2);
-instantiate_dsa_indexer_score(bfloat16, bfloat16_t, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(float16, half, half, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(bfloat16, bfloat16_t, bfloat16_t, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(float16_f32, half, float, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(bfloat16_f32, bfloat16_t, float, 64, 64, 16, 2, 2);
 
 // Qwen4 QSA scores use the same validated M3 Steel tile, but write fp32 after
 // reducing the fixed four heads. Keeping this in the existing metallib also
@@ -61,6 +63,34 @@ instantiate_dsa_topk_indices(float16, half, 2048, 1024);
 instantiate_dsa_topk_indices(bfloat16, bfloat16_t, 2048, 1024);
 instantiate_dsa_topk_indices(float16, half, 512, 1024);
 instantiate_dsa_topk_indices(bfloat16, bfloat16_t, 512, 1024);
+
+#define instantiate_dsa_topk_rp_common(clear_threads, hi_threads, lo_threads) \
+  instantiate_kernel(                                                         \
+      "dsa_topk_rp_clear_t" #clear_threads, dsa_topk_rp_clear, clear_threads); \
+  instantiate_kernel(                                                         \
+      "dsa_topk_rp_reduce_hi_t" #hi_threads, dsa_topk_rp_reduce_hi, hi_threads); \
+  instantiate_kernel(                                                         \
+      "dsa_topk_rp_reduce_lo_t" #lo_threads, dsa_topk_rp_reduce_lo, lo_threads)
+
+#define instantiate_dsa_topk_rp_typed(iname, itype, topk, threads)        \
+  instantiate_kernel(                                                      \
+      "dsa_topk_rp_hist_hi_" #iname "_topk" #topk "_t" #threads,          \
+      dsa_topk_rp_hist_hi, itype, topk, threads);                          \
+  instantiate_kernel(                                                      \
+      "dsa_topk_rp_hist_lo_" #iname "_topk" #topk "_t" #threads,          \
+      dsa_topk_rp_hist_lo, itype, topk, threads);                          \
+  instantiate_kernel(                                                      \
+      "dsa_topk_rp_count_" #iname "_topk" #topk "_t" #threads,            \
+      dsa_topk_rp_count, itype, topk, threads);                            \
+  instantiate_kernel(                                                      \
+      "dsa_topk_rp_emit_" #iname "_topk" #topk "_t" #threads,              \
+      dsa_topk_rp_emit, itype, uint, topk, threads)
+
+instantiate_dsa_topk_rp_common(256, 256, 32);
+instantiate_dsa_topk_rp_typed(float16, half, 2048, 1024);
+instantiate_dsa_topk_rp_typed(bfloat16, bfloat16_t, 2048, 1024);
+instantiate_dsa_topk_rp_typed(float16, half, 512, 1024);
+instantiate_dsa_topk_rp_typed(bfloat16, bfloat16_t, 512, 1024);
 
 instantiate_kernel(
     "dspark_fp32_topk_indices_topk512_t256",

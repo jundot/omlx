@@ -12,6 +12,8 @@ stays resident.
 """
 
 import dataclasses
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 
 import mlx.core as mx
@@ -37,6 +39,21 @@ _MXFP8 = "mxfp8"
 _DENSE_BM = 128
 # Decode and verify blocks stay on the A16 path; the setting can only raise it.
 MIN_TOKENS_FLOOR = _MIN_TOKENS_FLOOR
+_A16_ONLY = ContextVar("deepseek_v41_a16_only", default=False)
+
+
+@contextmanager
+def a16_only():
+    """Keep a forward of any row count on the A16 path."""
+    token = _A16_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _A16_ONLY.reset(token)
+
+
+def takes_a8(rows, min_tokens):
+    return rows >= min_tokens and not _A16_ONLY.get()
 
 
 def _affine_gs64(projection, bits, ndim):
@@ -85,7 +102,7 @@ def _tokens(x, min_tokens, dtype):
     """Rows of ``x`` for the A8 path, or 0. The output takes the dtype of the
     scales, so ``x`` must already have it."""
     tokens = x.size // x.shape[-1]
-    if tokens < min_tokens or x.dtype != dtype:
+    if not takes_a8(tokens, min_tokens) or x.dtype != dtype:
         return 0
     return tokens
 

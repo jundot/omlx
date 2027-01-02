@@ -1,8 +1,8 @@
 // In-place auto-updater.
 //
-// Flow: download .dmg -> hdiutil attach -> copy the inner oMLX.app next to
+// Flow: download .dmg -> diskutil attach -> copy the inner oMLX.app next to
 // the running bundle as `.oMLX-update.app` -> check its signature against
-// the release team -> hdiutil detach -> on confirmation, register a one-shot
+// the release team -> diskutil unmount -> on confirmation, register a one-shot
 // launchd worker that waits for our PID to exit, atomically swaps the staged
 // bundle into place, strips the quarantine xattr, and `open`s the new bundle.
 // The quarantine strip skips Gatekeeper, so the signature check is the trust
@@ -59,6 +59,7 @@ final class AppUpdater {
 
     private let dmgURL: URL
     private let version: String
+    private let expectedSize: Int64?
     private let allowsMeteredNetwork: Bool
     private let onProgress: @MainActor (Progress) -> Void
     private let onError: @MainActor (UpdateError) -> Void
@@ -73,6 +74,7 @@ final class AppUpdater {
     init(
         dmgURL: URL,
         version: String,
+        expectedSize: Int64? = nil,
         allowsMeteredNetwork: Bool,
         onProgress: @escaping @MainActor (Progress) -> Void,
         onError: @escaping @MainActor (UpdateError) -> Void,
@@ -80,6 +82,7 @@ final class AppUpdater {
     ) {
         self.dmgURL = dmgURL
         self.version = version
+        self.expectedSize = expectedSize
         self.allowsMeteredNetwork = allowsMeteredNetwork
         self.onProgress = onProgress
         self.onError = onError
@@ -188,8 +191,6 @@ final class AppUpdater {
         if cancelled { return }
         onProgress(.mounting)
 
-        // hdiutil attach, ditto, and codesign block for seconds each.
-        // A background download runs while the app is in use.
         let mountPoint: URL
         do {
             mountPoint = try await Task.detached(priority: .utility) {
@@ -274,7 +275,7 @@ final class AppUpdater {
         config.timeoutIntervalForRequest = 30
         config.allowsConstrainedNetworkAccess = allowsMeteredNetwork
         config.allowsExpensiveNetworkAccess = allowsMeteredNetwork
-        let delegate = try DMGDownloadDelegate(destination: dest) { [weak self] pct, received, total in
+        let delegate = try DMGDownloadDelegate(destination: dest, expectedSize: expectedSize) { [weak self] pct, received, total in
             Task { @MainActor [weak self] in
                 guard let self, !self.cancelled else { return }
                 self.onProgress(.downloading(percent: pct, receivedBytes: received, totalBytes: total))
@@ -320,6 +321,7 @@ final class AppUpdater {
 
     private final class DMGDownloadDelegate: NSObject, URLSessionDataDelegate {
         let file: FileHandle
+        let expectedSize: Int64?
         let onProgress: @Sendable (Int, Int64, Int64) -> Void
         var continuation: CheckedContinuation<Void, Error>?
         private(set) var received: Int64 = 0
@@ -331,10 +333,12 @@ final class AppUpdater {
 
         init(
             destination: URL,
+            expectedSize: Int64?,
             onProgress: @escaping @Sendable (Int, Int64, Int64) -> Void
         ) throws {
             FileManager.default.createFile(atPath: destination.path, contents: nil)
             file = try FileHandle(forWritingTo: destination)
+            self.expectedSize = expectedSize
             self.onProgress = onProgress
         }
 
@@ -371,14 +375,15 @@ final class AppUpdater {
                 return
             }
             received += Int64(data.count)
-            guard total > 0 else { return }
-            let pct = Int(received * 100 / total)
+            let progressTotal = total > 0 ? total : (expectedSize ?? 0)
+            guard progressTotal > 0 else { return }
+            let pct = min(100, Int(received * 100 / progressTotal))
             lock.lock()
             let shouldReport = pct != lastReportedPct
             if shouldReport { lastReportedPct = pct }
             lock.unlock()
             if shouldReport {
-                onProgress(pct, received, total)
+                onProgress(pct, received, progressTotal)
             }
         }
 
@@ -413,33 +418,25 @@ final class AppUpdater {
 
     // MARK: - Mount / unmount
 
-    private nonisolated static func mountDMG(at dmg: URL) throws -> URL {
-        let result = try runProcess(
-            "/usr/bin/hdiutil",
-            args: ["attach", "-nobrowse", "-noautoopen", "-mountrandom", "/tmp", dmg.path]
+    nonisolated static func mountDMG(at dmg: URL) throws -> URL {
+        // macOS: hdiutil is deprecated in 27; diskutil image attach exists since 13
+        // macOS 26: diskutil image attach needs the --mountPoint directory to exist
+        let mountDir = dmg.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
+        let result = try UpdateInstaller.runProcess(
+            "/usr/sbin/diskutil",
+            arguments: ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mountDir.path, dmg.path]
         )
         guard result.status == 0 else {
             throw UpdateError.mountFailed(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
-        // hdiutil prints `<dev>\t<protocol>\t<mountpoint>` lines. Mount
-        // point is the trailing column of the last line that names a
-        // directory under /tmp.
-        for line in result.stdout.split(whereSeparator: \.isNewline).reversed() {
-            let cols = line.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
-            if let last = cols.last, !last.isEmpty {
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: last, isDirectory: &isDir), isDir.boolValue {
-                    return URL(fileURLWithPath: last)
-                }
-            }
-        }
-        throw UpdateError.mountFailed("Could not parse hdiutil output")
+        return mountDir
     }
 
-    private nonisolated static func unmountDMG(at mountPoint: URL) throws {
-        let result = try runProcess(
-            "/usr/bin/hdiutil",
-            args: ["detach", mountPoint.path, "-force"]
+    nonisolated static func unmountDMG(at mountPoint: URL) throws {
+        let result = try UpdateInstaller.runProcess(
+            "/usr/sbin/diskutil",
+            arguments: ["eject", "force", mountPoint.path]
         )
         guard result.status == 0 else {
             throw UpdateError.unmountFailed(
@@ -458,12 +455,13 @@ final class AppUpdater {
         // `ditto` preserves resource forks, extended attributes, and
         // symlinks — straight `FileManager.copyItem` is known to drop
         // some of those on .app bundles.
-        let result = try runProcess(
+        let result = try UpdateInstaller.runProcess(
             "/usr/bin/ditto",
-            args: [appInVolume.path, stagedApp.path]
+            arguments: [appInVolume.path, stagedApp.path]
         )
         guard result.status == 0 else {
-            throw UpdateError.stageFailed(result.stderr.isEmpty ? result.stdout : result.stderr)
+            let output = result.stderr.isEmpty ? result.stdout : result.stderr
+            throw UpdateError.stageFailed(String(output.prefix { !$0.isNewline }))
         }
     }
 
@@ -485,9 +483,9 @@ final class AppUpdater {
         #"=anchor apple generic and identifier "app.omlx" and certificate leaf[subject.OU] = "PSK5Q5T46L""#
 
     nonisolated static func verifyAppSignature(at appPath: String) throws {
-        let result = try runProcess(
+        let result = try UpdateInstaller.runProcess(
             "/usr/bin/codesign",
-            args: ["--verify", "--deep", "--strict", "-R", Self.releaseRequirement, appPath]
+            arguments: ["--verify", "--deep", "--strict", "-R", Self.releaseRequirement, appPath]
         )
         guard result.status == 0 else {
             let detail = result.stderr.isEmpty ? result.stdout : result.stderr
@@ -500,12 +498,6 @@ final class AppUpdater {
 
     // MARK: - Swap + relaunch (called from outside, right before terminate)
 
-    /// Registers a one-shot launchd worker that:
-    ///   1. waits for our PID to exit
-    ///   2. replaces the running .app with the staged one
-    ///   3. strips com.apple.quarantine
-    ///   4. `open`s the replaced .app
-    /// Must be called immediately before `NSApp.terminate(nil)`.
     @discardableResult
     static func performSwapAndRelaunch() -> Bool {
         if swapScheduled { return true }
@@ -514,19 +506,11 @@ final class AppUpdater {
         let staged = app.deletingLastPathComponent().appendingPathComponent(stagedAppName)
         guard FileManager.default.fileExists(atPath: staged.path) else { return false }
 
-        guard let executable = Bundle.main.executableURL else {
-            NSLog("oMLX: failed to locate executable for updater worker")
-            return false
-        }
         do {
-            try UpdateInstaller.submitWorker(
+            try UpdateInstaller.startWorker(
                 parentPID: ProcessInfo.processInfo.processIdentifier,
                 liveApp: app,
-                stagedApp: staged,
-                executable: executable,
-                jobsDirectory: AppConfig.appSupportURL().appendingPathComponent(
-                    UpdateInstaller.jobsDirectoryName
-                )
+                stagedApp: staged
             )
             swapScheduled = true
         } catch {
@@ -535,27 +519,4 @@ final class AppUpdater {
         }
         return true
     }
-}
-
-// MARK: - Process helper
-
-private struct ProcessResult {
-    let status: Int32
-    let stdout: String
-    let stderr: String
-}
-
-private func runProcess(_ executable: String, args: [String]) throws -> ProcessResult {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = args
-    let stdoutPipe = Pipe()
-    let stderrPipe = Pipe()
-    process.standardOutput = stdoutPipe
-    process.standardError = stderrPipe
-    try process.run()
-    process.waitUntilExit()
-    let stdout = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    let stderr = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    return ProcessResult(status: process.terminationStatus, stdout: stdout, stderr: stderr)
 }

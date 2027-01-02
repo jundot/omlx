@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import signal
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -524,8 +525,11 @@ async def test_distributed_generate_translates_backend_completion():
     assert engine.has_active_requests() is False
 
 
+@pytest.mark.parametrize("finish_reason", ["tool_calls", "length"])
 @pytest.mark.asyncio
-async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
+async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning(
+    finish_reason,
+):
     tools = [
         {
             "type": "function",
@@ -566,7 +570,7 @@ async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
                                 }
                             ],
                         },
-                        "finish_reason": "tool_calls",
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": {
@@ -588,7 +592,7 @@ async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
         await engine._client.aclose()
 
     assert output.text == ("<think>A weather lookup is required.</think>I'll check.")
-    assert output.finish_reason == "tool_calls"
+    assert output.finish_reason == finish_reason
     assert output.tool_calls == [
         {
             "id": "call_weather",
@@ -599,8 +603,9 @@ async def test_distributed_chat_preserves_rank_zero_tool_calls_and_reasoning():
     assert output.cached_tokens == 3
 
 
+@pytest.mark.parametrize("finish_reason", ["tool_calls", "length"])
 @pytest.mark.asyncio
-async def test_distributed_stream_chat_preserves_structured_tool_calls():
+async def test_distributed_stream_chat_preserves_structured_tool_calls(finish_reason):
     events = [
         {
             "choices": [
@@ -626,7 +631,7 @@ async def test_distributed_stream_chat_preserves_structured_tool_calls():
                             }
                         ]
                     },
-                    "finish_reason": "tool_calls",
+                    "finish_reason": finish_reason,
                 }
             ]
         },
@@ -676,7 +681,7 @@ async def test_distributed_stream_chat_preserves_structured_tool_calls():
     assert outputs[0].new_text == "<think>Need lookup."
     assert outputs[-1].new_text == ""
     assert outputs[-1].text == "<think>Need lookup.</think>"
-    assert outputs[-1].finish_reason == "tool_calls"
+    assert outputs[-1].finish_reason == finish_reason
     assert outputs[-1].tool_calls == [
         {
             "id": "call_weather",
@@ -740,6 +745,47 @@ async def test_distributed_stream_waits_for_usage_before_final_output():
     assert outputs[-1].completion_tokens == 2
     assert outputs[-1].cached_tokens == 3
     assert outputs[-1].generated_at == outputs[0].generated_at
+
+
+@pytest.mark.asyncio
+async def test_distributed_stream_accepts_pretokenized_prompt():
+    events = [
+        {"choices": [{"text": "A", "finish_reason": None}]},
+        {"choices": [{"text": "B", "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "total_tokens": 5,
+            },
+        },
+    ]
+    content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    content += "data: [DONE]\n\n"
+    posted = {}
+
+    def handler(request):
+        posted.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=content,
+        )
+
+    engine = _ready_engine(handler)
+    try:
+        outputs = [
+            output
+            async for output in engine.stream_generate([104, 105, 33])
+        ]
+    finally:
+        await engine._client.aclose()
+
+    assert posted["prompt"] == [104, 105, 33]
+    assert outputs[0].prompt_tokens == 3
+    assert outputs[-1].prompt_tokens == 3
+    assert outputs[-1].text == "AB"
 
 
 @pytest.mark.asyncio
@@ -942,6 +988,19 @@ async def test_distributed_engine_rejects_unimplemented_grammar():
     try:
         with pytest.raises(ValueError, match="guided grammar"):
             await engine.generate("hello", compiled_grammar=object())
+    finally:
+        await engine._client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_distributed_engine_rejects_logit_bias_as_invalid_request():
+    def handler(request):
+        raise AssertionError("backend should not be called")
+
+    engine = _ready_engine(handler)
+    try:
+        with pytest.raises(InvalidRequestError, match="logit_bias"):
+            await engine.generate("hello", logit_bias={5: 1.0})
     finally:
         await engine._client.aclose()
 
@@ -1268,6 +1327,32 @@ def test_runtime_failure_reconciles_supervisor_terminal_state(monkeypatch):
 
     assert engine.runtime_failed_reason is not None
     assert "rank 0 exited with code 75" in engine.runtime_failed_reason
+
+
+def test_runtime_failure_ignores_sigterm_during_intentional_stop(monkeypatch):
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM, failure_reason=None, phase="stopping"
+        ),
+    )
+
+    assert engine.runtime_failed_reason is None
+
+
+def test_runtime_failure_reports_unexpected_exit_while_ready(monkeypatch):
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM, failure_reason=None, phase="failed"
+        ),
+    )
+
+    assert engine.runtime_failed_reason == "distributed job exited with code -15"
 
 
 @pytest.mark.asyncio

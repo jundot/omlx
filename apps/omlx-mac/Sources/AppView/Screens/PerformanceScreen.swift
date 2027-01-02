@@ -262,6 +262,16 @@ private struct MemoryLifecycleSection: View {
                 )
             }
             Row(
+                label: String(localized: "performance.memory.single_model_mode",
+                              defaultValue: "Keep One Model Loaded",
+                              comment: "Row label for single model mode toggle"),
+                sublabel: String(localized: "performance.memory.single_model_mode.sub",
+                                 defaultValue: "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
+                                 comment: "Sublabel for single model mode toggle")
+            ) {
+                RowSwitch(isOn: $vm.singleModelMode)
+            }
+            Row(
                 label: String(localized: "performance.memory.model_fallback",
                               defaultValue: "Model Fallback",
                               comment: "Row label for model fallback toggle"),
@@ -341,6 +351,17 @@ private struct CacheSection: View {
                                  comment: "Sublabel for the master cache enable toggle")
             ) {
                 RowSwitch(isOn: $vm.cacheEnabled)
+            }
+            Row(
+                label: String(localized: "performance.cache.compression",
+                              defaultValue: "Lossless Cache Compression",
+                              comment: "Row label for the cache compression toggle"),
+                sublabel: String(localized: "performance.cache.compression.sub",
+                                 defaultValue: "Compresses the stored cache. Writes about 15–30% less to the SSD and fits more in the hot cache, but loading a cached prompt takes about 0.1–0.2 s longer per GB.",
+                                 comment: "Sublabel for the cache compression toggle")
+            ) {
+                RowSwitch(isOn: $vm.cacheCompression)
+                    .disabled(!vm.cacheEnabled)
             }
             Row(
                 label: String(localized: "performance.cache.hot_only",

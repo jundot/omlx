@@ -60,6 +60,7 @@ enum UpdateChannel: String, Codable, CaseIterable, Identifiable, Sendable {
 
 struct AvailableUpdate: Equatable, Identifiable, Sendable {
     let version: String
+    let size: Int64?
     let sizeText: String?
     let notes: String
     let htmlURL: URL
@@ -97,6 +98,9 @@ final class UpdateController {
             persist()
             checkForUpdates()
         }
+    }
+    var effectiveChannel: UpdateChannel {
+        ReleasesChecker.effectiveChannel(channel, currentVersion: currentVersion)
     }
     var autoCheck: Bool {
         didSet {
@@ -149,8 +153,6 @@ final class UpdateController {
     @ObservationIgnored
     private var backgroundTimer: Timer?
     @ObservationIgnored
-    private var terminateForUpdate: (@MainActor () -> Void)?
-    @ObservationIgnored
     private var presentUpdateConfirmation: (@MainActor () -> Void)?
     @ObservationIgnored
     private var deferredPromptVersion: String?
@@ -184,16 +186,22 @@ final class UpdateController {
         }
     }
 
-    func setTerminateForUpdate(_ handler: @escaping @MainActor () -> Void) {
-        self.terminateForUpdate = handler
-    }
-
     func setPresentUpdateConfirmation(_ handler: @escaping @MainActor () -> Void) {
         self.presentUpdateConfirmation = handler
     }
 
     /// User-initiated check.
     func checkForUpdates() {
+        startCheck(includesCurrent: false)
+    }
+
+    /// Replaces the installed build with the one for this macOS.
+    /// A newer release goes through the usual confirmation.
+    func switchBuild() {
+        startCheck(includesCurrent: true)
+    }
+
+    private func startCheck(includesCurrent: Bool) {
         checkTask?.cancel()
         // The check can pick another release, e.g. after a channel change.
         cancelDownload()
@@ -201,7 +209,7 @@ final class UpdateController {
         lastError = nil
         checkTask = Task { [weak self] in
             guard let self else { return }
-            await self.runCheck(userInitiated: true)
+            await self.runCheck(userInitiated: true, includesCurrent: includesCurrent)
         }
     }
 
@@ -273,11 +281,7 @@ final class UpdateController {
             for sheet in NSApp.windows where sheet.sheetParent != nil {
                 sheet.sheetParent?.endSheet(sheet)
             }
-            if let terminateForUpdate {
-                terminateForUpdate()
-            } else {
-                NSApp.terminate(nil)
-            }
+            NSApp.terminate(nil)
         } else {
             lastError = String(localized: "update.error.swap_failed",
                                defaultValue: "Could not find the staged update. Try downloading again.",
@@ -309,11 +313,12 @@ final class UpdateController {
         }
     }
 
-    private func runCheck(userInitiated: Bool) async {
+    private func runCheck(userInitiated: Bool, includesCurrent: Bool = false) async {
         do {
             let result = try await ReleasesChecker.check(
                 currentVersion: currentVersion,
-                channel: channel
+                channel: effectiveChannel,
+                includesCurrent: includesCurrent
             )
             try Task.checkCancellation()
             // A download confirmed while the check ran owns the state.
@@ -321,16 +326,22 @@ final class UpdateController {
             lastError = nil
             guard let release = result else {
                 state = .idle(lastChecked: Date())
+                if includesCurrent { lastError = noInstallableDMGMessage }
                 await AppUpdater.discardStaged()
                 return
             }
             let info = AvailableUpdate(
                 version: release.version,
+                size: release.dmgSize,
                 sizeText: release.dmgSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) },
                 notes: release.notes,
                 htmlURL: release.htmlURL,
                 dmgURL: release.dmgURL
             )
+            if info.version == currentVersion, let dmg = info.dmgURL {
+                startDownload(info: info, dmgURL: dmg, autoInstall: true)
+                return
+            }
             var stagedReady = false
             if case .ready(let ready) = state, ready.version == info.version {
                 // Verified when it was staged in this session.
@@ -394,6 +405,7 @@ final class UpdateController {
         let updater = AppUpdater(
             dmgURL: dmgURL,
             version: info.version,
+            expectedSize: info.size,
             allowsMeteredNetwork: autoInstall,
             onProgress: { [weak self] progress in
                 guard let self, generation == self.downloadGeneration else { return }

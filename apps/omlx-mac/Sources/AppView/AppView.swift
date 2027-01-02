@@ -186,7 +186,7 @@ struct AppView: View {
         case .logs:         LogsScreen()
         case .models:
             if let id = services.modelDetailID {
-                ModelSettingsScreen(modelID: id)
+                ModelSettingsScreen(modelID: id, vm: services.modelSettingsVM(for: id))
             } else {
                 ModelsScreen()
             }
@@ -363,7 +363,7 @@ private struct UpdateConfirmationSheet: View {
     }
 }
 
-private enum ReleaseNotesBlock: Identifiable {
+enum ReleaseNotesBlock: Identifiable, Equatable {
     case markdown(String)
     case imageGroup([ReleaseNotesImage])
 
@@ -377,47 +377,86 @@ private enum ReleaseNotesBlock: Identifiable {
     }
 }
 
-private struct ReleaseNotesImage: Identifiable, Equatable {
+struct ReleaseNotesImage: Identifiable, Equatable {
     let url: URL
     let alt: String
 
     var id: String { "\(url.absoluteString):\(alt)" }
 }
 
-private enum ReleaseNotesHTML {
-    private static let imageParagraphPattern = #"(?is)<p\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)</p>"#
-    private static let imagePattern = #"(?is)<img\b([^>]*)>"#
-    private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(['"])(.*?)\2"#
+enum ReleaseNotesHTML {
+    private static let imageTagPattern = #"(?>(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*\s*/?)"#
+    private static let paragraphTagPattern = #"(?:[^>"']|"[^"]*"|'[^']*')*"#
+    private static let imageBlockPattern = #"(?is)<p\b\#(paragraphTagPattern)>\s*((?:<img\b\#(imageTagPattern)>\s*)+)</p>|(?<![^\n])<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*<img\b(?:(?!</p>).)*</p>|(?<![^\n])<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*\z|(?:^|\r?\n\r?\n)[ \t]*((?:<img\b\#(imageTagPattern)>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b\#(imageTagPattern)>[ \t]*)+)*)(?=\r?\n\r?\n|\z)"#
+    private static let imagePattern = #"(?is)<img\b(\#(imageTagPattern))>"#
+    private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
 
     static func blocks(from raw: String) -> [ReleaseNotesBlock] {
-        guard let paragraphRegex = try? NSRegularExpression(pattern: imageParagraphPattern) else {
-            return markdownBlocks(raw)
+        let blockRegex = try! NSRegularExpression(pattern: imageBlockPattern)
+        let matches = unfencedRanges(in: raw).flatMap {
+            blockRegex.matches(in: raw, range: NSRange($0, in: raw))
         }
 
         var blocks: [ReleaseNotesBlock] = []
+        var hasImages = false
         var cursor = raw.startIndex
-        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        let matches = paragraphRegex.matches(in: raw, range: fullRange)
 
         for match in matches {
-            guard let matchRange = Range(match.range, in: raw) else { continue }
+            let matchRange = Range(match.range, in: raw)!
             appendMarkdown(String(raw[cursor..<matchRange.lowerBound]), to: &blocks)
 
-            if match.numberOfRanges > 1,
-               let bodyRange = Range(match.range(at: 1), in: raw) {
-                let images = extractImages(from: String(raw[bodyRange]))
-                if images.isEmpty {
-                    appendMarkdown(String(raw[matchRange]), to: &blocks)
-                } else {
-                    blocks.append(.imageGroup(images))
-                }
+            guard let bodyRange = Range(match.range(at: 1), in: raw) ?? Range(match.range(at: 2), in: raw) else {
+                appendMarkdown(String(raw[matchRange]), to: &blocks)
+                cursor = matchRange.upperBound
+                continue
             }
 
+            guard let images = extractImages(from: String(raw[bodyRange])), !images.isEmpty else {
+                appendMarkdown(String(raw[matchRange]), to: &blocks)
+                cursor = matchRange.upperBound
+                continue
+            }
+
+            blocks.append(.imageGroup(images))
+            hasImages = true
             cursor = matchRange.upperBound
         }
 
         appendMarkdown(String(raw[cursor..<raw.endIndex]), to: &blocks)
-        return blocks.isEmpty ? markdownBlocks(raw) : blocks
+        return hasImages ? blocks : markdownBlocks(raw)
+    }
+
+    private static func unfencedRanges(in raw: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var openFence: Substring?
+        var segmentStart = raw.startIndex
+        var lineStart = raw.startIndex
+        while lineStart < raw.endIndex {
+            let lineEnd = raw[lineStart...].firstIndex(where: \.isNewline) ?? raw.endIndex
+            let line = raw[lineStart..<lineEnd].trimmingCharacters(in: .whitespaces)
+            let fence = fenceMarker(line)
+            if let open = openFence {
+                if let fence, fence.first == open.first, fence.count >= open.count, fence.count == line.count {
+                    openFence = nil
+                    segmentStart = lineEnd
+                }
+            } else if let fence {
+                ranges.append(segmentStart..<lineStart)
+                openFence = fence
+            }
+            lineStart = lineEnd == raw.endIndex ? raw.endIndex : raw.index(after: lineEnd)
+        }
+        if openFence == nil {
+            ranges.append(segmentStart..<raw.endIndex)
+        }
+        return ranges
+    }
+
+    private static func fenceMarker(_ line: String) -> Substring? {
+        guard let marker = line.first, marker == "`" || marker == "~" else { return nil }
+        let fence = line.prefix(while: { $0 == marker })
+        guard fence.count >= 3, !line.dropFirst(fence.count).contains(marker) else { return nil }
+        return fence
     }
 
     private static func markdownBlocks(_ raw: String) -> [ReleaseNotesBlock] {
@@ -432,36 +471,38 @@ private enum ReleaseNotesHTML {
         }
     }
 
-    private static func extractImages(from html: String) -> [ReleaseNotesImage] {
-        guard let imageRegex = try? NSRegularExpression(pattern: imagePattern) else { return [] }
+    private static func extractImages(from html: String) -> [ReleaseNotesImage]? {
+        let imageRegex = try! NSRegularExpression(pattern: imagePattern)
         let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
-        return imageRegex.matches(in: html, range: fullRange).compactMap { match in
-            guard match.numberOfRanges > 1,
-                  let attrsRange = Range(match.range(at: 1), in: html)
-            else { return nil }
+        var images: [ReleaseNotesImage] = []
+        for match in imageRegex.matches(in: html, range: fullRange) {
+            let attrsRange = Range(match.range(at: 1), in: html)!
 
             let attrs = attributes(from: String(html[attrsRange]))
             guard let src = attrs["src"],
-                  let url = URL(string: decodeHTMLEntities(src))
-            else { return nil }
+                  let url = URL(string: decodeHTMLEntities(src)) else { return nil }
 
-            return ReleaseNotesImage(
+            images.append(ReleaseNotesImage(
                 url: url,
                 alt: attrs["alt"].map(decodeHTMLEntities) ?? ""
-            )
+            ))
         }
+        return images
     }
 
     private static func attributes(from raw: String) -> [String: String] {
-        guard let attrRegex = try? NSRegularExpression(pattern: attributePattern) else { return [:] }
+        let attrRegex = try! NSRegularExpression(pattern: attributePattern)
         var attrs: [String: String] = [:]
         let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         for match in attrRegex.matches(in: raw, range: fullRange) {
-            guard match.numberOfRanges > 3,
-                  let keyRange = Range(match.range(at: 1), in: raw),
-                  let valueRange = Range(match.range(at: 3), in: raw)
-            else { continue }
-            attrs[String(raw[keyRange]).lowercased()] = String(raw[valueRange])
+            let keyRange = Range(match.range(at: 1), in: raw)!
+
+            for index in 2...4 {
+                guard match.numberOfRanges > index,
+                      let valueRange = Range(match.range(at: index), in: raw) else { continue }
+                attrs[String(raw[keyRange]).lowercased()] = String(raw[valueRange])
+                break
+            }
         }
         return attrs
     }

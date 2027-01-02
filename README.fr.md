@@ -34,7 +34,8 @@
   <a href="README.zh.md">中文</a> ·
   <a href="README.ko.md">한국어</a> ·
   <a href="README.ja.md">日本語</a> ·
-  <b>Français</b>
+  <b>Français</b> ·
+  <a href="README.it.md">Italiano</a>
 </p>
 
 ---
@@ -51,17 +52,23 @@
 
 ### Application macOS
 
-Téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/releases), glissez-le dans Applications, c'est tout. L'application inclut une mise à jour automatique intégrée, les futures mises à jour se font en un clic. L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
+Installez avec Homebrew (aucun tap requis) :
+
+```bash
+brew install --cask omlx
+```
+
+Ou téléchargez le `.dmg` depuis les [Releases](https://github.com/jundot/omlx/releases), glissez-le dans Applications, c'est tout. L'application inclut une mise à jour automatique intégrée, les futures mises à jour se font en un clic. L'application macOS installe aussi un shim CLI léger dans `~/.omlx/bin/omlx`, ce qui permet de contrôler le serveur géré par l'app depuis le terminal ou Apple Shortcuts.
 
 ### Homebrew
 
 ```bash
 brew tap jundot/omlx https://github.com/jundot/omlx
-brew install omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
-# Sans Xcode complet : brew install omlx installe sans les kernels
+brew install jundot/omlx/omlx --with-custom-kernel   # Avec les kernels natifs (Xcode complet requis)
+# Sans Xcode complet : brew install jundot/omlx/omlx installe sans les kernels
 
 # Mettre à jour vers la dernière version
-brew update && brew upgrade omlx
+brew update && brew upgrade jundot/omlx/omlx
 
 # Lancer en service en arrière-plan (redémarre automatiquement en cas de crash)
 brew services start omlx
@@ -81,7 +88,7 @@ make install                # Installation editable avec l'interface web et les 
 make mcp                    # Optionnel : support MCP, redémarrer `omlx serve` pour le charger
 ```
 
-Nécessite macOS 15.0+ (Sequoia), Python 3.11–3.13, et Apple Silicon (M1/M2/M3/M4/M5).
+Nécessite macOS 15.0+ (Sequoia), Python 3.11–3.14, et Apple Silicon (M1/M2/M3/M4/M5).
 
 > **Note sur les kernels natifs :** GLM-5.2, MiniMax M3 et Qwen3.5 en ont besoin ; sans eux, ces familles retombent sans avertissement sur des chemins génériques bien plus lents. `make install` les compile aussi et vérifie que chacun se charge, ce qui demande Xcode complet avec la toolchain Metal (`xcodebuild -downloadComponent MetalToolchain`) ; les Command Line Tools seules ne suffisent pas. Sans Xcode, utilisez le DMG officiel qui inclut les kernels précompilés, ou `make install-no-kernels`. `make kernels` recompile seulement les kernels depuis zéro. Pour vérifier une installation :
 >
@@ -119,7 +126,7 @@ brew services restart omlx  # Redémarrer
 brew services info omlx     # Vérifier le statut
 ```
 
-Le service lance `omlx serve` avec les paramètres par défaut (`~/.omlx/models`, port 8000). Pour personnaliser, définissez des variables d'environnement (`OMLX_MODEL_DIR`, `OMLX_PORT`, etc.) ou lancez `omlx serve --model-dir /votre/chemin` une fois pour sauvegarder les paramètres dans `~/.omlx/settings.json`.
+Le service lance `omlx serve` avec les paramètres par défaut (`~/.omlx/models`, port 8000). Pour personnaliser, lancez `omlx serve --model-dir /votre/chemin` une fois pour sauvegarder les paramètres dans `~/.omlx/settings.json`.
 
 Les logs sont écrits à deux endroits :
 - **Log du service** : `$(brew --prefix)/var/log/omlx.log` (stdout/stderr)
@@ -235,6 +242,7 @@ Remplacement direct des APIs OpenAI et Anthropic. Supporte les statistiques d'us
 | `POST /v1/rerank` | Reranking de documents |
 | `POST /v1/systemone` | Décisions typées avec les modèles de décision ou de chat (TypeSafe System One) |
 | `GET /v1/models` | Lister les modèles disponibles |
+| `GET /v1/models/{model_id}` | Récupérer un modèle |
 | `POST /tokenize`, `POST /detokenize` | API de tokenisation compatible vLLM (aussi sous `/v1`) |
 
 L'API d'administration (réglages, modèles, téléchargements, quantification, benchmarks) accepte la clé API principale comme jeton Bearer et fonctionne aussi en mode headless. Voir [Admin API](docs/admin-api.md).
@@ -276,7 +284,7 @@ Les modèles sont auto-détectés par type. Vous pouvez aussi télécharger des 
 | LLM | Tout modèle supporté par [mlx-lm](https://github.com/ml-explore/mlx-lm) |
 | VLM | Série Qwen3.5, GLM-4V, Pixtral, et autres modèles [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) |
 | OCR | DeepSeek-OCR, DOTS-OCR, GLM-OCR |
-| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2 |
+| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2, Jina Embeddings v5 omni |
 | Reranker | ModernBERT, XLM-RoBERTa |
 | Decision | Clef, Clef-Flash, OpenJev, Decision 3.0 (d3, d3-flash, d3-mini, d3-nano, d3-lite, d3-edge) |
 

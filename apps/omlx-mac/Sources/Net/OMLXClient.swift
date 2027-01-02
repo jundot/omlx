@@ -41,6 +41,8 @@ final class OMLXClient: ObservableObject {
     private(set) var port: Int
     private(set) var apiKey: String?
 
+    private static let modelLoadTimeout: TimeInterval = 600
+
     private let session: URLSession
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
@@ -85,6 +87,30 @@ final class OMLXClient: ObservableObject {
 
     func updateGlobalSettings(_ patch: GlobalSettingsPatch) async throws -> UpdateGlobalSettingsResponse {
         try await post("/admin/api/global-settings", body: patch)
+    }
+
+    func getTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await get(AdminAPI.transformersRuntime)
+    }
+
+    func downloadTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.transformersRuntimeDownload)
+    }
+
+    func removeTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.transformersRuntime)
+    }
+
+    func getLatestTransformersOnPyPI() async throws -> GlobalSettingsDTO.LatestTransformersOnPyPI {
+        try await get(AdminAPI.latestTransformersOnPyPI)
+    }
+
+    func downloadLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.latestTransformersDownload)
+    }
+
+    func removeLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.latestTransformers)
     }
 
     func testWebSearch(_ settings: WebSearchTestRequest) async throws -> WebSearchTestResponse {
@@ -145,7 +171,7 @@ final class OMLXClient: ObservableObject {
 
     @discardableResult
     func loadModel(id: String) async throws -> SimpleStatusResponse {
-        try await postEmpty(AdminAPI.loadModel(id))
+        try await postEmpty(AdminAPI.loadModel(id), timeout: Self.modelLoadTimeout)
     }
 
     @discardableResult
@@ -155,7 +181,7 @@ final class OMLXClient: ObservableObject {
 
     @discardableResult
     func reloadModels() async throws -> SimpleStatusResponse {
-        try await postEmpty(AdminAPI.reloadModels)
+        try await postEmpty(AdminAPI.reloadModels, timeout: Self.modelLoadTimeout)
     }
 
     @discardableResult
@@ -175,6 +201,10 @@ final class OMLXClient: ObservableObject {
 
     func getGenerationConfig(id: String) async throws -> GenerationConfigDTO {
         try await get(AdminAPI.modelGenerationConfig(id))
+    }
+
+    func listLoRAAdapters(id: String) async throws -> LoRAAdapterListResponse {
+        try await get(AdminAPI.modelLoRAAdapters(id))
     }
 
     /// Server-side lookup of the best omlx.ai benchmarks for this device
@@ -432,6 +462,11 @@ final class OMLXClient: ObservableObject {
         ))
     }
 
+    func revealApiKey() async throws -> String {
+        let response: RevealApiKeyResponse = try await postEmpty(AdminAPI.revealApiKey)
+        return response.apiKey
+    }
+
     @discardableResult
     func createSubKey(key: String, name: String) async throws -> CreateSubKeyResponse {
         try await post(AdminAPI.subKeys, body: CreateSubKeyRequest(key: key, name: name))
@@ -455,7 +490,10 @@ final class OMLXClient: ObservableObject {
     func estimateOQ(
         modelPath: String,
         oqLevel: Double,
-        preserveMtp: Bool = false
+        preserveMtp: Bool = false,
+        preserveNgramTable: Bool = false,
+        textOnly: Bool = false,
+        dtype: String = "bfloat16"
     ) async throws -> OQEstimateResponse {
         // `oq_level` accepts ints and fractional levels. Send it without a
         // trailing `.0` so the server parses an int when the user picked one.
@@ -466,6 +504,9 @@ final class OMLXClient: ObservableObject {
             URLQueryItem(name: "model_path", value: modelPath),
             URLQueryItem(name: "oq_level", value: levelStr),
             URLQueryItem(name: "preserve_mtp", value: preserveMtp ? "true" : "false"),
+            URLQueryItem(name: "preserve_ngram_table", value: preserveNgramTable ? "true" : "false"),
+            URLQueryItem(name: "text_only", value: textOnly ? "true" : "false"),
+            URLQueryItem(name: "dtype", value: dtype),
         ])
     }
 
@@ -476,6 +517,10 @@ final class OMLXClient: ObservableObject {
 
     func listOQTasks() async throws -> OQTasksResponse {
         try await get(AdminAPI.oqTasks)
+    }
+
+    func listOQSearchHelpers() async throws -> OQSearchHelpersResponse {
+        try await get(AdminAPI.oqSearchHelpers)
     }
 
     @discardableResult
@@ -490,8 +535,8 @@ final class OMLXClient: ObservableObject {
 
     // PR 13 — HF Upload (merged into QuantizationScreen)
 
-    func validateHFUploadToken(hfToken: String) async throws -> HFValidateTokenResponse {
-        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest(hfToken: hfToken))
+    func validateHFUploadToken() async throws -> HFValidateTokenResponse {
+        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest())
     }
 
     func listHFUploadModels() async throws -> HFUploadModelsResponse {
@@ -526,6 +571,15 @@ final class OMLXClient: ObservableObject {
     @discardableResult
     func startThroughputBench(_ body: BenchStartRequest) async throws -> BenchStartResponse {
         try await post(AdminAPI.benchStart, body: body)
+    }
+
+    func getActiveThroughputBench() async throws -> BenchActiveResponse {
+        try await get(AdminAPI.benchActive)
+    }
+
+    @discardableResult
+    func removeThroughputQueue(queueId: String) async throws -> BenchQueueResponse {
+        try await delete(AdminAPI.benchQueueRemove(queueId))
     }
 
     func getBenchResults(benchId: String) async throws -> BenchResultsResponse {
@@ -615,8 +669,8 @@ final class OMLXClient: ObservableObject {
         return try await request("PUT", path: path, body: data)
     }
 
-    private func postEmpty<T: Decodable>(_ path: String) async throws -> T {
-        try await request("POST", path: path, body: nil)
+    private func postEmpty<T: Decodable>(_ path: String, timeout: TimeInterval? = nil) async throws -> T {
+        try await request("POST", path: path, body: nil, timeout: timeout)
     }
 
     private func delete<T: Decodable>(_ path: String) async throws -> T {

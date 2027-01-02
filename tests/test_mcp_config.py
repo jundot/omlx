@@ -159,6 +159,23 @@ class TestValidateConfigServerLoading:
         assert "claude-srv" in cfg.servers
         assert cfg.servers["claude-srv"].command == "npx"
 
+    @pytest.mark.parametrize(
+        ("entry", "transport", "enabled"),
+        [
+            ({"url": "http://h/mcp"}, MCPTransport.STREAMABLE_HTTP, True),
+            ({"type": "http", "url": "http://h"}, MCPTransport.STREAMABLE_HTTP, True),
+            ({"type": "sse", "url": "http://h/sse"}, MCPTransport.SSE, True),
+            ({"type": "stdio", "command": "npx"}, MCPTransport.STDIO, True),
+            ({"command": "npx", "disabled": True}, MCPTransport.STDIO, False),
+            ({"command": "npx", "disabled": False}, MCPTransport.STDIO, True),
+        ],
+    )
+    def test_entry_written_for_another_mcp_host_accepted(
+        self, entry, transport, enabled
+    ):
+        server = validate_config({"mcpServers": {"srv": entry}}).servers["srv"]
+        assert (server.transport, server.enabled) == (transport, enabled)
+
     def test_servers_takes_precedence_over_mcpServers(self):  # noqa: N802
         """When both keys are present, ``servers`` wins — the ``or``
         operator in load returns the first truthy value. This isn't

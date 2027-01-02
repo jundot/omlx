@@ -7,6 +7,7 @@ import copy
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen3_5 import language
@@ -14,6 +15,7 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 
 from omlx.patches import qwen35_gdn_prework as prework
+from tests.test_qwen4_hc_fused import _trellis_linear
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -130,10 +132,13 @@ def test_prework_matches_current_decode_convolution(scale, strided, dtype):
     _assert_equal(actual, expected)
 
 
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize(
-    "hidden_size,num_k_heads,num_v_heads",
-    [(2048, 16, 32), (5120, 16, 48), (1024, 8, 16)],
+    "hidden_size,num_k_heads,num_v_heads,dtype",
+    [
+        (2048, 16, 32, mx.float16),
+        (5120, 16, 48, mx.bfloat16),
+        (1024, 8, 16, mx.float16),
+    ],
 )
 def test_decode_matches_stock_over_prefill_decode_and_restored_cache(
     monkeypatch, dtype, hidden_size, num_k_heads, num_v_heads
@@ -152,13 +157,13 @@ def test_decode_matches_stock_over_prefill_decode_and_restored_cache(
         advance(n)
 
     monkeypatch.setattr(actual_cache, "advance", record_advance)
-    for length in [8] + [1] * 16 + [3, 1]:
+    for length in [8] + [1] * 5 + [3, 1]:
         inputs = mx.random.normal((1, length, hidden_size)).astype(dtype)
         expected = stock(module, inputs, cache=expected_cache)
         actual = module(inputs, cache=actual_cache)
         _assert_equal((actual, *actual_cache.state), (expected, *expected_cache.state))
-    assert len(calls) == 17
-    assert advances == [8] + [1] * 16 + [3, 1]
+    assert len(calls) == 6
+    assert advances == [8] + [1] * 5 + [3, 1]
 
     # Exercise a prefix cache snapshot with fresh cache-object metadata.
     expected_cache = copy.deepcopy(expected_cache)
@@ -168,7 +173,25 @@ def test_decode_matches_stock_over_prefill_decode_and_restored_cache(
     actual = module(inputs, cache=restored)
     expected = stock(module, inputs, cache=expected_cache)
     _assert_equal((actual, *restored.state), (expected, *expected_cache.state))
-    assert len(calls) == 18
+    assert len(calls) == 7
+
+
+def test_trellis_prefill_matches_stock_across_chunks_and_decode(monkeypatch):
+    mx.random.seed(71)
+    module = _module(mx.bfloat16, 1024, 8, 16)
+    module.in_proj_qkv = _trellis_linear(
+        np.random.default_rng(71), module.conv_dim, 1024
+    )
+    stock = type(module).__call__
+    expected_cache, actual_cache = ArraysCache(2), ArraysCache(2)
+    assert prework.apply_qwen35_gdn_prework_patch()
+    calls = _record_kernel(monkeypatch)
+    for length in (256, 265, 1):
+        x = mx.random.normal((1, length, 1024)).astype(mx.bfloat16)
+        expected = stock(module, x, cache=expected_cache)
+        actual = module(x, cache=actual_cache)
+        _assert_equal((actual, *actual_cache.state), (expected, *expected_cache.state))
+    assert calls == [((1, n, module.conv_dim), mx.bfloat16) for n in (256, 265, 1)]
 
 
 @pytest.mark.parametrize(

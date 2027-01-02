@@ -721,6 +721,72 @@ class AffineGatherPairBlocksPrimitive : public Primitive {
   int variant_;
 };
 
+class Nvfp4GatherRhsPrimitive : public Primitive {
+ public:
+  explicit Nvfp4GatherRhsPrimitive(Stream stream) : Primitive(stream) {}
+
+  void eval_cpu(
+      const std::vector<array>& /* inputs */,
+      std::vector<array>& /* outputs */) override {
+    throw std::runtime_error("Nvfp4GatherRhsPrimitive has no CPU path.");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    constexpr int bm = 16;
+    constexpr int bn = 32;
+    constexpr int wm = 1;
+    constexpr int wn = 2;
+    auto& s = stream();
+    auto& d = metal::device(s.device);
+    auto& out = outputs[0];
+    const auto& x = inputs[0];
+    const auto& weight = inputs[1];
+    const auto& scales = inputs[2];
+    const auto& indices = inputs[3];
+
+    out.set_data(allocator::malloc(out.nbytes()));
+    const int M = x.shape(0);
+    const int K = x.shape(2);
+    const int E = weight.shape(0);
+    const int N = weight.shape(1);
+
+    array offsets({E}, int32, nullptr, {});
+    offsets.set_data(allocator::malloc(offsets.nbytes()));
+
+    auto lib = d.get_library("omlx_quant_matmul_kernels", binary_dir());
+    auto& compute_encoder = metal::get_command_encoder(s);
+    auto offsets_kernel = d.get_kernel("gather_mm_offsets");
+    compute_encoder.set_compute_pipeline_state(offsets_kernel);
+    compute_encoder.set_input_array(indices, 0);
+    compute_encoder.set_output_array(offsets, 1);
+    compute_encoder.set_bytes(M, 2);
+    const size_t offsets_group = std::min<size_t>(
+        E, offsets_kernel->maxTotalThreadsPerThreadgroup());
+    compute_encoder.dispatch_threads(
+        MTL::Size(E, 1, 1), MTL::Size(offsets_group, 1, 1));
+
+    auto kernel = d.get_kernel("nvfp4_gather_qmm_rhs", lib);
+    compute_encoder.set_compute_pipeline_state(kernel);
+    compute_encoder.set_input_array(x, 0);
+    compute_encoder.set_input_array(weight, 1);
+    compute_encoder.set_input_array(scales, 2);
+    compute_encoder.set_input_array(offsets, 3);
+    compute_encoder.set_output_array(out, 4);
+    compute_encoder.set_bytes(M, 5);
+    compute_encoder.set_bytes(N, 6);
+    compute_encoder.set_bytes(K, 7);
+    compute_encoder.set_bytes(E, 8);
+    MTL::Size group_dims(32, wn, wm);
+    MTL::Size grid_dims(N / bn, std::min(M, (M + bm - 1) / bm + E - 1), 1);
+    compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+    compute_encoder.add_temporary(offsets);
+  }
+
+  DEFINE_NAME(Nvfp4GatherRhsPrimitive)
+};
+
 } // namespace
 
 array mxfp4_gather_qmm_blocks(
@@ -1048,6 +1114,56 @@ array affine_gather_qmm_pair_concat_blocks(
       x.dtype(),
       std::make_shared<AffineGatherPairBlocksPrimitive>(
           stream, group_size, bits, variant),
+      std::move(inputs));
+}
+
+
+array nvfp4_gather_qmm_rhs(
+    const array& x,
+    const array& weight,
+    const array& scales,
+    const array& indices,
+    StreamOrDevice s /* = {} */) {
+  const bool shapes_ok = x.ndim() == 3 && x.shape(1) == 1 &&
+      weight.ndim() == 3 && scales.ndim() == 3 && indices.ndim() == 1 &&
+      indices.shape(0) == x.shape(0) && weight.shape(2) * 8 == x.shape(2) &&
+      scales.shape(0) == weight.shape(0) &&
+      scales.shape(1) == weight.shape(1) &&
+      scales.shape(2) * 16 == x.shape(2) && x.shape(2) % 32 == 0 &&
+      weight.shape(1) % 32 == 0 && x.shape(0) > 0 && weight.shape(0) > 0;
+  if (!shapes_ok) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.nvfp4_gather_qmm_rhs] expected x [B,1,K], "
+        << "weight [E,N,K/8], scales [E,N,K/16], indices [B] with K and N "
+        << "multiples of 32, got " << x.shape() << ", " << weight.shape()
+        << ", " << scales.shape() << ", " << indices.shape() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (x.dtype() != bfloat16 || weight.dtype() != uint32 ||
+      scales.dtype() != uint8 || !issubdtype(indices.dtype(), integer)) {
+    std::ostringstream msg;
+    msg << "[quant_matmul.nvfp4_gather_qmm_rhs] expected bfloat16 x, "
+        << "uint32 weight, uint8 scales and integer indices, got "
+        << x.dtype() << ", " << weight.dtype() << ", " << scales.dtype()
+        << ", " << indices.dtype() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  auto stream = to_stream(s);
+  if (stream.device == Device::cpu) {
+    throw std::invalid_argument(
+        "[quant_matmul.nvfp4_gather_qmm_rhs] runs on the GPU only.");
+  }
+  std::vector<array> inputs = {
+      contiguous(x, false, stream),
+      contiguous(weight, false, stream),
+      contiguous(scales, false, stream),
+      contiguous(astype(indices, uint32, stream), false, stream)};
+  Shape out_shape{x.shape(0), 1, weight.shape(1)};
+  return array(
+      std::move(out_shape),
+      bfloat16,
+      std::make_shared<Nvfp4GatherRhsPrimitive>(stream),
       std::move(inputs));
 }
 

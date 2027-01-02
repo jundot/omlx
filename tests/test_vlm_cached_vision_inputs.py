@@ -9,6 +9,7 @@ from PIL import Image
 
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.engine.vlm import VLMBatchedEngine
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.utils.image import compute_per_image_hashes
 
 _MODEL = "fake-model"
@@ -153,6 +154,19 @@ def test_all_hit_skips_image_processor(cache, monkeypatch):
     assert float(combined[4, 0].item()) == 9.0
 
 
+def test_all_hit_expands_renderer_token_ids(cache):
+    imgs = _images()[:1]
+    cache.put(
+        compute_per_image_hashes(imgs)[0], _MODEL, mx.full((4, 8), 7.0), grid=[1, 4, 4]
+    )
+    eng = _make_engine(_FakeTower(), cache)
+    prompt = TokenizedPrompt(f"A{MARKER}B", [50, VS_ID, IT_ID, VE_ID, 51])
+
+    out = eng._try_build_cached_vision_inputs(prompt, imgs)
+
+    assert out["input_ids"][0].tolist() == [50, VS_ID, *[IT_ID] * 4, VE_ID, 51]
+
+
 # ── fast path: partial miss ────────────────────────────────────────────
 
 
@@ -191,6 +205,27 @@ def test_partial_miss_processes_only_missing(cache, monkeypatch):
     assert float(combined[4, 0].item()) == 5.0
     # The miss is now cached with its grid for future turns.
     assert cache.get_grid(hashes[1], _MODEL) == [1, 2, 2]
+
+
+def test_changed_size_limits_miss_the_cached_features(cache, monkeypatch):
+    imgs = _images()
+    monkeypatch.setattr(
+        "mlx_vlm.utils.prepare_inputs",
+        lambda processor, images=None, prompts=None, **kw: {
+            "pixel_values": mx.full((4, 1536), 2.0),
+            "image_grid_thw": mx.array([[1, 2, 2]]),
+        },
+    )
+    eng = _make_engine(_FakeTower(), cache)
+    prompt = f"A{MARKER}B{MARKER}C"
+    cache.put(
+        compute_per_image_hashes(imgs)[0], _MODEL, mx.full((4, 8), 7.0), grid=[1, 4, 4]
+    )
+    assert eng._try_build_cached_vision_inputs(prompt, imgs) is not None
+
+    eng._processor.image_processor.min_pixels = 2359296
+
+    assert eng._try_build_cached_vision_inputs(prompt, imgs) is None
 
 
 # ── guards: every failure must fall back to the full path ─────────────

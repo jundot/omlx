@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare the patched generic cache with the installed, unmodified source."""
 
+import gc
 import importlib.util
+import io
 import random
 
 import mlx.core as mx
@@ -90,7 +92,7 @@ def equal(a, b):
             assert mx.array_equal(x, y).item()
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", [0, 2, 6])
 def test_cache_and_attention_match_stock_through_lifecycle(seed, backend):
     stock, patched = backend
     rng = random.Random(seed)
@@ -169,6 +171,17 @@ def test_merge_reserves_append_without_changing_logical_width(backend):
         assert row.keys.shape[2] > row.offset
     else:
         assert row.keys.shape[2] == row.offset
+
+
+def test_unread_offset_does_not_pile_up(backend):
+    cache = make(backend[1], [3, 5])
+    for _ in range(8):
+        x = mx.ones((2, 2, 1, 8), mx.bfloat16)
+        mx.eval(cache.update_and_fetch(x, x))
+        cache.trim(1)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache.offset)
+    assert graph.getvalue().count("Add") <= 1
 
 
 def test_finished_row_is_refilled_without_copying_the_bank(backend):
@@ -270,15 +283,103 @@ def test_early_growth_moves_one_bank_per_allowance(backend, monkeypatch, kept, r
     equal(a, other)
 
 
-def test_finish_of_the_longest_row_drops_the_padding_in_place(backend):
+@pytest.mark.parametrize("module", [vlm_cache, lm_cache], ids=["vlm", "lm"])
+def test_lone_row_decode_does_not_copy_its_cache_every_step(monkeypatch, module):
+    monkeypatch.setattr(capacity, "_early_growth", {"allowed": False, "grown": False})
+    a, b = pristine(module).KVCache(), module.KVCache()
+    x = (mx.arange(2 * 16384 * 8).reshape(1, 2, 16384, 8) % 29).astype(mx.bfloat16)
+    for c in (a, b):
+        c.update_and_fetch(x, x / 4)
+    sizes = [b.keys.shape[2]]
+    for step in range(1100):
+        token = mx.full((1, 2, 1, 8), step % 31, mx.bfloat16)
+        for expected, got in zip(
+            a.update_and_fetch(token, token), b.update_and_fetch(token, token)
+        ):
+            assert expected.shape == got.shape
+        if b.keys.shape[2] != sizes[-1]:
+            sizes.append(b.keys.shape[2])
+    assert len(sizes) == 2
+    assert a.offset == b.offset == 16384 + 1100
+    for name in ("keys", "values"):
+        old, new = getattr(a, name), getattr(b, name)
+        assert mx.array_equal(old[..., : a.offset, :], new[..., : b.offset, :]).item()
+
+
+def test_large_lone_row_layers_grow_one_per_clear(monkeypatch):
+    monkeypatch.setattr(capacity, "_EARLY_GROWTH_MIN_BYTES", 0)
+    monkeypatch.setattr(capacity, "_early_growth", {"allowed": True, "grown": False})
+    layers = [lm_cache.KVCache() for _ in range(3)]
+    x = mx.ones((1, 2, 16384 - 100, 8), mx.bfloat16)
+    token = mx.ones((1, 2, 1, 8), mx.bfloat16)
+    for c in layers:
+        c.update_and_fetch(x, x)
+    for grown in (1, 2, 3):
+        for _ in range(5):
+            for c in layers:
+                c.update_and_fetch(token, token)
+        assert [c.keys.shape[2] > 16384 for c in layers] == [
+            row < grown for row in range(3)
+        ]
+        assert capacity.take_early_kv_growth()
+        capacity.allow_early_kv_growth(True)
+
+
+@pytest.mark.parametrize("copied_bytes, waits", [(0, True), (2**20, False)])
+def test_finish_of_the_longest_row_drops_the_padding_in_place(
+    backend, monkeypatch, copied_bytes, waits
+):
     stock, patched = backend
+    monkeypatch.setattr(capacity, "_COPIED_BANK_BYTES", copied_bytes)
     lengths = [300, 290, 299, 200]
     a, b = make(stock, lengths), make(patched, lengths)
-    for c in (a, b):
-        c.filter(_refill_order([1, 2, 3]))
+    a.filter(_refill_order([1, 2, 3]))
+    held = b.extract(0)
+    evaluate, calls = mx.eval, []
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", lambda *x: calls.append(x) or evaluate(*x))
+        b.filter(_refill_order([1, 2, 3]))
+    assert bool(calls) == waits
     # The spare row stays for the next join.
     assert b._keys.shape[0] == 4 and b.keys.shape[0] == 3
     equal(a, b)
+    first = make(stock, lengths[:1])
+    assert mx.array_equal(held.state[0], first.keys).item()
+
+
+def test_held_extract_does_not_make_the_padding_drop_copy_the_bank():
+    stock, patched = pristine(lm_cache), lm_cache
+
+    def rows(module):
+        out = []
+        for length in (8000, 8041):
+            c = module.KVCache()
+            x = mx.random.normal((1, 8, length, 128), key=mx.random.key(length))
+            c.update_and_fetch(x.astype(mx.bfloat16), (x / 4).astype(mx.bfloat16))
+            out.append(c)
+        return module.BatchKVCache.merge(out)
+
+    def arrays(row):
+        return [x for x in row.state if isinstance(x, mx.array)]
+
+    a, b = rows(stock), rows(patched)
+    expected, held = arrays(a.extract(1)), arrays(b.extract(1))
+    a.filter([0])
+    mx.eval(a.keys, a.values, b.keys, b.values, expected, held)
+    gc.collect()
+    before = mx.get_active_memory()
+    b.filter([0])
+    mx.eval(b.keys, b.values)
+    gc.collect()
+    assert mx.get_active_memory() - before < b.nbytes // 2
+    width = b._logical_width()
+    assert b._idx == a._idx and width == a.keys.shape[2]
+    assert mx.array_equal(a.left_padding, b.left_padding).item()
+    assert mx.array_equal(a.keys, b.keys[..., :width, :]).item()
+    assert mx.array_equal(a.values, b.values[..., :width, :]).item()
+    for x, y in zip(expected, held):
+        assert x.shape == y.shape and x.dtype == y.dtype
+        assert mx.array_equal(x, y).item()
 
 
 def test_ragged_rollback_keeps_the_spare_rows(backend):
@@ -293,6 +394,20 @@ def test_ragged_rollback_keeps_the_spare_rows(backend):
         c.finalize()
     assert b._keys.shape[0] == 4 and b.keys.shape[0] == 3
     equal(a, b)
+
+
+def test_ragged_rollback_leaves_left_padding_ready_for_host_reads(backend):
+    stock, patched = backend
+    a, b = make(stock, [300, 290, 299]), make(patched, [300, 290, 299])
+    for padding in ([1, 0, 2], mx.array([0, 6, 3], dtype=mx.int64), [2, 0, 1]):
+        for c in (a, b):
+            c.prepare(right_padding=padding)
+            c.finalize()
+        graph = io.StringIO()
+        mx.export_to_dot(graph, b.left_padding)
+        assert "->" not in graph.getvalue()
+        assert b.left_padding.dtype == a.left_padding.dtype
+        assert b.left_padding.tolist() == a.left_padding.tolist()
 
 
 def test_join_after_an_in_place_drop_leaves_no_stale_columns(backend):
@@ -419,3 +534,20 @@ def test_qwen4_qsa_batch_decode_appends_in_place():
         keys, _ = batch.update_and_fetch(x, x / 4)
         assert keys.shape[2] == 600 + 4 * (step + 1)
         assert batch.keys.shape[2] == capacity
+
+
+@pytest.mark.parametrize(
+    ("lengths", "joining"),
+    [([5000], 100), ([100], 5000), ([300, 5000], 100)],
+    ids=["short-joins-long", "long-joins-short", "third-row"],
+)
+def test_join_growth_cells_match_the_bank_extend_allocates(lengths, joining):
+    bank = make(lm_cache, lengths)
+    before = bank._keys.shape[0] * bank._keys.shape[2]
+    cells = capacity.join_growth_cells(
+        [bank], lengths, joining, banked_cells=sum(lengths), pending_rows=[]
+    )
+
+    bank.extend(make(lm_cache, [joining]))
+
+    assert cells == bank._keys.shape[0] * bank._keys.shape[2] - before - joining

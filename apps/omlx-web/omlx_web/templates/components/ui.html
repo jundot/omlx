@@ -10,7 +10,48 @@
     <button type="button" class="segmented__item"
             :class="{{ active }} === '{{ value }}' ? 'segmented__item--active' : ''"
             :aria-pressed="{{ active }} === '{{ value }}' ? 'true' : 'false'"
+            x-effect="if ({{ active }} === '{{ value }}') $nextTick(() => $el.parentElement.scrollLeft = $el.offsetLeft - $el.parentElement.firstElementChild.offsetLeft)"
             @click="{{ setter | replace('{value}', value) }}">{{ label }}</button>
     {%- endfor %}
+</div>
+{%- endmacro %}
+
+{% macro hint(text) -%}
+<span class="hint" tabindex="0" role="img" data-tip="{{ text | e }}" aria-label="{{ text | e }}" onclick="event.preventDefault()"><i data-lucide="info"></i></span>
+{%- endmacro %}
+
+{% macro model_status(model) -%}
+<div class="w-20 flex justify-center flex-shrink-0"
+     x-data="{ touch: window.matchMedia('(hover: none)').matches, over: false, get hover() { return this.touch || this.over } }"
+     @mouseenter="over = true" @mouseleave="over = false"
+     @focusin="over = true" @focusout="over = false">
+    <template x-if="{{ model }}.is_loading">
+        <span class="model-status bg-amber-100 text-amber-700">
+            <span class="spinner spinner--sm"></span>
+            <span x-text="window.t('settings.models.table.status_loading')"></span>
+        </span>
+    </template>
+    <template x-if="!{{ model }}.virtual && !{{ model }}.is_loading && {{ model }}.loaded">
+        <button @click="unloadModel({{ model }}.id)"
+                :class="over ? 'bg-red-100 text-red-700' : (touch ? 'bg-white text-neutral-500 border-neutral-200' : 'bg-neutral-900 text-white')"
+                class="model-status">
+            <span :class="over ? 'bg-red-500' : (touch ? 'bg-green-500' : 'bg-white')" class="w-1.5 h-1.5 rounded-full"></span>
+            <span x-text="hover ? window.t('settings.models.table.status_unload') : window.t('settings.models.table.status_loaded')"></span>
+        </button>
+    </template>
+    <template x-if="{{ model }}.virtual && !{{ model }}.is_loading && {{ model }}.loaded">
+        <span class="model-status bg-neutral-900 text-white">
+            <span class="w-1.5 h-1.5 rounded-full bg-white"></span>
+            <span x-text="window.t('settings.models.table.status_loaded')"></span>
+        </span>
+    </template>
+    <template x-if="!{{ model }}.virtual && !{{ model }}.is_loading && !{{ model }}.loaded">
+        <button @click="loadModel({{ model }}.id)"
+                :class="over ? 'bg-green-100 text-green-700 border-green-200' : 'bg-white text-neutral-500 border-neutral-200'"
+                class="model-status">
+            <span :class="over ? 'bg-green-500' : 'bg-neutral-400'" class="w-1.5 h-1.5 rounded-full"></span>
+            <span x-text="hover ? window.t('settings.models.table.status_load') : window.t('settings.models.table.status_ready')"></span>
+        </button>
+    </template>
 </div>
 {%- endmacro %}

@@ -933,8 +933,6 @@ def _run_rank(
         "decode_worker_path_map",
         lambda _plan: {},
     )
-    # Likewise its stage links: none, so ranks keep MLX's own send and receive.
-    monkeypatch.setattr(inference_worker, "decode_worker_stage_links", lambda _plan: ())
 
     def fake_guard_rank_load(item, *, rank, **kwargs):
         record["order"].append("guard")
@@ -1822,23 +1820,19 @@ def test_install_thinking_budget_support_does_not_need_the_http_stack():
     assert result.returncode == 0, result.stderr[-2000:]
 
 
-def test_thinking_close_pattern_and_utf8_piece_match_scheduler_rules():
+def test_thinking_close_pattern_matches_scheduler_rules():
     class Tokenizer:
         chat_template = r"{%- if '</think>' in content %}{{ '\n</think>\n\n' }}"
 
         def encode(self, text, add_special_tokens=False):
             return {"\n": [10], "\n\n": [11, 12]}[text]
 
-        def convert_ids_to_tokens(self, token_id):
-            return {1: "<0xE3>", 2: "ordinary"}[token_id]
-
-    tokenizer = Tokenizer()
-    leading, trailing = inference_worker._thinking_close_pattern(tokenizer, "</think>")
+    leading, trailing = inference_worker._thinking_close_pattern(
+        Tokenizer(), "</think>"
+    )
 
     assert leading == [10]
     assert trailing == [11, 12]
-    assert inference_worker._thinking_budget_token_to_piece(tokenizer, 1) == b"\xe3"
-    assert inference_worker._thinking_budget_token_to_piece(tokenizer, 2) == "ordinary"
 
 
 def test_install_thinking_budget_support_is_noop_without_think_tokens():
@@ -1859,3 +1853,44 @@ def test_install_thinking_budget_support_is_noop_without_think_tokens():
     with inference_worker._install_thinking_budget_support(server, Tokenizer()):
         assert server._make_logits_processors(None) == ["base-processor"]
     assert server._make_logits_processors is FakeServer._make_logits_processors
+
+
+def test_accept_token_id_prompts_passes_list_prompts_through():
+    class FakeGenerator:
+        def _tokenize(self, tokenizer, request, args):
+            prompt = tokenizer.encode(request.prompt)
+            return prompt, [prompt], ["assistant"], "normal", None
+
+    class Tokenizer:
+        def encode(self, text):
+            if not isinstance(text, str):
+                raise ValueError("text input must be of type str")
+            return [ord(c) for c in text]
+
+    class FakeServer:
+        ResponseGenerator = FakeGenerator
+
+    server = FakeServer()
+    instance = FakeGenerator()
+    original = FakeGenerator._tokenize
+
+    with inference_worker._accept_token_id_prompts(server):
+        wrapped = server.ResponseGenerator._tokenize
+        request = SimpleNamespace(prompt=[1, 2, 3])
+        assert wrapped(instance, Tokenizer(), request, None) == (
+            [1, 2, 3],
+            [[1, 2, 3]],
+            ["assistant"],
+            "normal",
+            None,
+        )
+        request = SimpleNamespace(prompt="hi")
+        assert wrapped(instance, Tokenizer(), request, None) == (
+            [104, 105],
+            [[104, 105]],
+            ["assistant"],
+            "normal",
+            None,
+        )
+
+    assert server.ResponseGenerator._tokenize is original

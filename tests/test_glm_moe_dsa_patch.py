@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from omlx.utils import model_loading
@@ -332,7 +333,8 @@ def test_glm_direct_sparse_mla_uses_fork_default_threshold(monkeypatch):
         lambda name: name == "sparse_mla_attention",
     )
 
-    assert glm_moe_dsa_model._native_sparse_mla_default_min_k() == "11264"
+    assert glm_moe_dsa_model._native_sparse_mla_default_min_k(64) == "6144"
+    assert glm_moe_dsa_model._native_sparse_mla_default_min_k(32) == "11264"
 
 
 def test_glm_native_fused_kernels_match_reference(monkeypatch):
@@ -363,12 +365,18 @@ def test_glm_native_fused_kernels_match_reference(monkeypatch):
         y_native = quant_fast.moe_weighted_sum(x_sorted, inv_order, scores)
         x_ref = mx.squeeze(x_sorted, -2)
         x_ref = mx.take(x_ref, inv_order, axis=0)
-        x_ref = mx.reshape(x_ref, scores.shape + (dims,))
-        y_ref = mx.sum(x_ref * mx.expand_dims(scores, -1), axis=-2).astype(
-            mx.float16
+        x_ref = np.array(mx.reshape(x_ref, scores.shape + (dims,)), np.float32)
+        weights = np.array(scores)[..., None]
+        separate = np.zeros((tokens, dims), np.float32)
+        fused = separate
+        for k in range(topk):
+            x_k, w_k = x_ref[:, k], weights[:, k]
+            separate = separate + x_k * w_k
+            fused = (fused + x_k.astype(np.float64) * w_k).astype(np.float32)
+        y = np.array(y_native)
+        assert np.all(
+            (y == separate.astype(np.float16)) | (y == fused.astype(np.float16))
         )
-        mx.eval(y_native, y_ref)
-        assert float(mx.max(mx.abs(y_native - y_ref)).item()) == 0.0
 
     batch, heads, length, latent, values = 1, 64, 1, 512, 256
     x = mx.random.normal((batch, heads, length, latent), dtype=mx.float16)
@@ -1003,14 +1011,14 @@ def test_glm_direct_sparse_mla_threshold_requires_native(monkeypatch):
         SimpleNamespace(has=lambda name: False),
     )
 
-    assert int(glm_moe_dsa._native_sparse_mla_default_min_k()) > 10**12
+    assert int(glm_moe_dsa._native_sparse_mla_default_min_k(64)) > 10**12
 
     monkeypatch.setattr(
         glm_moe_dsa,
         "glm_fast",
         SimpleNamespace(has=lambda name: name == "sparse_mla_attention"),
     )
-    assert glm_moe_dsa._native_sparse_mla_default_min_k() == "11264"
+    assert glm_moe_dsa._native_sparse_mla_default_min_k(32) == "11264"
 
 
 def test_glm_sparse_topk_mask_fallback_matches_pure_mlx():
@@ -1091,6 +1099,30 @@ def test_glm_patch_forward_sparse_path_and_cache_state():
     assert len(full_state) == 2
     assert len(shared_state) == 1
     assert full_state[1][1].shape[-1] == 0
+
+
+def test_glm_shard_keeps_fused_gate_up_rows_paired():
+    mx = pytest.importorskip("mlx.core")
+    glm_moe_dsa = _load_patched_glm_module()
+
+    args = _small_glm_args(glm_moe_dsa)
+    model = glm_moe_dsa.Model(args)
+    switch_mlp = model.model.layers[1].mlp.switch_mlp
+    assert hasattr(switch_mlp, "gate_up_proj")
+
+    x = mx.random.normal((1, 4, args.hidden_size))
+    inds = mx.array([[[0, 1], [1, 2], [2, 3], [3, 0]]], dtype=mx.uint32)
+    expected = switch_mlp(x, inds)
+
+    total = mx.zeros_like(expected)
+    for rank in range(2):
+        sharded = glm_moe_dsa.Model(args)
+        sharded.update(model.parameters())
+        sharded.shard(SimpleNamespace(size=lambda: 2, rank=lambda r=rank: r))
+        total = total + sharded.model.layers[1].mlp.switch_mlp(x, inds)
+    mx.eval(expected, total)
+
+    assert mx.allclose(total, expected, atol=1e-4).item()
 
 
 def test_glm_cachelist_hot_and_cold_round_trip(tmp_path):

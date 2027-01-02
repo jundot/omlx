@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Block-drafter hooks for plain-attention target models.
 
-Qwen3, Qwen3-MoE, Laguna and MiMo V2 (mlx-lm) and Muse Glimmer (mlx-vlm)
+Qwen3, Qwen3-MoE, Laguna, Nanbeige and MiMo V2 (mlx-lm) and Muse Glimmer (mlx-vlm)
 checkpoints draft with DFlash on the batched engines. Their forward returns
 logits only, so this patch lets one forward also return chosen decoder-layer
 outputs (prefill seeding and verify), feeds the drafter from ordinary
@@ -9,9 +9,11 @@ one-token steps, and rolls a rejected verify back by trimming the KV caches.
 
 Layer outputs are recorded by wrapping the decoder layer class and running
 the model's own forward, so its logits transform (Muse's output scale and
-softcap) and any replacement of the inner model keep working. Speculation
-stays single-row: rows that accept different counts would need a ragged KV
-rollback.
+softcap) and any replacement of the inner model keep working. Outputs are
+numbered by call order, so a looped model (Nanbeige) continues its layer ids
+into the next pass over the same layers. A target speculates for one row
+unless its engine clears ``_omlx_drafter_single_row``: rows that accept
+different counts need batch caches that roll back per row.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any
 
 _CAPTURE = threading.local()
+_CANNOT_TRIM = "drafter target cache cannot trim the rejected tokens"
 
 
 class _Sink:
@@ -45,6 +48,11 @@ def record(hidden: Any) -> None:
     sink = getattr(_CAPTURE, "sink", None)
     if sink is not None:
         sink.add(hidden)
+
+
+def decoder_passes(model: Any) -> int:
+    """How often ``model`` runs its layer stack per forward (Nanbeige loops it)."""
+    return getattr(getattr(model, "model", model), "num_loops", 1)
 
 
 def _wrap_layer(layer_cls: Any) -> None:
@@ -94,7 +102,7 @@ def _patch_model(model_cls: Any) -> None:
             capture_layer_ids = list(drafter.target_layer_ids)
         if not capture_layer_ids and not return_hidden:
             return original_call(self, inputs, cache, *args, **kwargs)
-        last = len(self.model.layers) - 1
+        last = decoder_passes(self) * len(self.model.layers) - 1
         sink = _Sink({*(capture_layer_ids or ()), last})
         _CAPTURE.sink = sink
         try:
@@ -112,7 +120,7 @@ def _patch_model(model_cls: Any) -> None:
             return SimpleNamespace(
                 logits=logits,
                 hidden_states=captures + [sink.outputs[last]],
-                gdn_states=None,
+                gdn_states=None if inputs.shape[0] == 1 else [],
             )
         return SimpleNamespace(logits=logits, hidden_states=captures)
 
@@ -123,10 +131,19 @@ def _patch_model(model_cls: Any) -> None:
         return all(c.trim(rejected) == rejected for c in cache if c is not None)
 
     def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
-        # mlx-vlm's drafter bind checks for this hook; one row trims.
-        accepted = int(accepted)
-        self.mtp_partial_rollback(caches, accepted, int(block_size) - 1)
-        return accepted
+        if isinstance(accepted, int):
+            if not self.mtp_partial_rollback(caches, accepted, int(block_size) - 1):
+                raise RuntimeError(_CANNOT_TRIM)
+            return accepted
+        drops = [int(block_size) - 1 - int(count) for count in accepted]
+        if not any(drops):
+            return max(accepted)
+        for cache in caches:
+            if getattr(cache, "is_speculating", False):
+                continue
+            if cache.trim_rows(drops) != max(drops):
+                raise RuntimeError(_CANNOT_TRIM)
+        return max(accepted)
 
     model_cls.__call__ = __call__
     # MiMo keeps its own rollback, which checks the caches can trim first.

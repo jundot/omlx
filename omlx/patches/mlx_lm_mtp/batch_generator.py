@@ -13,11 +13,10 @@ Auto depth and parking use the measured cost of the whole active batch.
 from __future__ import annotations
 
 import contextlib
-import functools
+import copy
 import inspect
 import logging
 import math
-import threading
 import time
 import weakref
 from collections import deque
@@ -26,11 +25,18 @@ from statistics import median
 from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from omlx.prefill_progress import get_prefill_tracker
+import mlx.core as mx
+import numpy as np
 
+from omlx.prefill_progress import get_prefill_tracker
+from omlx.utils.sampling import fused_topk_logprobs, top_k_indices, top_k_indices_wide
+
+from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+from .batch_policy import BatchPolicy, ParkMemory, StepPolicy
+from .draft_scan import DRAFT_SCAN_GROUP, draft_scan, draft_scan_rows
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +56,7 @@ def _set_verify_qmm_armed(flag: bool, *, row_exact: bool = False) -> None:
         pass
 
 
-def _row_exact_verify(model: Any) -> bool:
+def _row_exact_verify(model: Any, sampled_rows: int = 0, cache: Any = None) -> bool:
     """Whether the target's verify rows must reproduce its one-row decode.
 
     Models opt in with ``_omlx_mtp_row_exact_verify`` (Qwen4-Exp). Their
@@ -64,7 +70,8 @@ def _row_exact_verify(model: Any) -> bool:
         getattr(model, "language_model", None),
     ):
         if getattr(candidate, "_omlx_mtp_row_exact_verify", False):
-            return True
+            multi_row = getattr(candidate, "_omlx_mtp_sampled_multi_row", None)
+            return not (sampled_rows and multi_row and multi_row(sampled_rows, cache))
     return False
 
 
@@ -152,6 +159,9 @@ def apply() -> bool:
         def patched_next(self, *args, **kwargs):
             model = getattr(self, "model", None)
             if _is_mtp_batch_eligible(self):
+                queued = _emit_queued_rows(self)
+                if queued:
+                    return queued
                 policy = _batch_policy_for_next(self)
                 _batch_park_memory(self.model).tick()
                 standard = policy is not None and policy.needs_standard()
@@ -184,8 +194,7 @@ def apply() -> bool:
                 try:
                     batch_state = _prepare_mtp_batch_state_for_next(self)
                     if batch_state is not None:
-                        with _spec_command_buffers(model):
-                            return _mtp_batch_next(self, batch_state)
+                        return _mtp_batch_next(self, batch_state)
                 except _MtpStepFallback as exc:
                     logger.debug("MTP batch next() fallback to standard step: %s", exc)
                     if not _reconcile_mtp_batch_to_standard(self):
@@ -200,6 +209,8 @@ def apply() -> bool:
                     )
                 _drop_mtp_batch_state(self, "batch-ineligible")
 
+            sent_uid = self.__dict__.pop("_omlx_first_token_sent", None)
+            first_sent = tuple(self.uids) == (sent_uid,)
             if _is_mtp_eligible(self):
                 handed_off = False
                 if _singleton_mtp_handoff_ready(self):
@@ -207,12 +218,19 @@ def apply() -> bool:
                     # singleton back to the standard step at the drained-queue
                     # boundary so the late join merges this very call (#2515).
                     handed_off = _handoff_mtp_for_late_join(self, self._omlx_mtp_state)
+                if not handed_off and not first_sent:
+                    first = _emit_first_token(self)
+                    if first is not None:
+                        return first
                 if not handed_off:
                     try:
                         state = _prepare_mtp_state_for_next(self)
                         if state is not None:
-                            with _spec_command_buffers(model):
-                                return _mtp_next(self, state)
+                            if first_sent:
+                                state.queue.popleft()
+                                _bump_emit_stat(state, "init")
+                                first_sent = False
+                            return _mtp_next(self, state)
                     except _MtpStepFallback as exc:
                         logger.debug("MTP next() fallback to standard step: %s", exc)
                         active = getattr(self, "_omlx_mtp_state", None)
@@ -229,6 +247,11 @@ def apply() -> bool:
                         _drop_mtp_state(self, "step-fallback")
             else:
                 _drop_mtp_state(self, "non-singleton-or-ineligible")
+            if first_sent:
+                # The standard step would emit the sent token again.
+                emitted = len(self.tokens[0])
+                self._step()
+                del self.tokens[0][emitted:]
             _log_multirow_mtp_inactive_once(self)
             _mark_standard_multirow_decode(self)
             tax_probe = getattr(self, "_omlx_mtp_tax_probe", None)
@@ -246,6 +269,14 @@ def apply() -> bool:
             return original_next(self, *args, **kwargs)
 
         def patched_extend(self, batch, *args, **kwargs):
+            kept = _states_kept_through_join(self, batch)
+            if kept is not None:
+                joining = len(self.uids)
+                original_extend(self, batch, *args, **kwargs)
+                _drop_mtp_state(batch, "donor-extended")
+                _adopt_joined_rows(self, kept, joining)
+                _prompt_priming.drop_ctx(self.model)
+                return
             # Reconcile before adding rows without MTP state so the drained
             # batch can feed its last tokens without replaying its history.
             if not _reconcile_mtp_batch_to_standard(self):
@@ -298,6 +329,9 @@ def apply() -> bool:
             return result
 
         def scoped_next(self, *args, **kwargs):
+            # mlx-lm: _next decodes before it joins, and asks again without tokens.
+            if self.__dict__.pop("_omlx_mtp_join_first", False):
+                return []
             realign_rows = getattr(self, "_omlx_realign_rows", None)
             if callable(realign_rows):
                 realign_rows()
@@ -345,10 +379,27 @@ def apply() -> bool:
                 gen_batch._omlx_mtp_activation_safe = (
                     _batch_generator_allows_mtp_activation(self)
                 )
+                waiting = _waiting_rows(self)
+                gen_batch._omlx_mtp_join_keeps_drafts = bool(
+                    waiting and _join_keeps_drafts(gen_batch, waiting)
+                )
+                gen_batch._omlx_mtp_join_first = (
+                    gen_batch._omlx_mtp_join_keeps_drafts
+                    and not self._currently_processing
+                    and all(
+                        sum(map(len, segments)) == 1
+                        and not _first_token_ends_a_block(
+                            self.model, [*tokens, *segments[-1]]
+                        )
+                        for _, segments, _, _, tokens, *_ in self._unprocessed_sequences
+                    )
+                    and len(gen_batch.uids) < self.completion_batch_size
+                )
             if (
                 _generation_batch_has_active_mtp(gen_batch)
                 and not _singleton_mtp_handoff_ready(gen_batch)
                 and getattr(gen_batch, "_omlx_mtp_batch_state", None) is None
+                and not gen_batch._omlx_mtp_join_keeps_drafts
             ):
                 old_completion_batch_size = getattr(
                     self,
@@ -378,11 +429,14 @@ def apply() -> bool:
 
 
 def interrupt_batch_timing(generator: Any) -> None:
-    """Exclude a prefill-interrupted interval from batch cost learning."""
+    """Exclude a prefill-interrupted interval from decode cost learning."""
     batch = getattr(generator, "_generation_batch", None)
     policy = getattr(batch, "_omlx_mtp_batch_policy", None)
     if policy is not None:
         policy.interrupt_timing()
+    state = getattr(batch, "_omlx_mtp_state", None)
+    if state is not None and state.depth_sizer is not None:
+        state.depth_sizer.interrupt()
 
 
 def _model_has_mtp_module(model: Any) -> bool:
@@ -432,78 +486,6 @@ def _cluster_shared_token(gen_batch: Any, tok: Any) -> Tuple[Any, Optional[int]]
     mx.eval(tok)
     ids, seed = sync.share_tokens(tok.tolist() if sync.is_leader else None)
     return mx.array(ids, dtype=mx.uint32), seed
-
-
-# MLX commits a command buffer every ~50 ops or 50 MB of inputs, weights
-# included, and blocks eval at ten in flight, so a cycle could not queue the
-# next draft behind a running verify. Prefill keeps MLX's caps: larger ones
-# raise its peak memory.
-_SPEC_BUFFER_CAPS = (200, 512)
-
-# Target model types supported by the Qwen Lightning MTP/DFlash paths.
-_SPEC_CAPS_TARGET_TYPES = frozenset(
-    {
-        "qwen3_5",
-        "qwen3_5_moe",
-        "qwen3_5_vl",
-        "qwen3_6",
-        "qwen3_6_moe",
-        "qwen4_exp",
-        "qwen4_exp_text",
-    }
-)
-
-
-def _spec_caps_target(model: Any) -> bool:
-    """Whether the loaded target belongs to the selected Qwen family."""
-    return getattr(model, "model_type", None) in _SPEC_CAPS_TARGET_TYPES
-
-
-@functools.lru_cache(maxsize=1)
-def _raises_spec_buffer_caps() -> bool:
-    """True on GPUs where the raised caps were measured: M5 and the M3 family."""
-    import mlx.core as mx
-
-    from omlx.custom_kernels.nax import is_nax_available
-
-    if is_nax_available():
-        return True
-    try:
-        architecture = str(mx.device_info().get("architecture", ""))
-    except Exception:
-        return False
-    return architecture.startswith("applegpu_g15")
-
-
-# The caps live on the MLX device, so engines running cycles at the same time
-# share one raise and the last one out restores MLX's values.
-_spec_caps_lock = threading.Lock()
-_spec_caps_holders = 0
-_spec_caps_previous: Optional[Tuple[int, int]] = None
-
-
-@contextlib.contextmanager
-def _spec_command_buffers(model: Any = None):
-    """Raise caps for supported Qwen targets and GPUs, then restore them."""
-    global _spec_caps_holders, _spec_caps_previous
-    if not _spec_caps_target(model) or not _raises_spec_buffer_caps():
-        yield
-        return
-
-    from omlx.custom_kernels.quant_matmul.fast import set_command_buffer_caps
-
-    with _spec_caps_lock:
-        if _spec_caps_holders == 0:
-            _spec_caps_previous = set_command_buffer_caps(*_SPEC_BUFFER_CAPS)
-        _spec_caps_holders += 1
-    try:
-        yield
-    finally:
-        with _spec_caps_lock:
-            _spec_caps_holders -= 1
-            if _spec_caps_holders == 0 and _spec_caps_previous is not None:
-                set_command_buffer_caps(*_spec_caps_previous)
-                _spec_caps_previous = None
 
 
 def _drafter_for(model: Any) -> Optional[Any]:
@@ -611,10 +593,100 @@ def _singleton_mtp_handoff_ready(gen_batch: Any) -> bool:
         return False
     if getattr(gen_batch, "_omlx_mtp_batch_state", None) is not None:
         return False
+    if getattr(gen_batch, "_omlx_mtp_join_keeps_drafts", False):
+        return False
     state = getattr(gen_batch, "_omlx_mtp_state", None)
     if not _mtp_state_valid_for_batch(gen_batch, state):
         return False
     return len(state.queue) <= 1
+
+
+def _live_drafted_states(gen_batch: Any) -> Dict[Any, Any]:
+    batch_state = getattr(gen_batch, "_omlx_mtp_batch_state", None)
+    states = {} if batch_state is None else batch_state.states
+    if batch_state is None:
+        lone = getattr(gen_batch, "_omlx_mtp_state", None)
+        if _mtp_state_valid_for_batch(gen_batch, lone):
+            states = {lone.uid: lone}
+    uids = getattr(gen_batch, "uids", None) or ()
+    if not uids or any(
+        uid not in states
+        or not states[uid].chain
+        or states[uid].next_main is None
+        or states[uid].drafts is None
+        for uid in uids
+    ):
+        return {}
+    return {uid: states[uid] for uid in uids}
+
+
+def _waiting_rows(batch_gen: Any) -> Any:
+    prompts = getattr(batch_gen, "_prompt_batch", None)
+    waiting = getattr(batch_gen, "_unprocessed_sequences", ())
+    if not waiting and not getattr(prompts, "uids", ()):
+        return None
+    return SimpleNamespace(
+        uids=[*getattr(prompts, "uids", ()), *(row[0] for row in waiting)],
+        samplers=[*getattr(prompts, "samplers", ()), *(row[5] for row in waiting)],
+        logits_processors=[
+            *getattr(prompts, "logits_processors", ()),
+            *(row[6] for row in waiting),
+        ],
+    )
+
+
+def _join_keeps_drafts(gen_batch: Any, joining: Any) -> bool:
+    model = getattr(gen_batch, "model", None)
+    if (
+        _drafter_for(model) is None
+        or _cluster_mtp(model) is not None
+        or not _model_supports_batch_mtp(model)
+        or not _live_drafted_states(gen_batch)
+    ):
+        return False
+    max_batch = _model_mtp_max_batch(model)
+    rows = len(gen_batch.uids) + len(joining.uids)
+    return (
+        (max_batch is None or rows <= max_batch)
+        and not _has_grammar_processors(gen_batch)
+        and not _has_xtc_sampler(joining)
+        and not _has_grammar_processors(joining)
+    )
+
+
+def _first_token_ends_a_block(model: Any, tokens: List[int]) -> bool:
+    align = int(getattr(model, "_omlx_mtp_commit_align", 0) or 0)
+    return align > 0 and (len(tokens) + 1) % align == 0
+
+
+def _states_kept_through_join(gen_batch: Any, joining: Any) -> Optional[Dict[Any, Any]]:
+    if not joining.uids or not _join_keeps_drafts(gen_batch, joining):
+        return None
+    if any(_first_token_ends_a_block(gen_batch.model, row) for row in joining.tokens):
+        return None
+    return _live_drafted_states(gen_batch)
+
+
+def _adopt_joined_rows(gen_batch: Any, states: Dict[Any, Any], first: int) -> None:
+    drafter = _drafter_for(gen_batch.model)
+    chain, depth, head_clone = _resolve_mtp_chain_depth(gen_batch.model)
+    jobs = []
+    for idx in range(first, len(gen_batch.uids)):
+        row = _make_row_batch(gen_batch, idx, prompt_cache=gen_batch.prompt_cache)
+        token = _ensure_uint32(row._next_tokens)
+        state = _MtpState(
+            uid=row.uids[0], chain=chain, depth=depth, head_clone=head_clone
+        )
+        state.mtp_cache = []
+        state.next_main = token
+        _attach_depth_control(row, state, drafter, depth)
+        states[state.uid] = state
+        state.queue.append((int(token.item()), row._next_logprobs[0], "init"))
+        jobs.append((row, state, None, token, None))
+    drafter.draft(jobs)
+    for name in ("_omlx_mtp_state", "_omlx_mtp_park_state"):
+        gen_batch.__dict__.pop(name, None)
+    gen_batch._omlx_mtp_batch_state = _MtpBatchState(states=states)
 
 
 def _mtp_common_eligible(gen_batch: Any) -> bool:
@@ -641,8 +713,6 @@ def _mtp_common_eligible(gen_batch: Any) -> bool:
         return False
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) == 0:
-        return False
-    if _has_grammar_processors(gen_batch):
         return False
     # XTC changes the target distribution but is absent from acceptance math.
     # Resolve each active row's sampler because the generator is reused.
@@ -737,7 +807,10 @@ def _maybe_clear_multirow_marker(gen_batch: Any) -> None:
         if left_padding is None:
             continue
         try:
-            if max(int(v) for v in left_padding.tolist()) > 0:
+            # mlx-vlm: BatchPoolingCache keeps left_padding as a plain list.
+            if not isinstance(left_padding, list):
+                left_padding = left_padding.tolist()
+            if max(int(v) for v in left_padding) > 0:
                 return
         except Exception:
             return
@@ -784,6 +857,18 @@ def _model_supports_batch_mtp(model: Any) -> bool:
     )
 
 
+def _model_mtp_max_batch(model: Any) -> int | None:
+    for host in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        val = getattr(host, "_omlx_mtp_max_batch", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
 def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
     if not _mtp_common_eligible(gen_batch):
         return False
@@ -792,6 +877,11 @@ def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
         return False
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) <= 1:
+        return False
+    max_batch = _model_mtp_max_batch(model)
+    if max_batch is not None and len(uids) > max_batch:
+        return False
+    if _has_grammar_processors(gen_batch):
         return False
     if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
         return False
@@ -806,12 +896,13 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     """
     if not hasattr(gen_batch, "model"):
         return "GenerationBatch has no .model attribute"
-    if not hasattr(gen_batch.model, "mtp_forward"):
+    drafter = _drafter_for(gen_batch.model)
+    if drafter is None and not hasattr(gen_batch.model, "mtp_forward"):
         return (
             f"model {type(gen_batch.model).__module__}.{type(gen_batch.model).__name__} "
             "has no mtp_forward (qwen35 patch may not have applied to this class)"
         )
-    if not _model_has_mtp_module(gen_batch.model):
+    if drafter is None and not _model_has_mtp_module(gen_batch.model):
         return "model has no attached mtp head"
     if not _model_mtp_decode_enabled(gen_batch.model):
         return (
@@ -826,13 +917,18 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     if len(uids) != 1:
         if not _model_supports_batch_mtp(gen_batch.model):
             return "this model supports single-request Lightning MTP only"
+        max_batch = _model_mtp_max_batch(gen_batch.model)
+        if max_batch is not None and len(uids) > max_batch:
+            return (
+                f"batch size {len(uids)} exceeds model _omlx_mtp_max_batch={max_batch}"
+            )
+        if _has_grammar_processors(gen_batch):
+            return "grammar-constrained decoding is single-request only"
         if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
             return "pending prompt work may still merge into this batch"
         return ""
     if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_state"):
         return "pending prompt work may still merge into this singleton batch"
-    if _has_grammar_processors(gen_batch):
-        return "grammar-constrained decoding uses GenerationBatch._step hooks"
     return ""
 
 
@@ -931,6 +1027,8 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    block_ids: List[int] = field(default_factory=list)
+    block_drafts: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
     # from verify-forward hidden rows so the head sees a dense, committed-only
@@ -938,6 +1036,7 @@ class _MtpState:
     hist_offset: int = 0
     # A consumed priming context proves this request's hidden capture works.
     head_history_primed: bool = False
+    history_target: Optional[_prompt_priming._PrimePlan] = None
     # Cluster: this cycle's verify tokens already came from rank zero (batched cycle).
     cluster_inputs_shared: bool = False
     # Sampler for draft tokens (lazily resolved). For stochastic target
@@ -959,13 +1058,23 @@ class _MtpState:
     # Boundary tokens need a one-row forward on a private cache.
     boundary_emit_pending: bool = False
 
+    verify_front: Any | None = None
+
     # Context-copy proposer (greedy chain cycles), whether the pending drafts
     # came from it rather than the MTP head, and whether this cycle rebuilt
     # its index (a one-off host cost the depth controller must not time as
     # the window's).
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
+    copied_tail: int = 0
+    depth_sizer: Any = None
+    live_depth: Any = None
+    verifies_alone: bool = True
+    batch_rows: int = 1
+    earlier_conf: Any = None
     copy_untimed: bool = False
+    draft_untimed: bool = False
+    shares_rows: bool = False
 
     # Accept-rate / throughput counters. Surfaced via logger.info on finish.
     stats: _MtpStats = field(default_factory=_MtpStats)
@@ -977,6 +1086,7 @@ class _MtpBatchState:
 
     states: Dict[Any, _MtpState] = field(default_factory=dict)
     head: Optional[Any] = None
+    shared_rows: list = field(default_factory=list)
 
 
 # The existing depth controller decides whether a re-entry probe wins. This
@@ -1098,6 +1208,15 @@ def _is_greedy(gen_batch):
     return True
 
 
+def _temperature_and_top_p(gen_batch) -> tuple[float, float] | None:
+    if _is_greedy(gen_batch):
+        return 0.0, 1.0
+    sampler = _resolve_sampler(gen_batch)
+    if getattr(sampler, "_mtp_sampling_logits", None) is None or sampler.min_p or sampler.top_k:
+        return None
+    return float(sampler.temp), sampler.top_p if 0 < sampler.top_p < 1 else 1.0
+
+
 def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
     if gen_batch.logits_processors and gen_batch.logits_processors[0]:
         return gen_batch.logits_processors[0]
@@ -1105,7 +1224,6 @@ def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
 
 
 def _has_grammar_processors(gen_batch: Any) -> bool:
-    """True when MTP would bypass grammar state advanced by scheduler._step."""
     processors_by_seq = getattr(gen_batch, "logits_processors", None)
     if not processors_by_seq:
         return False
@@ -1259,7 +1377,8 @@ def _drop_invalid_mtp_batch_state(
     }
     if _mtp_batch_state_valid_for_batch(gen_batch, batch_state):
         if len(uids) == 1:
-            gen_batch._omlx_mtp_state = batch_state.states[uids[0]]
+            state = gen_batch._omlx_mtp_state = batch_state.states[uids[0]]
+            state.shares_rows = False
             _drop_mtp_batch_state(gen_batch, "filter-to-singleton")
             return None
         return batch_state
@@ -1293,6 +1412,7 @@ def _make_row_batch(
         model=gen_batch.model,
         prefill_step_size=getattr(gen_batch, "prefill_step_size", 512),
         uids=[gen_batch.uids[idx]],
+        group_size=len(gen_batch.uids),
         prompt_cache=prompt_cache,
         tokens=[gen_batch.tokens[idx]],
         samplers=[_row_value(getattr(gen_batch, "samplers", None), idx)],
@@ -1317,6 +1437,11 @@ def _make_row_batch(
     return row
 
 
+def _live_cache_arrays(cache):
+    live_arrays = getattr(cache, "live_arrays", None)
+    return live_arrays() if live_arrays else getattr(cache, "state", None)
+
+
 def _merge_row_caches(row_caches: List[List[Any]]) -> List[Any]:
     if not row_caches:
         return []
@@ -1339,33 +1464,45 @@ def _replace_cache_rows(
     if not replacements:
         return
     row_caches = [
-        replacements.get(idx) or gen_batch.extract_cache(idx)
+        list(replacements.get(idx) or gen_batch.extract_cache(idx))
         for idx in range(len(gen_batch.uids))
     ]
-    gen_batch.prompt_cache = _merge_row_caches(row_caches)
+    keeps_old_rows = len(replacements) < len(row_caches)
+    for layer_idx in range(len(row_caches[0])):
+        (merged,) = _merge_row_caches([[row[layer_idx]] for row in row_caches])
+        if keeps_old_rows:
+            mx.eval(_live_cache_arrays(merged))
+        gen_batch.prompt_cache[layer_idx] = merged
+        for row in row_caches:
+            row[layer_idx] = None
 
 
 def _initial_batch_forward(gen_batch):
-    """Advance fresh Qwen rows together without extracting target caches.
-
-    The per-row fallback extracts every row and merges the batch again, which
-    copies the whole KV bank at each activation, join, finish and unpark.
-    Rows still sample in order from their own logits, as on that fallback.
-    """
     from .fused_batch import _supports_batch_rollback
 
     host = getattr(gen_batch.model, "_language_model", None)
+    activation_ok = getattr(
+        _dspark_host(gen_batch.model), "mtp_batch_activation_ok", None
+    )
     chain, _, head_clone = _resolve_mtp_chain_depth(gen_batch.model)
     if not (
         len(gen_batch.uids) > 1
         and chain
         and not head_clone
-        and getattr(host, "_omlx_mtp_batch_rollback", False)
         and gen_batch._next_tokens is not None
-        and all(_supports_batch_rollback(c) for c in gen_batch.prompt_cache)
         and not any(
             _row_value(gen_batch.logits_processors, i)
             for i in range(len(gen_batch.uids))
+        )
+        and (
+            (
+                getattr(host, "_omlx_mtp_batch_rollback", False)
+                and all(_supports_batch_rollback(c) for c in gen_batch.prompt_cache)
+            )
+            or (
+                callable(activation_ok)
+                and activation_ok(gen_batch.prompt_cache, len(gen_batch.uids))
+            )
         )
     ):
         return None
@@ -1401,6 +1538,7 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
     states = dict(batch_state.states) if batch_state is not None else {}
 
     shared = _initial_batch_forward(gen_batch) if not states else None
+    primed = []
     for idx, uid in enumerate(gen_batch.uids):
         if uid in states:
             continue
@@ -1429,6 +1567,7 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
             _drop_mtp_batch_state(gen_batch, "batch-post-init-invalid")
             return None
         states[uid] = state
+        primed.append(f"uid={uid} primed={max(0, int(state.hist_offset) - 1)}")
         if shared is None:
             replacements[idx] = row.prompt_cache
         token_context_updates[idx] = row._token_context[0]
@@ -1443,8 +1582,9 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
         # A singleton timing decision does not describe shared verification.
         del gen_batch._omlx_mtp_park_state
     logger.info(
-        "Lightning MTP batch activated for %d sequences",
+        "Lightning MTP batch activated for %d sequences (%s)",
         len(gen_batch.uids),
+        ", ".join(primed),
     )
     return batch_state
 
@@ -1455,8 +1595,6 @@ _BATCH_PARK_MEMORY: Dict[int, Tuple[Any, Any]] = {}
 
 
 def _batch_park_memory(model: Any):
-    from .batch_policy import ParkMemory
-
     entry = _BATCH_PARK_MEMORY.get(id(model))
     if entry is None or entry[0]() is not model:
         entry = _BATCH_PARK_MEMORY[id(model)] = (weakref.ref(model), ParkMemory())
@@ -1473,8 +1611,6 @@ def _shared_verify_width(model: Any) -> int:
 
 
 def _batch_policy_for_next(gen_batch: Any):
-    from .batch_policy import BatchPolicy
-
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
     if policy is None or policy.uids != tuple(gen_batch.uids):
         memory = _batch_park_memory(gen_batch.model)
@@ -1485,11 +1621,17 @@ def _batch_policy_for_next(gen_batch: Any):
         if chain and width:
             # Deeper blocks than one shared verify forward holds verify row by row.
             depth = max(1, min(depth, width // len(gen_batch.uids) - 1))
-        policy = BatchPolicy(
-            gen_batch.uids,
-            depth if chain else 1,
-            fixed=_mtp_depth_fixed(gen_batch.model),
-        )
+        depth = depth if chain else 1
+        fixed = _mtp_depth_fixed(gen_batch.model)
+        if _packs_rows(gen_batch):
+            policy = StepPolicy(
+                gen_batch.uids,
+                depth,
+                memory.costs,
+                fixed=fixed,
+            )
+        else:
+            policy = BatchPolicy(gen_batch.uids, depth, fixed=fixed)
         memory.seed(policy)
         gen_batch._omlx_mtp_batch_policy = policy
     return policy
@@ -1544,6 +1686,27 @@ def _reconcile_mtp_batch_to_standard(gen_batch: Any) -> bool:
     except Exception as exc:
         logger.warning("MTP batch reconcile failed: %s", exc)
         return False
+
+
+def _emit_first_token(gen_batch: Any) -> Optional[List[Any]]:
+    """Stream the token sampled from the prompt; the next call starts drafting."""
+    if (
+        getattr(gen_batch, "_omlx_mtp_state", None) is not None
+        or gen_batch._num_tokens[0] != 0
+        # Only MTP init publishes the prefix snapshot.
+        or gen_batch.max_tokens[0] <= 1
+        or _cluster_mtp(gen_batch.model) is not None
+    ):
+        return None
+    # A boundary snapshot needs this token in the cache.
+    if _first_token_ends_a_block(gen_batch.model, gen_batch.tokens[0]):
+        return None
+    result = _emit_response(
+        gen_batch, int(gen_batch._next_tokens.item()), gen_batch._next_logprobs[0]
+    )
+    if result[0].finish_reason is None:
+        gen_batch._omlx_first_token_sent = gen_batch.uids[0]
+    return result
 
 
 def _prepare_mtp_state_for_next(gen_batch: Any) -> Optional[_MtpState]:
@@ -1713,6 +1876,40 @@ def _apply_processors(processors, prev_tokens, logits_2d):
     return logits_2d
 
 
+def _live_processors(procs, positions: int):
+    """Processors that can change logits within the next ``positions`` calls."""
+    if not procs:
+        return procs
+    live = [
+        p for p in procs if not (hasattr(p, "inert_for") and p.inert_for(positions))
+    ]
+    return live or None
+
+
+class _HostTokens:
+    """Token history with host ints past ``base``, where processors read new tokens."""
+
+    def __init__(self, base: int, tail: List[int]):
+        self._base = base
+        self._tail = tail
+
+    def __len__(self) -> int:
+        return self._base + len(self._tail)
+
+    def __getitem__(self, i: int) -> int:
+        if i < self._base:
+            raise IndexError(f"position {i} precedes the host tail at {self._base}")
+        return self._tail[i - self._base]
+
+
+def _advance_processors(procs, base: int, emitted: List[int]) -> None:
+    """Advance inert processors one call per emitted token, as the verify rows would."""
+    for j in range(len(emitted)):
+        history = _HostTokens(base, emitted[: j + 1])
+        for proc in procs:
+            proc(history, None)
+
+
 def _snap_snapshotable(procs):
     """Checkpoint state of processors exposing ``snapshot_state`` (budget).
 
@@ -1778,6 +1975,12 @@ def _accept_lp_for(sampler, lp):
         apply_top_p_top_k,
     )
 
+    fused_density = getattr(sampler, "_mtp_sampling_density", None)
+    if callable(fused_density):
+        top_k = int(getattr(sampler, "top_k", 0) or 0)
+        if 0 < top_k < lp.shape[-1]:
+            return fused_density(lp)
+
     temp = float(getattr(sampler, "temp", 0.0) or 0.0)
     if temp == 0.0:
         # Greedy / unknown sampler — raw lp is the acceptance distribution.
@@ -1811,7 +2014,7 @@ def _sample_draft_with_logprobs(sampler, lp):
     return sampler(lp), _accept_lp_for(sampler, lp)
 
 
-def _sample_draft_sparse(sampler, lp, top_k: int):
+def _sample_draft_sparse(sampler, logits, top_k: int):
     """``sample_with_logprobs`` on the ``top_k`` support only.
 
     Returns the token, the candidate ids and their draft log-densities. The
@@ -1820,18 +2023,14 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
     """
     import mlx.core as mx
 
-    from omlx.utils.sampling import top_k_indices
-
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids = top_k_indices(lp, top_k)
-    vals = mx.take_along_axis(lp, ids, axis=-1).astype(mx.float32)
-    order = mx.argsort(-vals, axis=-1)
-    vals = mx.take_along_axis(vals, order, axis=-1)
-    ids = mx.take_along_axis(ids, order, axis=-1)
+    ids, vals = fused_topk_logprobs(logits, top_k)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
+    if sampler.min_p > 0.0:
+        vals = mx.where(vals < vals[:, :1] + math.log(sampler.min_p), -mx.inf, vals)
     scaled = vals * (1.0 / temp)
     pick = mx.random.categorical(scaled)
     token = mx.take_along_axis(ids, pick[:, None], axis=-1).reshape(-1)
@@ -1839,24 +2038,92 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
     return token, ids.reshape(-1).astype(mx.int32), logq
 
 
-# Draft chains score each step's whole vocabulary with a 3-bit copy of the
-# lm_head and rescore only its best candidates with the real weights. On
-# code, the coarse top-64 holds 99.8% of the exact top-20 (Flash-Next: 91% at
-# 2 bits), and a step reads about 30-60% fewer bytes.
-_COARSE_HEAD_BITS = 3
-_COARSE_HEAD_GROUP = 128
-_COARSE_CANDIDATES = 64
+_COARSE_GREEDY_CANDIDATES = 128
+_COARSE_SAMPLED_CANDIDATES = 256
+_COARSE_SAMPLE_WIDTH = 64
+_COARSE_MAX_BATCH = 4
 _COARSE_MIN_VOCAB = 65536
 _COARSE_HEADS: Dict[int, Any] = {}
+_DENSE_RESCORE_KERNEL: Any = None
+
+
+def _leading_row_view(weight: Any) -> Any:
+    """Return ``weight[:1]`` if it aliases ``weight`` at offset 0, else None."""
+    import mlx.core as mx
+
+    view = weight[:1]
+    mx.eval(view)
+    whole_u16 = weight.view(mx.uint16)
+    first_u16 = view.view(mx.uint16)
+    whole_mv, first_mv = memoryview(whole_u16), memoryview(first_u16)
+    if (
+        whole_mv.c_contiguous
+        and first_mv.c_contiguous
+        and np.frombuffer(first_mv, dtype=np.uint8).ctypes.data
+        == np.frombuffer(whole_mv, dtype=np.uint8).ctypes.data
+    ):
+        return view
+    return None
+
+
+def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
+    """Exact dot products for selected dense lm_head rows without binding the full matrix."""
+    import mlx.core as mx
+
+    global _DENSE_RESCORE_KERNEL
+    flat_ids = ids.reshape(-1)
+    if (
+        w_view is None
+        or head.weight.shape[1] % 128 != 0
+        or h_row.shape[0] != 1
+        or mx.default_device() != mx.gpu
+    ):
+        return (h_row @ head.weight[flat_ids].T).astype(mx.float32)
+    if _DENSE_RESCORE_KERNEL is None:
+        _DENSE_RESCORE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_mtp_dense_lm_head_rescore",
+            input_names=["h", "w", "ids"],
+            output_names=["out"],
+            source="""
+                const uint row = threadgroup_position_in_grid.y;
+                const uint lane = thread_index_in_simdgroup;
+                const size_t vocab_row = size_t(ids[row]);
+                const device T* wr = w + vocab_row * size_t(K);
+                float acc = 0.0f;
+                for (int j = int(lane) * 4; j < K; j += 128) {
+                  acc += float(h[j]) * float(wr[j]);
+                  acc += float(h[j + 1]) * float(wr[j + 1]);
+                  acc += float(h[j + 2]) * float(wr[j + 2]);
+                  acc += float(h[j + 3]) * float(wr[j + 3]);
+                }
+                acc = simd_sum(acc);
+                if (lane == 0) {
+                  out[row] = float(static_cast<T>(acc));
+                }
+            """,
+        )
+    k = int(head.weight.shape[1])
+    m = int(flat_ids.shape[0])
+    dtype = head.weight.dtype
+    h_in = h_row if h_row.dtype == dtype else h_row.astype(dtype)
+    return _DENSE_RESCORE_KERNEL(
+        inputs=[h_in, w_view, flat_ids],
+        template=[("T", dtype), ("K", k)],
+        grid=(32, m, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, m)],
+        output_dtypes=[mx.float32],
+    )[0]
 
 
 class _CoarseDraftHead:
     """MTP chain head that rescores a few coarse candidates per step."""
 
-    def __init__(self, lang, mtp, coarse):
+    def __init__(self, lang, mtp, coarse, w_view=None):
         self.lang = lang
         self.mtp = mtp
         self.coarse = coarse
+        self._w_view = w_view
 
     def hidden(self, hidden_states, tokens, cache):
         """The head's ``(logits source, chain hidden)``.
@@ -1866,28 +2133,62 @@ class _CoarseDraftHead:
         out = self.mtp(hidden_states, tokens, self.lang.model.embed_tokens, cache)
         return out if isinstance(out, tuple) else (out, out)
 
+    def _candidate_logits(self, h, k: int):
+        import mlx.nn as nn
+
+        head = self.lang.lm_head
+        h_row = h[:, -1, :]
+        rows = int(h_row.shape[0])
+        bits, meta = self.coarse
+        approx = draft_scan(h_row.astype(mx.float32)[None, :, :], bits, meta)
+        ids = top_k_indices_wide(approx, k)
+        if type(head) is nn.Linear:
+            if rows == 1:
+                exact = _dense_rescore(h_row, head, ids, self._w_view)
+            else:
+                gathered = head.weight[ids.reshape(-1)].reshape(rows, k, -1)
+                exact = (
+                    (h_row[:, None, :] @ mx.swapaxes(gathered, -1, -2))
+                    .reshape(rows, k)
+                    .astype(mx.float32)
+                )
+        else:
+            parts = _head_rows(head, ids.reshape(-1))
+            if rows > 1:
+                parts = [part.reshape(rows, k, -1) for part in parts]
+                x_in = h_row[:, None, :]
+            else:
+                x_in = h_row
+            exact = (
+                mx.quantized_matmul(
+                    x_in,
+                    *parts,
+                    transpose=True,
+                    group_size=head.group_size,
+                    bits=head.bits,
+                )
+                .reshape(rows, k)
+                .astype(mx.float32)
+            )
+        return ids, exact
+
     def candidates(self, h):
-        """Vocab ids ``(1, M)`` and their log-probabilities for hidden ``h``.
+        """Vocab ids ``(B, 64)`` and their log-probabilities for hidden ``h``.
 
         The candidates normalize among themselves: the coarse logits are too
         narrow to estimate the vocabulary's normalizer.
         """
-        import mlx.core as mx
-
-        from omlx.utils.sampling import top_k_indices
-
-        head = self.lang.lm_head
-        approx = self.coarse(h[:, -1, :]).astype(mx.float32)
-        ids = top_k_indices(approx, _COARSE_CANDIDATES)
-        exact = mx.quantized_matmul(
-            h[:, -1, :],
-            *_head_rows(head, ids.reshape(-1)),
-            transpose=True,
-            group_size=head.group_size,
-            bits=head.bits,
-        )
-        exact = exact.astype(mx.float32)
+        ids, exact = self._candidate_logits(h, _COARSE_SAMPLED_CANDIDATES)
+        keep = top_k_indices(exact, _COARSE_SAMPLE_WIDTH)
+        ids = mx.take_along_axis(ids, keep, axis=-1)
+        exact = mx.take_along_axis(exact, keep, axis=-1)
         return ids, exact - mx.logsumexp(exact, axis=-1, keepdims=True)
+
+    def greedy_token(self, h):
+        """Exact argmax token ``(B,)`` among the coarse candidates for hidden ``h``."""
+        ids, exact = self._candidate_logits(h, _COARSE_GREEDY_CANDIDATES)
+        best = mx.argmax(exact, axis=-1, keepdims=True)
+        return mx.take_along_axis(ids, best, axis=-1).reshape(-1)
 
 
 def _head_rows(head, rows):
@@ -1916,8 +2217,12 @@ def _mtp_module(lang):
 
 
 def _drafts_before_commit(model) -> bool:
-    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
-    return bool(getattr(forward, "_omlx_head_cache_only", False))
+    lang = _mtp_language_model(model)
+    forward = getattr(type(lang), "mtp_forward", None)
+    return bool(
+        getattr(forward, "_omlx_head_cache_only", False)
+        or getattr(lang, "_omlx_mtp_head_cache_only", False)
+    )
 
 
 def _chain_tail_caches(model, mtp_cache):
@@ -1926,6 +2231,9 @@ def _chain_tail_caches(model, mtp_cache):
 
     from ..qwen35_verify_sdpa_split import ChainKVCache, install_chain_attention
 
+    own = getattr(_mtp_language_model(model), "mtp_chain_caches", None)
+    if callable(own):
+        return own(mtp_cache)
     if not _drafts_before_commit(model) or not mtp_cache:
         return None
     layers = getattr(getattr(_mtp_language_model(model), "mtp", None), "layers", [])
@@ -2046,61 +2354,73 @@ def _quantize_mtp_fc(mtp) -> None:
     mx.eval(mtp.fc.parameters())
 
 
-def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
-    """The coarse chain head for Qwen3.5/Qwen4 MTP with a quantized lm_head.
-
-    The first call per head builds the coarse copy and stores the MTP ``fc``
-    at 4 bits.
-    """
+def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
     import mlx.core as mx
     import mlx.nn as nn
+
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
 
     lang = _mtp_language_model(model)
     head = getattr(lang, "lm_head", None)
     mtp = _mtp_module(lang)
     forward = getattr(type(lang), "mtp_forward", None)
+    is_quantized = (
+        isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows")
+    ) and getattr(head, "mode", "affine") == "affine"
+    is_dense = type(head) is nn.Linear and head.weight.dtype in (
+        mx.bfloat16,
+        mx.float16,
+    )
     if (
-        not getattr(forward, "_omlx_lm_head_logits", False)
+        not (
+            getattr(forward, "_omlx_lm_head_logits", False)
+            or (greedy and getattr(lang, "_omlx_mtp_greedy_coarse", False))
+        )
         or mtp is None
         or getattr(getattr(lang, "args", None), "tie_word_embeddings", True)
-        or not (isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows"))
-        or getattr(head, "mode", "affine") != "affine"
+        or not (is_quantized or is_dense)
         or "bias" in head
         or _head_vocab(head) < _COARSE_MIN_VOCAB
     ):
         return None
-    coarse = _COARSE_HEADS.get(id(head))
-    if coarse is None:
-        _quantize_mtp_fc(mtp)
+    cached = _COARSE_HEADS.get(id(head))
+    if cached is None:
+        if is_dense:
+            width = head.weight.shape[1]
+        elif isinstance(head, nn.QuantizedLinear):
+            width = head.scales.shape[1] * head.group_size
+        else:
+            width = head.input_dims
         rows = _head_vocab(head)
-        parts = []
-        for start in range(0, rows, 16384):
-            end = min(rows, start + 16384)
-            weight = mx.dequantize(
-                *_head_rows(head, mx.arange(start, end)),
-                group_size=head.group_size,
-                bits=head.bits,
-            )
-            part = mx.quantize(
-                weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
-            )
-            mx.eval(part)
-            parts.append(part)
-        coarse = nn.QuantizedLinear(
-            int(weight.shape[1]),
-            rows,
-            bias=False,
-            group_size=_COARSE_HEAD_GROUP,
-            bits=_COARSE_HEAD_BITS,
+        if width % DRAFT_SCAN_GROUP or width // 32 > 1024 or rows % 4:
+            return None
+        _quantize_mtp_fc(mtp)
+        chunks = []
+        for start in range(0, rows, 4096):
+            end = min(rows, start + 4096)
+            if is_dense:
+                weight = head.weight[start:end]
+            else:
+                weight = mx.dequantize(
+                    *_head_rows(head, mx.arange(start, end)),
+                    group_size=head.group_size,
+                    bits=head.bits,
+                )
+            chunk = draft_scan_rows(weight)
+            mx.eval(chunk)
+            chunks.append(chunk)
+        coarse = tuple(
+            mx.concatenate([chunk[i] for chunk in chunks], axis=0) for i in range(2)
         )
-        coarse.weight, coarse.scales, coarse.biases = (
-            mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
-        )
-        mx.eval(coarse.parameters())
-        _COARSE_HEADS[id(head)] = coarse
+        mx.eval(coarse)
+        w_view = _leading_row_view(head.weight) if is_dense else None
+        cached = (coarse, w_view)
+        _COARSE_HEADS[id(head)] = cached
         # The copy lives as long as its model.
         weakref.finalize(head, _COARSE_HEADS.pop, id(head), None)
-    return _CoarseDraftHead(lang, mtp, coarse)
+    coarse, w_view = cached
+    return _CoarseDraftHead(lang, mtp, coarse, w_view=w_view)
 
 
 def _trim_token_buffer(gen_batch: Any, n: int) -> None:
@@ -2204,6 +2524,7 @@ def _call_backbone_captured(
     cache: List[Any],
     n_confirmed: int = 0,
     capture_layer_ids: Optional[List[int]] = None,
+    sampled: bool = False,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """``_call_backbone`` plus the drafter's layer captures as a 4th entry.
 
@@ -2216,7 +2537,9 @@ def _call_backbone_captured(
         else:
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
-    return _call_backbone_impl(model, inputs, cache, n_confirmed, capture_layer_ids)
+    return _call_backbone_impl(
+        model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+    )
 
 
 def _call_backbone_impl(
@@ -2225,6 +2548,7 @@ def _call_backbone_impl(
     cache: List[Any],
     n_confirmed: int,
     capture_layer_ids: Optional[List[int]],
+    sampled: bool = False,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """Run the backbone with ``return_hidden=True`` and normalise the result.
 
@@ -2262,12 +2586,12 @@ def _call_backbone_impl(
     _rollback_mod.set_undo_armed(True)
     # The affine verify qmm kernel is a Qwen-specific optimization. Keep the
     # DeepSeek target on its architecture-native quantized linear path.
-    # Row-exact runs each row as a one-row matvec. Batched decode has no
-    # one-row baseline, so B > 1 verify keeps the multi-row kernels.
-    _set_verify_qmm_armed(
-        not exact_verify,
-        row_exact=inputs.shape[0] == 1 and _row_exact_verify(model),
+    row_exact = (
+        inputs.shape[0] == 1
+        and inputs.shape[1] <= _context_copy.MAX_COPY + 1
+        and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache)
     )
+    _set_verify_qmm_armed(row_exact or not exact_verify, row_exact=row_exact)
     _set_dspark_target_verify(model, exact_verify)
     try:
         result = model(inputs, **kwargs)
@@ -2332,6 +2656,8 @@ def _clear_rollback(prompt_cache: List[Any]) -> None:
         if getattr(c, "_undo", None) is not None:
             c._undo = None
             c._undo_chain = False
+        if getattr(c, "_ernie_verify_undo", None) is not None:
+            c._ernie_verify_undo = None
 
 
 def _ensure_uint32(arr):
@@ -3110,6 +3436,67 @@ def _dspark_host(model: Any) -> Optional[Any]:
     return None
 
 
+def _make_depth_sizer(gen_batch, drafter, depth: int):
+    maker = getattr(drafter, "depth_sizer", None) or getattr(
+        _dspark_host(gen_batch.model), "make_mtp_depth_sizer", None
+    )
+    sizer = maker(gen_batch, depth) if maker is not None else None
+    if sizer is None:
+        return None
+    if sizer.reads:
+        # Invariant: cluster ranks share one depth plan, so no rank clips alone.
+        return None if _cluster_mtp(gen_batch.model) is not None else sizer
+    return sizer if _live_window_ready(gen_batch) else None
+
+
+def _clips_next_block(state) -> bool:
+    sizer = state.depth_sizer
+    return sizer is not None and sizer.reads and state.verifies_alone
+
+
+def _next_draft_depth(state) -> int:
+    if _clips_next_block(state):
+        return state.depth
+    return state.controller.cur if state.controller is not None else state.depth
+
+
+def _dspark_draft_depth(host, state, depth=None):
+    if depth is None:
+        depth = _next_draft_depth(state)
+    return min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
+
+
+def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, greedy):
+    """Queue only the deterministic block. Sampling follows the actual commit."""
+    import mlx.core as mx
+
+    depth = _dspark_draft_depth(host, state)
+    if depth <= 0:
+        return None
+    m = packet[:1]
+    if greedy:
+        anchor = mx.take(packet[1 : k + 2], m)
+    else:
+        residual = packet[k + 1 : 2 * k + 1]
+        anchor = mx.where(
+            m < k,
+            mx.take(residual, mx.minimum(m, k - 1)),
+            packet[2 * k + 1 : 2 * k + 2],
+        )
+    build = prepare(
+        gen_batch.prompt_cache, hidden, m, anchor, k, depth, draft_cache=state.mtp_cache
+    )
+    if build is None:
+        return None
+    # The host reads the acceptance packet without waiting for the new block.
+    mx.async_eval(packet)
+    block = build()
+    if block is None:
+        return None
+    mx.async_eval(block)
+    return depth, block
+
+
 def _dspark_next_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -3117,6 +3504,9 @@ def _dspark_next_drafts(
     committed: Any,
     prev_buf: Optional[Any],
     depth: Optional[int] = None,
+    logits: Optional[Any] = None,
+    *,
+    prepared_block=None,
 ) -> None:
     """Append committed target taps and sample one DSpark block.
 
@@ -3130,9 +3520,7 @@ def _dspark_next_drafts(
     if host is None:
         raise _MtpStepFallback("embedded DSpark host is unavailable")
 
-    if depth is None:
-        depth = state.controller.cur if state.controller is not None else state.depth
-    depth = min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
+    depth = _dspark_draft_depth(host, state, depth)
     n = int(committed.shape[0])
     if depth <= 0:
         host.dspark_append_context(hidden_rows, state.mtp_cache)
@@ -3143,13 +3531,18 @@ def _dspark_next_drafts(
         return
 
     anchor = committed[-1:].reshape(1, 1)
-    logits, _ = host.dspark_forward(
-        hidden_rows,
-        anchor,
-        state.mtp_cache,
-        draft_length=depth,
-    )
-    state.hist_offset += n
+    if logits is None:
+        if prepared_block is not None and prepared_block[0] == depth:
+            logits = prepared_block[1]
+            host.dspark_commit_block(state.mtp_cache, n)
+        else:
+            logits, _ = host.dspark_forward(
+                hidden_rows,
+                anchor,
+                state.mtp_cache or gen_batch.prompt_cache,
+                draft_length=depth,
+            )
+        state.hist_offset += n
 
     sampler = _resolve_sampler(gen_batch)
     procs = _proc_list(gen_batch)
@@ -3162,90 +3555,169 @@ def _dspark_next_drafts(
     # distribution but must not advance the thinking budget (they would
     # count tokens that are only emitted if verified later). Checkpoint
     # before the loop and rewind after.
-    snap = _snap_snapshotable(procs)
+    draft_procs = _live_processors(procs, depth)
+    sample_block = getattr(host, "dspark_sample_block", None)
+    sampling = _temperature_and_top_p(gen_batch)
+    if sample_block is not None and draft_procs is None and sampling is not None:
+        cut = state.depth_sizer.threshold if _clips_next_block(state) else 0.0
+        block = sample_block(logits, previous, *sampling, cut)
+        if block is not None:
+            state.drafts, draft_accept_lps, tops = block
+            state.draft_lps = _BlockRows(draft_accept_lps, tops)
+            state.draft_accept_lps = draft_accept_lps
+            mx.async_eval(state.drafts, tops)
+            return
+    snap = _snap_snapshotable(draft_procs)
+    confidence = getattr(host, "dspark_confidence", None)
+    sparse_k = _sparse_top_k(sampler) if confidence and draft_procs is None else 0
+    sparse_ids: List[Any] = []
+    before = [previous]
 
+    # Hosts whose next slot depends on the previous draft beyond an additive
+    # bias (DFly2 re-projects a corrected hidden) supply dspark_step_logits;
+    # dspark_forward's first result is then their opaque block state.
+    step_logits = getattr(host, "dspark_step_logits", None)
     for idx in range(depth):
-        bias, _ = host.dspark_markov(previous)
-        logits_2d = logits[:, idx, :] + bias
-        if procs is not None and prev_buf is not None:
+        if step_logits is not None:
+            logits_2d = step_logits(logits, idx, previous)
+        else:
+            bias, _ = host.dspark_markov(previous)
+            logits_2d = logits[:, idx, :] + bias
+        if draft_procs is not None and prev_buf is not None:
             prefix = mx.concatenate(
                 [prev_buf.astype(mx.int32), anchor.reshape(1).astype(mx.int32)]
                 + [token.reshape(1).astype(mx.int32) for token in draft_toks]
             )
-            logits_2d = _apply_processors(procs, prefix, logits_2d)
-        lp_2d = _logprobs(logits_2d)
-        token = _ensure_uint32(sampler(lp_2d))
+            logits_2d = _apply_processors(draft_procs, prefix, logits_2d)
+        if sparse_k:
+            token, ids, accept_lp = _sample_draft_sparse(sampler, logits_2d, sparse_k)
+            token = _ensure_uint32(token)
+            sparse_ids.append(ids)
+            draft_accept_lps.append(accept_lp.squeeze(0))
+        else:
+            lp_2d = _logprobs(logits_2d)
+            token = _ensure_uint32(sampler(lp_2d))
+            draft_lps.append(lp_2d.squeeze(0))
+            draft_accept_lps.append(_accept_lp_for(sampler, lp_2d).squeeze(0))
         draft_toks.append(token)
-        draft_lps.append(lp_2d.squeeze(0))
-        draft_accept_lps.append(_accept_lp_for(sampler, lp_2d).squeeze(0))
         previous = token.reshape(1)
+        before.append(previous)
 
-    _restore_snapshotable(procs, snap)
+    _restore_snapshotable(draft_procs, snap)
 
     state.drafts = mx.concatenate(draft_toks)
-    state.draft_lps = draft_lps
+    if confidence:
+        tops = confidence(mx.concatenate(before[:-1]))
+    else:
+        tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
+    if sparse_k:
+        draft_accept_lps = SparseDraftQ(
+            mx.stack(sparse_ids), mx.stack(draft_accept_lps), logits_2d.shape[-1]
+        )
+        draft_accept_lps.conf = tops
+    state.draft_lps = _BlockRows(draft_lps, tops)
     state.draft_accept_lps = draft_accept_lps
-    mx.async_eval(state.drafts)
+    mx.async_eval(state.drafts, tops)
 
 
 def _dspark_draft_jobs(jobs: List[tuple]) -> None:
     """``draft_next`` for several requests' chain jobs (``_run_verify_cycle_chain`` with
     ``draft_jobs``) on an embedded DSpark host.
-
-    The requests are greedy without logits processors. Each keeps its own context-copy
-    proposal and DSpark stages; requests at one depth share the vocabulary head and the
-    Markov steps, whose per-row arithmetic does not depend on the other rows.
     """
     import mlx.core as mx
 
+    host = _dspark_host(jobs[0][0].model)
     shared: List[tuple] = []
     for gen_batch, state, hidden_rows, committed, prev_buf in jobs:
         if not state.head_clone:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(t) for t in committed.tolist()]
         copied = _context_copy_drafts(gen_batch, state, committed_ids)
-        depth = state.controller.cur if state.controller is not None else state.depth
+        depth = _next_draft_depth(state)
         if copied or depth <= 0:
             _chain_next_drafts(gen_batch, state, hidden_rows, committed, prev_buf, depth=0 if copied else None)
             if copied:
                 state.drafts = mx.array(copied, dtype=mx.uint32)
                 state.draft_lps = []
-                state.draft_accept_lps = []
+                state.draft_accept_lps = (
+                    [] if _is_greedy(gen_batch) else _copy_draft_q(copied, int(host.args.vocab_size))
+                )
                 state.copy_drafts = True
             continue
-        shared.append((gen_batch, state, hidden_rows, committed))
+        shared.append((gen_batch, state, hidden_rows, committed, prev_buf))
     if not shared:
         return
-    host = _dspark_host(shared[0][0].model)
     depths = {}
     for job in shared:
         state = job[1]
-        depth = state.controller.cur if state.controller is not None else state.depth
+        depth = _next_draft_depth(state)
         depth = min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
         depths.setdefault(depth, []).append(job)
     for depth, group in depths.items():
-        hidden, anchors = [], []
-        for gen_batch, state, hidden_rows, committed in group:
-            anchor = committed[-1:].reshape(1, 1)
-            hidden.append(host.dspark_hidden(hidden_rows, anchor, state.mtp_cache, draft_length=depth))
+        anchors = [committed[-1:].reshape(1, 1) for _, _, _, committed, _ in group]
+        hidden = host.dspark_hidden_rows(
+            [hidden_rows for _, _, hidden_rows, _, _ in group],
+            anchors,
+            [state.mtp_cache for _, state, _, _, _ in group],
+            draft_length=depth,
+        )
+        for _, state, _, committed, _ in group:
             state.hist_offset += int(committed.shape[0])
-            anchors.append(anchor.reshape(1))
-        logits = host.dspark_logits(mx.concatenate(hidden, 0))
-        previous = mx.concatenate(anchors)
+        logits = host.dspark_logits(hidden)
+        step_logits = getattr(host, "dspark_step_logits", None)
+        previous = mx.concatenate([anchor.reshape(1) for anchor in anchors])
+        greedy = all(_is_greedy(job[0]) and _proc_list(job[0]) is None for job in group)
+        samplers = [_resolve_sampler(job[0]) for job in group]
+        procs = [_live_processors(_proc_list(job[0]), depth) for job in group]
+        snaps = [_snap_snapshotable(p) for p in procs]
         tokens, lps = [], []
         for idx in range(depth):
-            bias, _ = host.dspark_markov(previous)
-            lp = _logprobs(logits[:, idx, :] + bias)
-            token = _ensure_uint32(mx.argmax(lp, axis=-1))
+            if step_logits is not None:
+                block = step_logits(logits, idx, previous)
+            else:
+                bias, _ = host.dspark_markov(previous)
+                block = logits[:, idx, :] + bias
+            if greedy:
+                lp = _logprobs(block)
+                token = _ensure_uint32(mx.argmax(lp, axis=-1))
+            else:
+                prefixes = [
+                    (
+                        None
+                        if procs[r] is None or job[4] is None
+                        else mx.concatenate(
+                            [job[4], anchors[r].reshape(1)]
+                            + [t[r : r + 1] for t in tokens]
+                        ).astype(mx.int32)
+                    )
+                    for r, job in enumerate(group)
+                ]
+                rows = [
+                    (
+                        block[r : r + 1]
+                        if prefix is None
+                        else _apply_processors(procs[r], prefix, block[r : r + 1])
+                    )
+                    for r, prefix in enumerate(prefixes)
+                ]
+                lp = _logprobs(mx.concatenate(rows))
+                token = mx.concatenate(
+                    [
+                        _ensure_uint32(sampler(lp[r : r + 1])).reshape(1)
+                        for r, sampler in enumerate(samplers)
+                    ]
+                )
             tokens.append(token)
             lps.append(lp)
             previous = token
         drafts = mx.stack(tokens, axis=1)
-        for r, (gen_batch, state, _, _) in enumerate(group):
-            sampler = _resolve_sampler(gen_batch)
+        for r, (gen_batch, state, _, _, _) in enumerate(group):
+            _restore_snapshotable(procs[r], snaps[r])
             state.drafts = drafts[r]
             state.draft_lps = [lp[r] for lp in lps]
-            state.draft_accept_lps = [_accept_lp_for(sampler, lp[r : r + 1]).squeeze(0) for lp in lps]
+            state.draft_accept_lps = [
+                _accept_lp_for(samplers[r], lp[r : r + 1]).squeeze(0) for lp in lps
+            ]
             mx.async_eval(state.drafts)
 
 
@@ -3256,6 +3728,9 @@ def _chain_next_drafts(
     committed: Any,
     prev_buf: Optional[Any],
     depth: Optional[int] = None,
+    *,
+    prepared_block=None,
+    row=None,
 ) -> None:
     """Rebuild committed MTP-head history and draft the next chain.
 
@@ -3287,12 +3762,13 @@ def _chain_next_drafts(
             committed,
             prev_buf,
             depth,
+            prepared_block=prepared_block,
         )
     sampler = _resolve_draft_sampler(gen_batch, state)
     procs = _proc_list(gen_batch)
 
     if depth is None:
-        depth = state.controller.cur if state.controller is not None else state.depth
+        depth = _next_draft_depth(state)
     if depth == 0 and not state.mtp_cache:
         # Depth-0 with a stateless head (no cache to keep warm, e.g. the
         # gemma4 assistant): skip the fold entirely — on fast backbones its
@@ -3316,9 +3792,16 @@ def _chain_next_drafts(
     if begin is not None:
         begin(state.mtp_cache, depth)
 
-    sparse_k = _sparse_top_k(sampler) if procs is None else 0
-    coarse = _coarse_draft_head(model) if 0 < sparse_k <= 32 else None
+    draft_procs = _live_processors(procs, depth)
+    is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
+    sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
+    coarse = (
+        _coarse_draft_head(model, greedy=is_greedy_draft)
+        if (is_greedy_draft or 0 < sparse_k <= 32)
+        else None
+    )
     n = committed.shape[0]
+    narrow = _draft_candidates_kwargs(model) if draft_procs is None else {}
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
             hidden_rows,
@@ -3326,12 +3809,15 @@ def _chain_next_drafts(
             state.mtp_cache,
             return_hidden=True,
             logits_keep=1,
+            **narrow,
         )
     else:
         logits = None
         source, head_hidden = coarse.hidden(
             hidden_rows, committed.reshape(1, n), state.mtp_cache
         )
+        if row is not None:
+            source = mx.take(source, row, axis=1)
     state.hist_offset += int(n)
 
     draft_toks: List[Any] = []
@@ -3347,34 +3833,42 @@ def _chain_next_drafts(
         chain_cache = _chain_tail_caches(model, state.mtp_cache) or chain_cache
 
     # Speculative draft shaping — see _dspark_next_drafts.
-    snap = _snap_snapshotable(procs)
+    snap = _snap_snapshotable(draft_procs)
 
     sparse_ids: List[Any] = []
     for j in range(depth):
         if coarse is not None:
-            # Emitted drafts then report the target's own log-probabilities.
-            cand_ids, cand_lp = coarse.candidates(source)
-            tok, ids, accept_lp = _sample_candidates_fused(sampler, cand_lp, sparse_k)
-            tok = mx.take(cand_ids.reshape(-1), tok)
-            sparse_ids.append(mx.take(cand_ids.reshape(-1), ids))
+            if is_greedy_draft:
+                tok = coarse.greedy_token(source)
+            else:
+                # Emitted drafts then report the target's own log-probabilities.
+                cand_ids, cand_lp = coarse.candidates(source)
+                tok, ids, accept_lp = _sample_candidates_fused(
+                    sampler, cand_lp, sparse_k
+                )
+                tok = mx.take(cand_ids.reshape(-1), tok)
+                sparse_ids.append(mx.take(cand_ids.reshape(-1), ids))
         else:
             logits_2d = logits[:, -1, :]
-            if procs is not None and prev_buf is not None:
+            if draft_procs is not None and prev_buf is not None:
                 prev = mx.concatenate(
                     [prev_buf.astype(mx.int32), chain_prefix.astype(mx.int32)]
                     + [t.reshape(1).astype(mx.int32) for t in draft_toks]
                 )
-                logits_2d = _apply_processors(procs, prev, logits_2d)
+                logits_2d = _apply_processors(draft_procs, prev, logits_2d)
             lp_2d = _logprobs(logits_2d)
+            if draft_procs is None and _min_p_eligible(sampler, lp_2d.shape[-1]):
+                sparse_k = _MIN_P_DRAFT_CANDIDATES
             if sparse_k:
-                tok, ids, accept_lp = _sample_draft_sparse(sampler, lp_2d, sparse_k)
+                tok, ids, accept_lp = _sample_draft_sparse(sampler, logits_2d, sparse_k)
                 sparse_ids.append(ids)
             else:
                 tok, accept_lp = _sample_draft_with_logprobs(sampler, lp_2d)
             draft_lps.append(lp_2d.squeeze(0))
         tok = _ensure_uint32(tok)
         draft_toks.append(tok)
-        draft_accept_lps.append(accept_lp.squeeze(0))
+        if not (coarse is not None and is_greedy_draft):
+            draft_accept_lps.append(accept_lp.squeeze(0))
         if j + 1 == depth:
             break
         # Start this step on the GPU while the host encodes the next one.
@@ -3385,12 +3879,13 @@ def _chain_next_drafts(
                 tok.reshape(1, 1),
                 chain_cache,
                 return_hidden=True,
+                **narrow,
             )
         else:
             source, head_hidden = coarse.hidden(h, tok.reshape(1, 1), chain_cache)
         h = head_hidden[:, -1:]
 
-    _restore_snapshotable(procs, snap)
+    _restore_snapshotable(draft_procs, snap)
 
     if draft_toks:
         state.drafts = mx.concatenate(draft_toks)
@@ -3421,6 +3916,28 @@ def _chain_next_drafts(
 # Post-init: run one extra backbone forward + MTP forward; queue the two
 # emitted tokens; stash a draft for the first verify cycle.
 # ---------------------------------------------------------------------------
+
+
+def _attach_depth_control(gen_batch: Any, state: _MtpState, drafter, depth: int):
+    if depth <= 1 or _mtp_depth_fixed(gen_batch.model):
+        return
+    factory = getattr(_dspark_host(gen_batch.model), "make_mtp_depth_controller", None)
+    if factory is None and hasattr(drafter, "depth_controller_factory"):
+        factory = drafter.depth_controller_factory(gen_batch)
+    state.depth_sizer = _make_depth_sizer(gen_batch, drafter, depth)
+    if state.depth_sizer is not None and not state.depth_sizer.reads:
+        depth = state.depth_sizer.base_depth
+    if factory is not None:
+        state.controller = factory(depth)
+        return
+    state.controller = _DepthController(
+        depth,
+        marginal_ms=getattr(gen_batch.model, "_omlx_mtp_marginal_ms", None),
+        exit_margin=_effective_loop_tax(gen_batch.model),
+        seed=getattr(gen_batch.model, "_omlx_mtp_depth_seed", None),
+    )
+    with contextlib.suppress(Exception):
+        gen_batch.model._omlx_mtp_depth_seed = state.controller
 
 
 def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -> None:
@@ -3510,24 +4027,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             gen_batch._omlx_mtp_state = state
             mx.random.seed(seed)
             return
-        if depth > 1 and not _mtp_depth_fixed(gen_batch.model):
-            factory = getattr(
-                _dspark_host(gen_batch.model), "make_mtp_depth_controller", None
-            )
-            if factory is not None:
-                state.controller = factory(depth)
-            else:
-                state.controller = _DepthController(
-                    depth,
-                    marginal_ms=getattr(gen_batch.model, "_omlx_mtp_marginal_ms", None),
-                    exit_margin=_effective_loop_tax(gen_batch.model),
-                    seed=getattr(gen_batch.model, "_omlx_mtp_depth_seed", None),
-                )
-                try:
-                    # The next sequence starts from this one's latest estimates.
-                    gen_batch.model._omlx_mtp_depth_seed = state.controller
-                except Exception:
-                    pass
+        _attach_depth_control(gen_batch, state, drafter, depth)
         if drafter is not None:
             # Block drafters keep their own per-request context and draft
             # the whole block; the depth controller only narrows the
@@ -3552,6 +4052,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
         if primed is not None:
             state.mtp_cache, state.hist_offset = primed
             state.head_history_primed = True
+            state.history_target = _prompt_priming.pop_history_target()
         else:
             state.mtp_cache = gen_batch.model.make_mtp_cache()
         state.next_main = _ensure_uint32(next_main_tok)
@@ -3582,13 +4083,16 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
     mtp_logits = gen_batch.model.mtp_forward(hidden_at_main, next_ids, mtp_cache)
     mtp_logits_2d = mtp_logits[:, -1, :]
     # The seed draft is speculative — shape but do not count.
-    snap = _snap_snapshotable(procs)
-    if procs is not None:
+    draft_procs = _live_processors(procs, 1)
+    snap = _snap_snapshotable(draft_procs)
+    if draft_procs is not None:
         prev_with_main_and_next = mx.concatenate(
             [prev_buf, _ensure_uint32(next_main_tok)]
         )
-        mtp_logits_2d = _apply_processors(procs, prev_with_main_and_next, mtp_logits_2d)
-    _restore_snapshotable(procs, snap)
+        mtp_logits_2d = _apply_processors(
+            draft_procs, prev_with_main_and_next, mtp_logits_2d
+        )
+    _restore_snapshotable(draft_procs, snap)
     draft_lp_2d = _logprobs(mtp_logits_2d)
     draft_tok = sampler(draft_lp_2d)
     # Filtered draft lp — what the sampler actually drew from. The next
@@ -3640,6 +4144,58 @@ def _set_batched_mrope_deltas(gen_batch: Any, uids: list[Any]) -> None:
             model.set_batch_rope_deltas(mx.array(deltas))
 
 
+def _packs_rows(gen_batch) -> bool:
+    host = getattr(gen_batch.model, "_language_model", gen_batch.model)
+    packs = getattr(host, "packs_rows", None)
+    return (
+        packs is not None
+        and _drafter_for(gen_batch.model) is not None
+        and packs(gen_batch.prompt_cache)
+    )
+
+
+def _grows_tree(gen_batch, state: _MtpState) -> bool:
+    host = getattr(gen_batch.model, "_language_model", gen_batch.model)
+    takes_trees = getattr(host, "takes_trees", None)
+    return (
+        takes_trees is not None
+        and getattr(gen_batch, "group_size", len(gen_batch.uids)) == 1
+        and state.depth_sizer is not None
+        and state.depth_sizer.trusts_drafts
+        and bool(_sparse_top_k(_resolve_sampler(gen_batch)))
+        and _proc_list(gen_batch) is None
+        and _cluster_mtp(gen_batch.model) is None
+        and takes_trees(gen_batch.prompt_cache)
+    )
+
+
+def _shares_rows(gen_batch, states) -> bool:
+    if len(states) < 2 or not _packs_rows(gen_batch):
+        return False
+    if any(
+        not state.chain
+        or state.queue
+        or state.copy_drafts
+        or state.drafts is None
+        or getattr(state.draft_accept_lps, "conf", None) is None
+        for state in states
+    ):
+        return False
+    rows = [
+        _make_row_batch(gen_batch, index, prompt_cache=[])
+        for index in range(len(states))
+    ]
+    if any(
+        _live_processors(_proc_list(row), int(state.drafts.shape[0]) + 1) is not None
+        for row, state in zip(rows, states)
+    ):
+        return False
+    greedy = [bool(_is_greedy(row)) for row in rows]
+    return all(greedy) or (
+        not any(greedy) and all(_sparse_top_k(_resolve_sampler(row)) for row in rows)
+    )
+
+
 def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> Any:
     from .fused_batch import advance
 
@@ -3657,11 +4213,32 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         for state in states:
             state.controller = None
             state.depth = requested
-    if _drafter_for(gen_batch.model) is not None or _shared_verify_width(gen_batch.model):
+    for state in states:
+        state.verifies_alone = len(states) == 1
+        state.batch_rows = len(states)
+    drafter = _drafter_for(gen_batch.model)
+    total = None
+    sharing = (
+        isinstance(policy, StepPolicy)
+        and not policy.fixed
+        and _shares_rows(gen_batch, states)
+    )
+    for state in states:
+        state.shares_rows = sharing
+    if sharing:
+        _clip_to_shared_window(states)
+        width = int(states[0].drafts.shape[0])
+        total = policy.plan_rows(width) if width > 1 else None
+    if total is None and (
+        drafter is not None or _shared_verify_width(gen_batch.model)
+    ):
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
+        wide_copies = _wide_copy_rows(gen_batch.model) is not None
         for state in states:
-            if state.chain:
+            if state.verifies_alone and state.depth_sizer is not None:
+                continue
+            if state.chain and not (wide_copies and state.copy_drafts):
                 _clip_block_drafts(
                     state,
                     (
@@ -3680,7 +4257,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                 _share_cycle_inputs(sync, state)
                 state.cluster_inputs_shared = True
         depths = [int(state.drafts.shape[0]) if state.chain else 1 for state in states]
-        advance(gen_batch, batch_state)
+        advance(gen_batch, batch_state, total)
         per_row = {}
         for uid in gen_batch.uids:
             state = batch_state.states[uid]
@@ -3697,7 +4274,25 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         else 0.0
     )
     park = False
-    if (
+    if total is not None and tuple(gen_batch.uids) == policy.uids:
+        accepted = [
+            state.stats.accepts - count for state, (_, count) in zip(states, previous)
+        ]
+        depths = [drafted for drafted, _ in batch_state.shared_rows]
+        confidences = [conf.tolist() for _, conf in batch_state.shared_rows]
+        policy.observe_rows(total, confidences, elapsed)
+        if elapsed is not None:
+            logger.debug(
+                "Lightning MTP batch cost: rows=%d total=%d depths=%s accepts=%s "
+                "ms=%.3f",
+                len(states),
+                total,
+                depths,
+                accepted,
+                elapsed,
+            )
+        park = policy.should_park()
+    elif (
         policy is not None
         and not copied
         and tuple(gen_batch.uids) == policy.uids
@@ -3711,6 +4306,9 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         accepted = [
             state.stats.accepts - count for state, (_, count) in zip(states, previous)
         ]
+        limit = getattr(drafter, "batch_depth_limit", None)
+        if limit is not None and not policy.fixed:
+            policy.limit_depth(limit(states))
         policy.observe_mtp(depths[0], accepted, elapsed, stable=depths[0] == requested)
         if elapsed is not None:
             logger.debug(
@@ -3752,6 +4350,19 @@ def _mtp_batch_next(gen_batch: Any, batch_state: _MtpBatchState) -> Any:
     return _run_verify_cycle_batched(gen_batch, batch_state)
 
 
+def _emit_queued_rows(gen_batch: Any) -> list[Any]:
+    batch_state = getattr(gen_batch, "_omlx_mtp_batch_state", None)
+    if batch_state is None:
+        return []
+    per_row = {}
+    for uid in gen_batch.uids:
+        state = batch_state.states.get(uid)
+        if state is not None and state.queue:
+            per_row[uid] = list(state.queue)
+            state.queue.clear()
+    return _emit_ragged_responses(gen_batch, batch_state, per_row) if per_row else []
+
+
 def _emit_ragged_responses(
     gen_batch: Any, batch_state: _MtpBatchState, per_row: dict[Any, list]
 ) -> list[Any]:
@@ -3762,7 +4373,10 @@ def _emit_ragged_responses(
     finished_uids: list[Any] = []
 
     for idx, uid in enumerate(list(gen_batch.uids)):
-        toks = per_row.get(uid)
+        if uid not in per_row:
+            keep.append(idx)
+            continue
+        toks = per_row[uid]
         if not toks:
             raise _MtpStepFallback(f"ragged emit: row uid={uid} produced no tokens")
         state = batch_state.states.get(uid)
@@ -3875,14 +4489,42 @@ def _feed_batch_mains_to_standard(gen_batch: Any, batch_state: _MtpBatchState) -
     return True
 
 
+def _retain_head_for_handoff(
+    gen_batch: Any,
+    state: _MtpState,
+    fed_hidden: Any = None,
+    fail_closed: bool = False,
+) -> None:
+    if not (
+        state.chain
+        and state.head_history_primed
+        and _dspark_host(gen_batch.model) is None
+    ):
+        return
+    if not state.head_clone:
+        _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+    pending = None
+    if fed_hidden is not None:
+        pending = _head_input(gen_batch.model, fed_hidden[:, -1:])
+    _prompt_priming.retain_parked_head_history(
+        gen_batch.model,
+        state.uid,
+        state.mtp_cache,
+        state.hist_offset,
+        pending,
+        gen_batch.prompt_cache,
+        state.history_target,
+        fail_closed=fail_closed,
+    )
+
+
 def _feed_next_main_to_standard(
-    gen_batch: Any, state: _MtpState, retain_head: bool = False
+    gen_batch: Any, state: _MtpState, fail_closed: bool = False
 ) -> bool:
     """Materialize the committed main token and sample its successor.
 
     A failed one-token handoff retries once by rebuilding committed history.
     Only an absent main token returns False; failed recovery stops decoding.
-    ``retain_head`` hands the committed head history to prompt priming.
     """
     import mlx.core as mx
 
@@ -3904,17 +4546,7 @@ def _feed_next_main_to_standard(
         )
         if drafter is not None:
             drafter.observe(gen_batch.uids, captured)
-        if retain_head and state.chain and state.head_history_primed:
-            if not state.head_clone:
-                _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
-            _prompt_priming.retain_parked_head_history(
-                gen_batch.model,
-                state.uid,
-                state.mtp_cache,
-                state.hist_offset,
-                _head_input(gen_batch.model, hidden[:, -1:]),
-                gen_batch.prompt_cache,
-            )
+        _retain_head_for_handoff(gen_batch, state, hidden, fail_closed)
         last = _apply_processors(procs, prev_buf, logits[:, -1, :])
         lp_2d = _logprobs(last)
         next_tok = _ensure_uint32(_resolve_sampler(gen_batch)(lp_2d))
@@ -3946,7 +4578,7 @@ def _park_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     without the MTP loop tax. A later singleton probe creates a fresh depth
     controller; repeated failed probes exponentially extend the cooldown.
     """
-    if not _feed_next_main_to_standard(gen_batch, state, retain_head=True):
+    if not _feed_next_main_to_standard(gen_batch, state):
         return False
     park_state = _mtp_park_state_for_batch(gen_batch)
     if state.reentry_probe and park_state is not None:
@@ -3998,7 +4630,8 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
         gen_batch._next_tokens = mx.array([int(token_id)], dtype=mx.uint32)
         gen_batch._next_logprobs = [logprobs_1d]
         _clear_rollback(gen_batch.prompt_cache)
-    elif not _feed_next_main_to_standard(gen_batch, state):
+        _retain_head_for_handoff(gen_batch, state, fail_closed=True)
+    elif not _feed_next_main_to_standard(gen_batch, state, fail_closed=True):
         return False
     if state.reentry_probe:
         park_state = _mtp_park_state_for_batch(gen_batch)
@@ -4121,6 +4754,8 @@ def _bump_emit_stat(state: _MtpState, source: str) -> None:
 
 def _run_verify_cycle(gen_batch: Any, state: _MtpState) -> None:
     """Dispatch to the depth-k chain cycle or the PR-990 depth-1 legacy cycle."""
+    if hasattr(state.draft_accept_lps, "verify_tree"):
+        return state.draft_accept_lps.verify_tree(gen_batch, state)
     if state.chain:
         return _run_verify_cycle_chain(gen_batch, state)
     return _run_verify_cycle_legacy(gen_batch, state)
@@ -4157,6 +4792,86 @@ def _dense_q_rows(draft_accept_lps) -> list:
     return list(draft_accept_lps)
 
 
+class _BlockRows(list):
+    def __init__(self, rows, tops):
+        super().__init__(rows)
+        self.tops = tops
+
+
+def _block_confidence(state: _MtpState) -> list | None:
+    conf = getattr(state.draft_accept_lps, "conf", None)
+    if conf is not None:
+        return conf.tolist()
+    width = int(state.drafts.shape[0])
+    if not state.draft_lps or len(state.draft_lps) < width:
+        return None
+    if isinstance(state.draft_lps, _BlockRows):
+        return state.draft_lps.tops.tolist()[:width]
+    tops = [lp.max() for lp in state.draft_lps[:width]]
+    return [math.exp(float(top)) for top in tops]
+
+
+def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
+    width = int(state.drafts.shape[0])
+    conf = None
+    reading = getattr(sizer, "reading", None)
+    if not (state.copy_drafts or sync is not None or width < 2) and state.verifies_alone:
+        if reading is not None and not reading(width):
+            if not sizer.whole_block():
+                state.earlier_conf = None
+                return False
+            sizer.interrupt()
+            state.earlier_conf = None
+            return True
+        conf = _block_confidence(state)
+    if conf is None:
+        state.earlier_conf = None
+        return False
+    state.block_ids = state.drafts.tolist()
+    earlier, state.earlier_conf = state.earlier_conf, conf
+    sizer.begin(earlier, width)
+    _clip_block_drafts(state, sizer.choose(conf))
+    return True
+
+
+def _live_window_ready(gen_batch) -> bool:
+    return _live_processors(_proc_list(gen_batch), 1) is None and bool(
+        _is_greedy(gen_batch) or _sparse_top_k(_resolve_sampler(gen_batch))
+    )
+
+
+def _block_and_copy_rows(gen_batch, state: _MtpState) -> Optional[int]:
+    model = gen_batch.model
+    follows = _max_verify_rows(model, "_omlx_mtp_copies_follow_block")
+    return _max_verify_rows(model) if follows and _clips_next_block(state) else None
+
+
+def _follow_block_with_copy(gen_batch, state: _MtpState) -> None:
+    rows = _block_and_copy_rows(gen_batch, state)
+    if rows is None or state.context_copy is None:
+        return
+    kept = state.block_ids[: int(state.drafts.shape[0])]
+    copied = state.context_copy.follow(kept, rows - 1 - len(kept))
+    if not copied:
+        return
+    densities = _dense_q_rows(state.draft_accept_lps)
+    copied_q = _copy_draft_q(copied, densities[0].shape[-1])
+    state.block_ids = kept + copied
+    state.drafts = mx.array(state.block_ids, dtype=mx.uint32)
+    state.draft_accept_lps = densities + _dense_q_rows(copied_q)
+    state.copied_tail = len(copied)
+
+
+@contextlib.contextmanager
+def _verify_window(depth, rows: int):
+    if depth is None:
+        yield
+        return
+    live_rows.settle(None)
+    with live_rows.window(depth + 1, rows):
+        yield
+
+
 def _clip_block_drafts(state: _MtpState, limit: int) -> None:
     """Keep the first ``limit`` drafts of a block for this verify.
 
@@ -4171,7 +4886,10 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
         state.draft_lps = state.draft_lps[:limit]
     q = state.draft_accept_lps
     if isinstance(q, SparseDraftQ):
-        state.draft_accept_lps = SparseDraftQ(q.ids[:limit], q.logq[:limit], q.vocab)
+        clipped = SparseDraftQ(q.ids[:limit], q.logq[:limit], q.vocab)
+        if getattr(q, "conf", None) is not None:
+            clipped.conf = q.conf[:limit]
+        state.draft_accept_lps = clipped
     elif q:
         state.draft_accept_lps = list(q)[:limit]
 
@@ -4209,8 +4927,49 @@ def _sparse_top_k(sampler) -> int:
     return top_k
 
 
+def _sparse_support(values, ks, samplers, *, normalize: bool):
+    ids, vals = fused_topk_logprobs(values, max(ks), normalize=normalize)
+    return _filter_support(ids, vals, ks, samplers)
+
+
+def _filter_support(ids, vals, ks, samplers):
+    max_k = max(ks)
+    if min(ks) < max_k:
+        col = mx.arange(max_k, dtype=mx.int32)[None, None, :]
+        k_lim = mx.array(ks, dtype=mx.int32)[:, None, None]
+        vals = mx.where(col < k_lim, vals, -float("inf"))
+    top_ps = [float(getattr(s, "top_p", 0.0) or 0.0) for s in samplers]
+    if any(0.0 < p < 1.0 for p in top_ps):
+        probs = mx.exp(vals)
+        tp = (
+            top_ps[0]
+            if len(set(top_ps)) == 1
+            else mx.array(
+                [p if 0.0 < p < 1.0 else float("inf") for p in top_ps],
+                dtype=mx.float32,
+            )[:, None, None]
+        )
+        vals = mx.where(mx.cumsum(probs, axis=-1) - probs < tp, vals, -float("inf"))
+    temps = [float(s.temp) for s in samplers]
+    inv_temp = (
+        1.0 / temps[0]
+        if len(set(temps)) == 1
+        else mx.array([1.0 / t for t in temps], dtype=mx.float32)[:, None, None]
+    )
+    scaled = vals * inv_temp
+    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    return ids, logp
+
+
 def _stochastic_verify_tokens_sparse(
-    sampler, combined_lp, drafts, draft_accept_lps, top_k
+    sampler,
+    combined_lp,
+    drafts,
+    draft_accept_lps,
+    top_k,
+    *,
+    normalize: bool = False,
+    limit=None,
 ):
     """``_stochastic_verify_tokens`` on the target's top-k support only.
 
@@ -4219,70 +4978,324 @@ def _stochastic_verify_tokens_sparse(
     draft densities q are read at the needed ids, so no vocab-wide op runs
     after the top-k selection. The sampled distributions are unchanged.
     """
-    import mlx.core as mx
+    ids, logp = _sparse_support(combined_lp, [top_k], [sampler], normalize=normalize)
+    return _verify_on_support(ids, logp, drafts, draft_accept_lps, limit)
 
-    from omlx.utils.sampling import top_k_indices
 
-    k = int(drafts.shape[0])
-    top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
-    temp = float(sampler.temp)
-    ids = top_k_indices(combined_lp, top_k)
-    vals = mx.take_along_axis(combined_lp, ids, axis=-1).astype(mx.float32)
-    order = mx.argsort(-vals, axis=-1)
-    vals = mx.take_along_axis(vals, order, axis=-1)
-    ids = mx.take_along_axis(ids, order, axis=-1)
-    if 0.0 < top_p < 1.0:
-        probs = mx.exp(vals)
-        vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
-    scaled = vals * (1.0 / temp)
-    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)  # (k+1, top_k)
-
-    d = drafts.astype(mx.int32)
-    hit = ids[:k] == d[:, None]
-    p_at = mx.where(
-        mx.any(hit, axis=-1),
-        mx.sum(mx.where(hit, logp[:k], 0.0), axis=-1),
-        -float("inf"),
-    )
-    if isinstance(draft_accept_lps, SparseDraftQ):
-        q_ids = draft_accept_lps.ids[:k]
-        q_lp = draft_accept_lps.logq[:k]
-        q_hit = q_ids == d[:, None]
+def _q_at_and_sup(ids_k, d, draft_accept_lps_list):
+    k = int(d.shape[1])
+    if all(isinstance(q, SparseDraftQ) for q in draft_accept_lps_list):
+        widths = [int(q.ids.shape[-1]) for q in draft_accept_lps_list]
+        max_c = max(widths)
+        if min(widths) == max_c:
+            q_ids = mx.stack(
+                [q.ids[:k].astype(mx.int32) for q in draft_accept_lps_list]
+            )
+            q_lp = mx.stack(
+                [q.logq[:k].astype(mx.float32) for q in draft_accept_lps_list]
+            )
+        else:
+            q_ids = mx.stack(
+                [
+                    mx.pad(
+                        q.ids[:k].astype(mx.int32),
+                        [(0, 0), (0, max_c - w)],
+                        constant_values=-1,
+                    )
+                    for q, w in zip(draft_accept_lps_list, widths)
+                ]
+            )
+            q_lp = mx.stack(
+                [
+                    mx.pad(
+                        q.logq[:k].astype(mx.float32),
+                        [(0, 0), (0, max_c - w)],
+                        constant_values=-float("inf"),
+                    )
+                    for q, w in zip(draft_accept_lps_list, widths)
+                ]
+            )
+        q_hit = q_ids == d[:, :, None]
         q_at = mx.where(
             mx.any(q_hit, axis=-1),
             mx.sum(mx.where(q_hit, q_lp, 0.0), axis=-1),
             -float("inf"),
         )
-    else:
-        q_rows = mx.stack(draft_accept_lps)  # (k, V)
-        q_at = mx.take_along_axis(q_rows, d[:, None], axis=-1).squeeze(-1)
-    ratio = p_at - q_at
-    u = mx.random.uniform(shape=(k,))
-    acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio)
-    m_arr = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
-    p_sup = mx.exp(logp[:k])
-    if isinstance(draft_accept_lps, SparseDraftQ):
-        match = ids[:k, :, None] == q_ids[:, None, :]
-        q_sup = mx.sum(mx.where(match, mx.exp(q_lp)[:, None, :], 0.0), axis=-1)
-    else:
-        q_sup = mx.exp(mx.take_along_axis(q_rows, ids[:k], axis=-1).astype(mx.float32))
-    res = mx.maximum(p_sup - q_sup, 0.0)
-    z = res.sum(axis=-1, keepdims=True)
-    res_dist = mx.where(z > 0, res, p_sup)
-    res_pos = mx.random.categorical(mx.log(res_dist))
-    res_samples = mx.take_along_axis(ids[:k], res_pos[:, None], axis=-1).squeeze(-1)
-    bonus_pos = mx.random.categorical(logp[k : k + 1])
-    bonus_tok = mx.take_along_axis(ids[k : k + 1], bonus_pos[:, None], axis=-1).reshape(
-        1
+        match = ids_k[:, :, :, None] == q_ids[:, :, None, :]
+        q_sup = mx.sum(mx.where(match, mx.exp(q_lp)[:, :, None, :], 0.0), axis=-1)
+        return q_at, q_sup
+    if not any(isinstance(q, SparseDraftQ) for q in draft_accept_lps_list):
+        q_rows = mx.stack([mx.stack(q[:k]) for q in draft_accept_lps_list])
+        q_at = mx.take_along_axis(q_rows, d[:, :, None], axis=-1).squeeze(-1)
+        q_sup = mx.exp(mx.take_along_axis(q_rows, ids_k, axis=-1).astype(mx.float32))
+        return q_at, q_sup
+    pairs = [
+        _q_at_and_sup(ids_k[i : i + 1], d[i : i + 1], [q])
+        for i, q in enumerate(draft_accept_lps_list)
+    ]
+    return (
+        mx.concatenate([pair[0] for pair in pairs], axis=0),
+        mx.concatenate([pair[1] for pair in pairs], axis=0),
     )
+
+
+def _accept_block(ratio, p, q, limit=None):
+    # https://arxiv.org/abs/2403.10444
+    k = ratio.shape[-1]
+    walk = mx.cumsum(ratio, axis=-1)
+    reach = mx.exp(walk - mx.maximum(mx.cummax(walk, axis=-1), 0.0))
+    before = mx.concatenate([mx.ones_like(reach[..., :1]), reach[..., :-1]], axis=-1)
+    residual = mx.maximum(before[..., None] * p - q, 0.0)
+    mass = residual.sum(axis=-1)
+    ends = mx.concatenate([mass[..., 1:], reach[..., -1:]], axis=-1)
+    total = mx.concatenate(
+        [mass[..., 1:] + 1.0 - reach[..., :-1], mx.ones_like(reach[..., :1])], axis=-1
+    )
+    count = mx.arange(1, k + 1)
+    if limit is not None:
+        ends = mx.where(count == limit, reach, mx.where(count < limit, ends, 0.0))
+        total = mx.where(count == limit, 1.0, total)
+        residual = mx.where((count - 1 == limit)[..., None], p, residual)
+    stops = mx.random.uniform(shape=ratio.shape) * total < ends
+    kept = (stops * count).max(axis=-1, keepdims=True)
+    return kept, mx.where(residual.sum(axis=-1, keepdims=True) > 0, residual, p)
+
+
+def _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list, limit=None):
+    batch, k = int(drafts.shape[0]), int(drafts.shape[1])
+    ids = ids.astype(mx.int32)
+    d = drafts.astype(mx.int32)
+    hit = ids[:, :k] == d[:, :, None]
+    p_at = mx.where(
+        mx.any(hit, axis=-1),
+        mx.sum(mx.where(hit, logp[:, :k], 0.0), axis=-1),
+        -float("inf"),
+    )
+    q_at, q_sup = _q_at_and_sup(ids[:, :k], d, draft_accept_lps_list)
+    m_arr, res_dist = _accept_block(p_at - q_at, mx.exp(logp[:, :k]), q_sup, limit)
+    res_pos = mx.random.categorical(mx.log(res_dist))
+    res_samples = mx.take_along_axis(
+        ids[:, :k], res_pos[:, :, None], axis=-1
+    ).squeeze(-1)
+    bonus_pos = mx.random.categorical(logp[:, k])
+    bonus_tok = mx.take_along_axis(ids[:, k], bonus_pos[:, None], axis=-1)
     return mx.concatenate(
         [
             m_arr.astype(mx.int32),
             d,
-            res_samples.astype(mx.int32),
-            bonus_tok.astype(mx.int32),
-        ]
+            res_samples,
+            bonus_tok,
+        ],
+        axis=1,
     )
+
+
+def _verify_on_support(ids, logp, drafts, draft_accept_lps, limit=None):
+    return _verify_on_support_batch(
+        ids[None], logp[None], drafts[None], [draft_accept_lps], limit
+    )[0]
+
+
+_NUCLEUS_CANDIDATES = 512
+_MIN_P_CANDIDATES = 256
+_MIN_P_DRAFT_CANDIDATES = 64
+
+
+def _min_p_eligible(sampler, vocab: int) -> bool:
+    return (
+        vocab > 2 * _MIN_P_CANDIDATES
+        and float(getattr(sampler, "temp", 0.0) or 0.0) > 0.0
+        and 0.0 < float(getattr(sampler, "min_p", 0.0) or 0.0) < 1.0
+        and not 0.0 < float(getattr(sampler, "top_p", 0.0) or 0.0) < 1.0
+        and int(getattr(sampler, "top_k", 0) or 0) == 0
+        and int(getattr(sampler, "min_tokens_to_keep", 1) or 1) == 1
+        and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
+        and getattr(sampler, "_mtp_sampling_logits", None) is not None
+    )
+
+
+def _draft_candidates_kwargs(model) -> dict:
+    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
+    narrows = getattr(forward, "_omlx_draft_candidates", False)
+    return {"candidates": True} if narrows else {}
+
+
+def _min_p_support(samplers, logits):
+    log_min_p, inv_temp = (
+        mx.array(row, dtype=mx.float32)[:, None, None]
+        for row in (
+            [math.log(s.min_p) for s in samplers],
+            [1.0 / s.temp for s in samplers],
+        )
+    )
+    ids = top_k_indices_wide(logits, _MIN_P_CANDIDATES)
+    vals = mx.take_along_axis(logits, ids, axis=-1).astype(mx.float32)
+    cutoff = vals.max(axis=-1, keepdims=True) + log_min_p
+    exact = mx.all(vals.min(axis=-1, keepdims=True) < cutoff, axis=(-2, -1))
+    scaled = mx.where(vals < cutoff, -float("inf"), vals) * inv_temp
+    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    return ids, logp, exact
+
+
+def _nucleus_verify_eligible(sampler, vocab: int) -> bool:
+    top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
+    return (
+        vocab > 2 * _NUCLEUS_CANDIDATES
+        and float(getattr(sampler, "temp", 0.0) or 0.0) > 0.0
+        and 0.0 < top_p < 1.0
+        and int(getattr(sampler, "top_k", 0) or 0) == 0
+        and float(getattr(sampler, "min_p", 0.0) or 0.0) == 0.0
+        and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
+        and getattr(sampler, "_mtp_sampling_logits", None) is not None
+    )
+
+
+def _nucleus_support_core(combined_lp, top_p, inv_temp):
+    ids = top_k_indices_wide(combined_lp, _NUCLEUS_CANDIDATES)
+    vals = mx.take_along_axis(combined_lp, ids, axis=-1)
+    order = mx.argsort(-vals.astype(mx.float32), axis=-1)
+    vals = mx.take_along_axis(vals, order, axis=-1)
+    ids = mx.take_along_axis(ids, order, axis=-1)
+    # Same rule as apply_top_p: drop a token once the mass above it reaches top_p.
+    probs = mx.exp(vals.astype(mx.float32))
+    total = mx.exp(combined_lp.astype(mx.float32)).sum(axis=-1, keepdims=True)
+    mass_above = mx.cumsum(probs, axis=-1, inclusive=False)
+    num_kept = (mass_above < top_p * total).sum(axis=-1, keepdims=True).astype(
+        mx.int32
+    )
+    cutoff = mx.take_along_axis(vals, num_kept - 1, axis=-1)
+    exact = mx.all(vals[..., -1:] < cutoff, axis=(-2, -1))
+    scaled = (mx.where(vals < cutoff, -float("inf"), vals) * inv_temp).astype(
+        mx.float32
+    )
+    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    return ids, logp, exact
+
+
+def _nucleus_support(sampler, combined_lp):
+    return _nucleus_support_core(
+        combined_lp, float(sampler.top_p), 1.0 / float(sampler.temp)
+    )
+
+
+def _packed_packet(samplers, logits, layout, drafts, draft_accept_lps_list):
+    k = int(drafts.shape[1])
+    limit = layout.counts[:, None] - 1
+    d = drafts.astype(mx.int32)
+    if samplers is None:
+        nexts = layout.spread(mx.argmax(logits[0], axis=-1).astype(mx.int32))
+        hits = mx.logical_and(nexts[:, :k] == d, mx.arange(k) < limit)
+        kept = mx.cumprod(hits.astype(mx.int32), axis=1).sum(axis=1, keepdims=True)
+    else:
+        ks = [_sparse_top_k(s) for s in samplers]
+        ids, vals = fused_topk_logprobs(logits, max(ks), normalize=True)
+        ids, logp = _filter_support(
+            layout.spread(ids[0]), layout.spread(vals[0]), ks, samplers
+        )
+        settled = _verify_on_support_batch(ids, logp, d, draft_accept_lps_list, limit)
+        kept, nexts = settled[:, :1], settled[:, k + 1 :]
+    anchors = mx.take_along_axis(nexts, kept, axis=1)
+    return mx.concatenate([kept, layout.counts[:, None], d, nexts], axis=1), anchors
+
+
+def _verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
+    ks = [_sparse_top_k(s) for s in samplers]
+    if all(ks):
+        ids, logp = _sparse_support(logits, ks, samplers, normalize=True)
+        packet = _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list)
+        return (
+            mx.concatenate(
+                [packet, mx.ones((len(samplers), 1), dtype=mx.int32)], axis=1
+            ),
+            None,
+        )
+    vocab = int(logits.shape[-1])
+    if all(_nucleus_verify_eligible(s, vocab) for s in samplers):
+        lp = _logprobs(logits)
+        top_ps = [float(s.top_p) for s in samplers]
+        temps = [float(s.temp) for s in samplers]
+        top_p = (
+            top_ps[0]
+            if len(set(top_ps)) == 1
+            else mx.array(top_ps, dtype=mx.float32)[:, None, None]
+        )
+        inv_temp = (
+            1.0 / temps[0]
+            if len(set(temps)) == 1
+            else mx.array([1.0 / t for t in temps], dtype=lp.dtype)[:, None, None]
+        )
+        ids, logp, exact = _nucleus_support_core(lp, top_p, inv_temp)
+        packet = _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list)
+        return mx.concatenate([packet, exact.astype(mx.int32)[:, None]], axis=1), lp
+    if all(_min_p_eligible(s, vocab) for s in samplers):
+        ids, logp, exact = _min_p_support(samplers, logits)
+        packet = _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list)
+        return mx.concatenate([packet, exact.astype(mx.int32)[:, None]], axis=1), None
+    if not any(ks):
+        lp = _logprobs(logits)
+        host_arr = mx.stack(
+            [
+                _verify_stochastic(
+                    samplers[i], lp[i], drafts[i], draft_accept_lps_list[i]
+                )
+                for i in range(len(samplers))
+            ]
+        )
+        return host_arr, lp
+    packets = []
+    for i, sampler in enumerate(samplers):
+        if ks[i]:
+            pkt = _stochastic_verify_tokens_sparse(
+                sampler,
+                logits[i],
+                drafts[i],
+                draft_accept_lps_list[i],
+                ks[i],
+                normalize=True,
+            )
+            packets.append(mx.concatenate([pkt, mx.ones((1,), dtype=mx.int32)]))
+        else:
+            packets.append(
+                _verify_stochastic(
+                    sampler,
+                    _logprobs(logits[i]),
+                    drafts[i],
+                    draft_accept_lps_list[i],
+                )
+            )
+    return mx.stack(packets), None
+
+
+def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps, *, rows=None):
+    """``_stochastic_verify_tokens`` packet plus a trailing 1 when it is valid."""
+    import mlx.core as mx
+
+    if int(drafts.shape[0]) > 0 and _nucleus_verify_eligible(
+        sampler, combined_lp.shape[-1]
+    ):
+        ids, logp, exact = _nucleus_support(sampler, combined_lp)
+        packet = _verify_on_support(ids, logp, drafts, draft_accept_lps)
+        return mx.concatenate([packet, exact.astype(mx.int32).reshape(1)])
+    if int(drafts.shape[0]) > 0 and _min_p_eligible(sampler, combined_lp.shape[-1]):
+        logits = combined_lp if rows is None else rows
+        return _verify_stochastic_batch(
+            [sampler], logits[None], drafts[None], [draft_accept_lps]
+        )[0][0]
+    packet = _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps)
+    return mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
+
+
+def _settled_verify(host, sampler, combined_lp, drafts, draft_accept_lps):
+    """Host packet of ``_verify_stochastic``, redrawn densely when not valid.
+
+    Validity depends only on the logits, so the redraw keeps the distribution.
+    """
+    *packet, exact = host
+    if exact:
+        return packet
+    return _stochastic_verify_tokens(
+        sampler, combined_lp, drafts, draft_accept_lps
+    ).tolist()
 
 
 def _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps):
@@ -4307,17 +5320,9 @@ def _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps):
     idx = drafts.astype(mx.int32)[:, None]
     p_at = mx.take_along_axis(accept_rows[:k], idx, axis=-1).squeeze(-1)
     q_at = mx.take_along_axis(q_rows, idx, axis=-1).squeeze(-1)
-    ratio = p_at - q_at  # (k,) log acceptance ratios
-    u = mx.random.uniform(shape=(k,))
-    acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio)
-    m_arr = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
-    # Residual distributions max(p - q, 0) per draft position. Only the
-    # reject position's sample is used; computing all k keeps the cycle
-    # single-sync and costs a few elementwise vocab ops on GPU.
-    p_all = mx.exp(accept_rows[:k])
-    res = mx.maximum(p_all - mx.exp(q_rows), 0.0)
-    z = res.sum(axis=-1, keepdims=True)
-    res_dist = mx.where(z > 0, res, p_all)
+    m_arr, res_dist = _accept_block(
+        p_at - q_at, mx.exp(accept_rows[:k]), mx.exp(q_rows)
+    )
     res_samples = mx.random.categorical(mx.log(res_dist))  # (k,)
     bonus_tok = (
         sampler(combined_lp[k : k + 1])
@@ -4347,17 +5352,45 @@ def _predraft(gen_batch, state, drafter, captured, host_arr, m_arr, anchor) -> b
     return bool(predraft(gen_batch, state, captured, m_arr + 1, anchor))
 
 
-def _max_verify_rows(model: Any) -> Optional[int]:
+_SHARED_COPY_ROWS = 32
+
+
+def _max_verify_rows(
+    model: Any, attribute: str = "_omlx_mtp_max_verify_rows"
+) -> Optional[int]:
     """The target's ``_omlx_mtp_max_verify_rows`` cap, or None without one."""
     for candidate in (
         model,
         getattr(model, "_language_model", None),
         getattr(model, "language_model", None),
     ):
-        rows = getattr(candidate, "_omlx_mtp_max_verify_rows", None)
+        rows = getattr(candidate, attribute, None)
         if rows is not None:
             return int(rows)
     return None
+
+
+def _tokens_to_commit_boundary(gen_batch):
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
+
+
+def _wide_copy_rows(model):
+    return _max_verify_rows(model, "_omlx_mtp_wide_copy_rows")
+
+
+def _widest_copy(gen_batch, state, committed_ids):
+    rows = _wide_copy_rows(gen_batch.model)
+    alone = state.batch_rows == 1 or _shared_verify_width(gen_batch.model) > 0
+    if rows is None or (alone and _is_greedy(gen_batch)):
+        return _context_copy.MAX_COPY
+    if state.batch_rows > 1:
+        rows = min(_SHARED_COPY_ROWS, rows // state.batch_rows)
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    if align > 0:
+        committed = len(gen_batch.tokens[0]) + len(committed_ids)
+        rows = min(rows, align - committed % align)
+    return max(_context_copy.MAX_COPY, rows - 1)
 
 
 def _context_copy_drafts(
@@ -4374,15 +5407,26 @@ def _context_copy_drafts(
     so the Leviathan/Chen rule keeps the sampled distribution exact. Either
     way any draft source leaves the output distribution unchanged. Returns
     ``[]`` when the MTP head should draft instead. With ``block``, only a copy
-    of exactly that many tokens replaces the drafter's block.
+    of exactly that many tokens replaces the drafter's block, except a
+    verbatim copy on a target with 16-row windows, which may run past it.
     """
     if state.context_copy is None:
-        # A wide copy verifies MAX_COPY + 1 rows, so it must fit the target's
-        # verify cap (GLM-5.3's indexer pool rolls back at most 8 rows).
+        # A wide copy verifies MAX_COPY + 1 rows. A declared verify cap decides
+        # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
+        # 16); without one only row-exact targets cover 16-row windows.
         cap = _max_verify_rows(gen_batch.model)
         state.context_copy = _context_copy.ContextCopy(
-            wide_window=_row_exact_verify(gen_batch.model)
-            and (cap is None or cap > _context_copy.MAX_COPY)
+            wide_window=(
+                cap > _context_copy.MAX_COPY
+                if cap is not None
+                else _row_exact_verify(gen_batch.model)
+            ),
+            wide_after_one_window=bool(
+                getattr(_drafter_for(gen_batch.model), "wide_after_one_window", False)
+                or _max_verify_rows(gen_batch.model, "_omlx_mtp_wide_after_one_window")
+            ),
+            block=block,
+            tokenizer=getattr(gen_batch.model, "_omlx_copy_tokenizer", None),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4390,14 +5434,32 @@ def _context_copy_drafts(
     room = (
         gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
     )
+    wide_room = min(room, _widest_copy(gen_batch, state, committed_ids))
     if block is None and _dspark_host(gen_batch.model) is not None:
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
     if block is None:
-        return copier.propose(room)
-    copied = copier.propose(min(room, block))
+        return copier.propose(wide_room)
+    if copier.wide_window:
+        copied = copier.propose(min(room, block), wide_limit=wide_room)
+        if len(copied) > block:
+            return copied
+    else:
+        copied = copier.propose(min(room, block))
+    if _block_and_copy_rows(gen_batch, state) is not None:
+        return []
     return copied if len(copied) == block else []
+
+
+def _draft_from_copy(gen_batch, state, copied, vocab):
+    state.drafts = mx.array(copied, dtype=mx.uint32)
+    state.draft_lps = []
+    # Invariant: q puts all its mass on the copied token.
+    state.draft_accept_lps = (
+        [] if _is_greedy(gen_batch) else _copy_draft_q(copied, vocab)
+    )
+    state.copy_drafts = True
 
 
 def _copy_draft_q(copied: List[int], vocab: int) -> SparseDraftQ:
@@ -4428,6 +5490,71 @@ def _share_cycle_inputs(sync: Any, state: _MtpState) -> None:
     if follower:
         state.next_main = mx.array(main_ids, dtype=mx.uint32)
         state.drafts = mx.array(shared_drafts, dtype=mx.uint32)
+
+
+@dataclass(slots=True)
+class _LazyCycle:
+    drafted: _MtpState
+    anchor: Any
+    front: Any
+    base: int
+
+
+def _lazy_cycle_ready(gen_batch, state, gdn_states, k) -> bool:
+    model = gen_batch.model
+    return (
+        1 <= k <= _context_copy.MAX_COPY
+        and gdn_states is not None
+        and state.controller is None
+        and state.depth == 1
+        and callable(getattr(_mtp_language_model(model), "mtp_verify_front", None))
+        and _drafts_before_commit(model)
+        and _coarse_draft_head(model) is not None
+        and not _live_processors(_proc_list(gen_batch), k + 2)
+        and (_is_greedy(gen_batch) or 0 < _sparse_top_k(_resolve_sampler(gen_batch)) <= 32)
+    )
+
+
+def _queue_lazy_cycle(gen_batch, state, hidden, host_arr, m_arr, anchor, k):
+    # mlx: evaluated alone, the packet gets its own completion event.
+    mx.async_eval(host_arr)
+    base = state.hist_offset
+    if not state.head_clone:
+        _mtp_head_trim_to(state.mtp_cache, base)
+    m_arr = m_arr.astype(mx.int32)
+    anchor = _ensure_uint32(anchor).reshape(1)
+    rows = mx.concatenate([_ensure_uint32(state.drafts), anchor])
+    committed = mx.where(mx.arange(k + 1) < m_arr, rows, anchor)
+    drafted = copy.copy(state)
+    _chain_next_drafts(
+        gen_batch, drafted, hidden[:, : k + 1], committed, None, depth=1, row=m_arr
+    )
+    inputs = mx.concatenate([anchor, drafted.drafts])[None]
+    front = _call_verify_front(
+        gen_batch.model,
+        inputs,
+        gen_batch.prompt_cache,
+        m_arr,
+        sampled=not _is_greedy(gen_batch),
+    )
+    return _LazyCycle(drafted, anchor, front, base)
+
+
+def _call_verify_front(model, inputs, cache, accepted, sampled):
+    _rollback_mod.set_undo_armed(True)
+    _set_verify_qmm_armed(
+        True,
+        row_exact=_row_exact_verify(model, inputs.shape[1] if sampled else 0, cache),
+    )
+    try:
+        return _mtp_language_model(model).mtp_verify_front(inputs, cache, accepted)
+    finally:
+        _set_verify_qmm_armed(False)
+        _rollback_mod.set_undo_armed(False)
+
+
+def _discard_lazy_cycle(state, lazy) -> None:
+    _mtp_head_trim_to(state.mtp_cache, lazy.base)
 
 
 def _run_verify_cycle_chain(
@@ -4468,69 +5595,166 @@ def _run_verify_cycle_chain(
     procs = _proc_list(gen_batch)
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
-    if drafter is not None and verify_result is None:
-        # A shared verify was already built from the drafts it was given.
-        _clip_block_drafts(
-            state,
-            state.controller.cur if state.controller is not None else state.depth,
-        )
+    state.live_depth = None
+    sizer = state.depth_sizer
+    reads = sizer is not None and sizer.reads
+    clipped = (
+        reads and verify_result is None and _read_block_depth(state, sizer, sync)
+    )
+    if clipped:
+        _follow_block_with_copy(gen_batch, state)
+    if (
+        not clipped
+        and drafter is not None
+        and verify_result is None
+        and not (state.copy_drafts and int(state.drafts.shape[0]) > drafter.depth)
+    ):
+        # A shared verify was already built from the drafts it was given. A
+        # copy longer than the block is not the drafter's block to clip.
+        limit = state.controller.cur if state.controller is not None else state.depth
+        if reads:
+            sizer.interrupt()
+        elif sizer is not None:
+            conf = getattr(state.draft_accept_lps, "conf", None)
+            if (
+                conf is None
+                or state.copy_drafts
+                or sync is not None
+                or limit < 1
+                or not state.verifies_alone
+                or _live_processors(procs, int(state.drafts.shape[0]) + 1) is not None
+            ):
+                sizer.interrupt()
+                state.earlier_conf = None
+            elif int(state.drafts.shape[0]) != sizer.max_depth:
+                sizer.begin_fixed()
+                state.earlier_conf = None
+            else:
+                earlier, state.earlier_conf = state.earlier_conf, conf
+                sizer.begin(None if earlier is None else earlier.tolist())
+                state.live_depth = sizer.depth(conf)
+                limit = sizer.max_depth
+        _clip_block_drafts(state, limit)
+    elif not clipped and sizer is not None:
+        sizer.interrupt()
+        state.earlier_conf = None
+    queued, state.verify_front = state.verify_front, None
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
     copy_cycle = state.copy_drafts
     cycle_t0 = time.perf_counter()
 
-    inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
+    if clipped and state.block_ids:
+        window = mx.array([state.next_main.tolist() + state.block_ids[:k]], dtype=mx.uint32)
+    else:
+        window = mx.concatenate([state.next_main, state.drafts])[None, :]
+    state.block_ids = []
 
     # Token buffer per input position (mirrors PR 990 _step_backbone). Row j's
     # processor prefix is everything before that input position.
     prev_rows: List[Optional[Any]] = [None] * (k + 1)
+    rows_from = 0
     if procs is not None:
         buf = gen_batch._token_context[0]
+        rows_from = buf._size
         prev_rows[0] = buf.update_and_fetch(state.next_main)
         for j in range(k):
             prev_rows[j + 1] = buf.update_and_fetch(state.drafts[j : j + 1])
+    # Inert processors skip the rows and advance over the emitted tokens below.
+    verify_procs = _live_processors(procs, k + 1)
+    deferred_procs = [p for p in procs or [] if p not in (verify_procs or [])]
 
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
     if verify_result is None:
-        verify_result = _call_backbone_captured(
-            gen_batch.model,
-            inputs[None, :],
-            gen_batch.prompt_cache,
-            n_confirmed=1,
-            capture_layer_ids=_drafter_capture_ids(gen_batch.model),
-        )
+        resume = None
+        if (
+            queued is not None
+            and queued[1] is state.next_main
+            and queued[2] is state.drafts
+        ):
+            lang = _mtp_language_model(gen_batch.model)
+            resume = lang.mtp_resume_front(queued[0])
+        try:
+            with _verify_window(state.live_depth, k + 1):
+                verify_result = _call_backbone_captured(
+                    gen_batch.model,
+                    window,
+                    gen_batch.prompt_cache,
+                    n_confirmed=1,
+                    capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+                    sampled=not is_greedy,
+                )
+        finally:
+            if resume is not None:
+                lang.mtp_clear_front(resume)
+    verified = k
     logits, hidden, gdn_states = verify_result[:3]
     captured = verify_result[3] if len(verify_result) > 3 else None
+    if state.live_depth is not None and captured:
+        # Invariant: rows past the live depth are unwritten; the drafter reads zeros.
+        live = (mx.arange(k + 1) <= state.live_depth)[None, :, None]
+        captured = [mx.where(live, c, mx.zeros((), dtype=c.dtype)) for c in captured]
     if drafter is not None and captured is None:
         raise _MtpStepFallback("block drafter verify returned no layer captures")
     state.stats.backbone_ms += verify_ms
     rows = logits[0]  # (k+1, vocab)
     row_snaps: List[Optional[Any]] = [None] * (k + 1)
-    if procs is not None:
+    if verify_procs is not None:
         applied = []
         for j in range(k + 1):
             applied.append(
-                _apply_processors(procs, prev_rows[j], rows[j : j + 1]).squeeze(0)
+                _apply_processors(verify_procs, prev_rows[j], rows[j : j + 1]).squeeze(
+                    0
+                )
             )
             # Checkpoint after each row: rows 0..m correspond to the m+1
             # tokens actually emitted this cycle (m accepted drafts + the
             # bonus/verify correction). Rows m+1..k are speculative — they
             # predict rejected drafts and are re-verified next cycle.
-            row_snaps[j] = _snap_snapshotable(procs)
+            row_snaps[j] = _snap_snapshotable(verify_procs)
         rows = mx.stack(applied)
     combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
     # A block drafter can start the next block on the GPU while the host
     # settles this cycle; plain single-row cycles only.
     can_predraft = (
         drafter is not None
-        and procs is None
+        and not copy_cycle
+        and verify_procs is None
         and draft_jobs is None
         and commit_cache is None
         and not defer_commit
     )
     predrafted = False
+    can_queue = (
+        drafter is None
+        and sync is None
+        and not defer_commit
+        and draft_jobs is None
+        and commit_cache is None
+        and not verify_procs
+        and state.live_depth is None
+        and greedy_result is None
+        and stochastic_result is None
+        and _lazy_cycle_ready(gen_batch, state, gdn_states, k)
+    )
+    lazy = None
+    prepared_block = None
+    dspark = None
+    prepare_block = None
+    if (
+        k > 0
+        and drafter is None
+        and not copy_cycle
+        and sync is None
+        and not defer_commit
+        and draft_jobs is None
+        and commit_cache is None
+        and gdn_states is None
+    ):
+        dspark = _dspark_host(gen_batch.model)
+        prepare_block = getattr(dspark, "dspark_prepare_block", None)
 
     if k == 0:
         # Depth-0 cycle (controller escape hatch): the forward above was a
@@ -4551,8 +5775,14 @@ def _run_verify_cycle_chain(
         if greedy_result is None:
             targets = _greedy_targets(combined_lp)  # (k+1,)
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
+            tail = []
+            if state.live_depth is not None:
+                matches = matches * (mx.arange(k) < state.live_depth).astype(mx.int32)
+                tail = [state.live_depth]
             m_arr = mx.cumprod(matches).sum().reshape(1)
-            host_arr = mx.concatenate([m_arr, targets, state.drafts.astype(mx.int32)])
+            host_arr = mx.concatenate(
+                [m_arr, targets, state.drafts.astype(mx.int32), *tail]
+            )
             if can_predraft:
                 predrafted = _predraft(
                     gen_batch,
@@ -4563,7 +5793,24 @@ def _run_verify_cycle_chain(
                     m_arr,
                     mx.take(targets, m_arr),
                 )
+            elif prepare_block is not None:
+                prepared_block = _queue_dspark_block(
+                    dspark,
+                    prepare_block,
+                    gen_batch,
+                    state,
+                    hidden,
+                    host_arr,
+                    k,
+                    greedy=True,
+                )
+            elif can_queue:
+                lazy = _queue_lazy_cycle(
+                    gen_batch, state, hidden, host_arr, m_arr, mx.take(targets, m_arr), k
+                )
             host = host_arr.tolist()
+            if state.live_depth is not None:
+                verified = int(host.pop())
         else:
             host = greedy_result
         m = int(host[0])
@@ -4581,9 +5828,34 @@ def _run_verify_cycle_chain(
         # ONE host sync (mirrors the greedy path's sync structure).
         host = stochastic_result
         if host is None:
-            result = _stochastic_verify_tokens(
-                sampler, combined_lp, state.drafts, state.draft_accept_lps
-            )
+            sparse_k = _sparse_top_k(sampler)
+            if sparse_k and k > 0:
+                packet = _stochastic_verify_tokens_sparse(
+                    sampler,
+                    rows,
+                    state.drafts,
+                    state.draft_accept_lps,
+                    sparse_k,
+                    normalize=True,
+                    limit=state.live_depth,
+                )
+                result = mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
+                if state.live_depth is not None:
+                    result = mx.concatenate([result, state.live_depth])
+            else:
+                settle = getattr(dspark, "dspark_settle_block", None)
+                sampling = _temperature_and_top_p(gen_batch)
+                result = None
+                if settle is not None and sampling is not None:
+                    result = settle(rows, state.drafts, state.draft_accept_lps, *sampling)
+                if result is None:
+                    result = _verify_stochastic(
+                        sampler,
+                        combined_lp,
+                        state.drafts,
+                        state.draft_accept_lps,
+                        rows=rows,
+                    )
             if can_predraft:
                 m_arr = result[:1]
                 anchor = mx.where(
@@ -4594,7 +5866,46 @@ def _run_verify_cycle_chain(
                 predrafted = _predraft(
                     gen_batch, state, drafter, captured, result, m_arr, anchor
                 )
-            host = result.tolist()
+            elif prepare_block is not None:
+                prepared_block = _queue_dspark_block(
+                    dspark,
+                    prepare_block,
+                    gen_batch,
+                    state,
+                    hidden,
+                    result,
+                    k,
+                    greedy=False,
+                )
+            elif can_queue:
+                m_arr = result[:1]
+                anchor = mx.where(
+                    m_arr < k,
+                    mx.take(result[k + 1 : 2 * k + 1], mx.minimum(m_arr, k - 1)),
+                    result[2 * k + 1 : 2 * k + 2],
+                )
+                lazy = _queue_lazy_cycle(
+                    gen_batch, state, hidden, result, m_arr, anchor, k
+                )
+            verify_packet = result.tolist()
+            if state.live_depth is not None:
+                verified = int(verify_packet.pop())
+            if not verify_packet[-1]:
+                # The dense redraw can choose a different row or correction.
+                prepared_block = None
+                if lazy is not None:
+                    _discard_lazy_cycle(state, lazy)
+                    lazy = None
+                if predrafted:
+                    drafter.discard_predraft()
+                    predrafted = False
+            host = _settled_verify(
+                verify_packet,
+                sampler,
+                combined_lp,
+                state.drafts,
+                state.draft_accept_lps,
+            )
         m = int(host[0])
         draft_ids = host[1 : k + 1]
         res_ids = host[k + 1 : 2 * k + 1]
@@ -4626,9 +5937,7 @@ def _run_verify_cycle_chain(
     # Apply boundary alignment after the rollback clamp so its final accepted
     # count remains authoritative. If alignment itself requires more rollback,
     # re-run the model clamp against the shorter accepted prefix.
-    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
-    emitted = len(gen_batch.tokens[0])
-    to_boundary = ((emitted // align) + 1) * align - emitted if align > 0 else 0
+    to_boundary = _tokens_to_commit_boundary(gen_batch)
     if 0 < to_boundary < m:
         m = to_boundary
         if callable(clamp):
@@ -4665,35 +5974,43 @@ def _run_verify_cycle_chain(
     # MTPProcessingSampler's position-keyed snapshot/restore on vlm_mtp.
     # Uses the FINAL m (after the model clamp and boundary alignment above).
     if m < k and row_snaps[m] is not None:
-        _restore_snapshotable(procs, row_snaps[m])
+        _restore_snapshotable(verify_procs, row_snaps[m])
+    if deferred_procs:
+        # Rows 0..m consumed next_main and the m accepted drafts.
+        emitted_ids = state.next_main.tolist() + draft_ids[:m]
+        _advance_processors(deferred_procs, rows_from, emitted_ids)
 
     # A clamp can put the final verify token on the boundary, while a full
     # accept can put its bonus token there. Neither token is present in the
     # backbone cache yet, so materialize it before the queue reaches it.
-    materialize_boundary_emit = align > 0 and to_boundary > 0 and to_boundary == m + 1
+    materialize_boundary_emit = to_boundary == m + 1
     state.boundary_emit_pending = materialize_boundary_emit
+    if materialize_boundary_emit:
+        draft_jobs = None
 
     # --- stats ---
     state.stats.cycles += 1
-    if copy_cycle:
+    tail, state.copied_tail = k if copy_cycle else state.copied_tail, 0
+    block = k - tail
+    if tail and m >= block:
         state.stats.copy_cycles += 1
-        state.stats.copy_drafted += k
-        state.stats.copy_accepted += m
-        state.context_copy.observe(m, k)
-    else:
+        state.stats.copy_drafted += tail
+        state.stats.copy_accepted += m - block
+        state.context_copy.observe(m_gpu - block, tail)
+    if not copy_cycle:
         # A batch policy can lower state.depth below the drafts a row holds.
-        depth = max(state.depth, k)
+        depth = max(state.depth, block)
         if len(state.stats.depth_drafted) < depth:
             pad = depth - len(state.stats.depth_drafted)
             state.stats.depth_drafted.extend([0] * pad)
             state.stats.depth_accepted.extend([0] * pad)
-        for j in range(k):
+        for j in range(block):
             state.stats.depth_drafted[j] += 1
             if j < m:
                 state.stats.depth_accepted[j] += 1
             else:
                 break
-        state.stats.accepts += m
+        state.stats.accepts += min(m, block)
     if m < k:
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000
@@ -4707,11 +6024,11 @@ def _run_verify_cycle_chain(
             return
         # --- MTP-head history + next draft chain (async-dispatched) ---
         t0 = time.perf_counter()
-        if draft_jobs is None and not state.head_clone:
+        if draft_jobs is None and lazy is None and not state.head_clone:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
         committed = mx.array(committed_ids, dtype=mx.uint32)
-        next_main = committed[-1:]
+        next_main = mx.array(committed_ids[-1:], dtype=mx.uint32)
         hidden_rows = hidden[:, : m + 1]
         prev_buf = None
         if procs is not None:
@@ -4741,7 +6058,20 @@ def _run_verify_cycle_chain(
                 drafter.draft([job])
             else:
                 draft_jobs.append(job)
+        elif lazy is not None and m == m_gpu:
+            copied = _context_copy_drafts(gen_batch, state, committed_ids)
+            state.hist_offset = lazy.base + m + 1
+            _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+            if not copied:
+                state.drafts = lazy.drafted.drafts
+                state.draft_lps = lazy.drafted.draft_lps
+                state.draft_accept_lps = lazy.drafted.draft_accept_lps
+                next_main = lazy.anchor
+                if lazy.front is not None and not materialize_boundary_emit:
+                    state.verify_front = (lazy.front, next_main, state.drafts)
         elif draft_jobs is None:
+            if lazy is not None:
+                _discard_lazy_cycle(state, lazy)
             copied = _context_copy_drafts(gen_batch, state, committed_ids)
             _chain_next_drafts(
                 gen_batch,
@@ -4750,24 +6080,35 @@ def _run_verify_cycle_chain(
                 committed,
                 prev_buf,
                 depth=0 if copied else None,
+                prepared_block=prepared_block if m == m_gpu and not copied else None,
             )
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
-        if copied:
-            state.drafts = mx.array(copied, dtype=mx.uint32)
-            state.draft_lps = []
-            # A copy is a deterministic proposer: q puts all its mass on
-            # the copied token, so acceptance is p(token) and the
-            # residual on rejection is p without it.
-            state.draft_accept_lps = (
-                [] if is_greedy else _copy_draft_q(copied, combined_lp.shape[-1])
+        if draft_jobs is None and 0 < to_boundary == m:
+            _publish_boundary_history(
+                gen_batch,
+                state,
+                hidden_rows[:, m:],
+                len(gen_batch.tokens[0]) + m,
+                state.hist_offset - 1,
             )
-            state.copy_drafts = True
+        if copied:
+            _draft_from_copy(gen_batch, state, copied, combined_lp.shape[-1])
         state.next_main = next_main
         state.stats.mtp_head_ms += (time.perf_counter() - t0) * 1000
 
     def finish(shared_commit_ms=0.0):
         finish_t0 = time.perf_counter()
+        sized = state.live_depth is not None
+        live_rows.settle(verified + 1 if sized else None)
+        if state.depth_sizer is not None:
+            if copy_cycle:
+                state.depth_sizer.interrupt()
+            else:
+                state.depth_sizer.note(verified, m)
+        note_block = getattr(state.controller, "note_block", None)
+        if note_block is not None and not copy_cycle:
+            note_block(state, verified, m_gpu if m == m_gpu else None, emit_last_id)
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
             # Report the target row each accepted draft was verified against.
@@ -4785,6 +6126,13 @@ def _run_verify_cycle_chain(
             and commit_cache is None
             and _drafts_before_commit(gen_batch.model)
         )
+        observed = sized or (
+            state.controller is not None
+            and not copy_cycle
+            and getattr(state.controller, "observe_before_draft", False)
+        )
+        if observed and not sized:
+            state.controller.observe(k, m, 0.0, time_sample=False)
         if draft_first:
             draft_next()
         t0 = time.perf_counter()
@@ -4802,24 +6150,33 @@ def _run_verify_cycle_chain(
         state.stats.cache_ops_ms += (time.perf_counter() - t0) * 1000 + shared_commit_ms
         if not draft_first:
             draft_next()
+        expect = getattr(dspark, "dspark_expect", None)
+        if expect is not None:
+            expect(gen_batch.prompt_cache, int(emit_last_id), state.drafts)
+        if state.verify_front is not None:
+            _mtp_language_model(gen_batch.model).mtp_adopt_front(
+                state.verify_front[0], gen_batch.prompt_cache
+            )
         if materialize_boundary_emit:
             _materialize_mtp_boundary_emit(gen_batch, state)
             state.boundary_emit_pending = False
-        untimed, state.copy_untimed = state.copy_untimed, False
+        untimed = state.copy_untimed or state.draft_untimed
+        state.copy_untimed = state.draft_untimed = False
         if state.controller is not None and not copy_cycle:
             was_warmup = bool(state.controller._warmup)
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))
             if keepalive:
                 state.mtp_cache.fold_keepalive = False
-            state.controller.observe(
-                k,
-                m,
-                accept_ms
-                + (time.perf_counter() - finish_t0) * 1000
-                + verify_ms
-                + shared_commit_ms,
-                time_sample=not keepalive and not untimed,
-            )
+            if not observed:
+                state.controller.observe(
+                    k,
+                    m,
+                    accept_ms
+                    + (time.perf_counter() - finish_t0) * 1000
+                    + verify_ms
+                    + shared_commit_ms,
+                    time_sample=not keepalive and not untimed,
+                )
             _maybe_finish_mtp_reentry_probe(
                 gen_batch,
                 state,
@@ -4880,6 +6237,12 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
     if drafter is not None:
         drafter.draft([(gen_batch, state, captured, next_tok, prev_buf)])
     elif sync is None or sync.is_leader:
+        if not state.head_clone:
+            _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
+        boundary = len(gen_batch.tokens[0]) + len(state.queue)
+        _publish_boundary_history(
+            gen_batch, state, hidden[:, -1:], boundary, state.hist_offset
+        )
         # Other cluster ranks receive rank zero's drafts at the next cycle.
         _chain_next_drafts(
             gen_batch,
@@ -4892,6 +6255,21 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
     next_id = int(next_tok.tolist()[0])
     state.next_main = next_tok
     state.queue.append((next_id, next_lp_2d.squeeze(0), "bonus"))
+
+
+def _publish_boundary_history(
+    gen_batch: Any, state: _MtpState, hidden: Any, boundary: int, head_len: int
+) -> None:
+    if state.history_target is None or state.head_clone:
+        return
+    tokens = gen_batch.tokens[0] + [entry[0] for entry in state.queue]
+    _prompt_priming.publish_decode_boundary(
+        state.history_target,
+        tokens[:boundary],
+        state.mtp_cache,
+        _head_input(gen_batch.model, hidden),
+        head_len,
+    )
 
 
 def _chain_rollback(
@@ -5156,11 +6534,12 @@ def _step_mtp(
     )
     mtp_logits_2d = mtp_logits[:, -1, :]
     # The draft is speculative — shape it but do not advance the budget.
-    snap = _snap_snapshotable(procs)
-    if procs is not None and prev_buf is not None:
+    draft_procs = _live_processors(procs, 1)
+    snap = _snap_snapshotable(draft_procs)
+    if draft_procs is not None and prev_buf is not None:
         prev_with_next = mx.concatenate([prev_buf, _ensure_uint32(next_main_tok)])
-        mtp_logits_2d = _apply_processors(procs, prev_with_next, mtp_logits_2d)
-    _restore_snapshotable(procs, snap)
+        mtp_logits_2d = _apply_processors(draft_procs, prev_with_next, mtp_logits_2d)
+    _restore_snapshotable(draft_procs, snap)
     new_lp = _logprobs(mtp_logits_2d)
     new_tok = sampler(new_lp)
     # Filtered draft lp — what the sampler actually drew from. The next

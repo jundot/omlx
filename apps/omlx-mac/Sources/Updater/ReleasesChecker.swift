@@ -72,10 +72,12 @@ enum ReleasesChecker {
     static let releasesURL = URL(string: "https://api.github.com/repos/jundot/omlx/releases?per_page=20")!
 
     /// Fetches recent releases and picks the newest one that beats `currentVersion`
-    /// under the given channel. Returns `nil` if we're already up to date.
+    /// under the given channel. Returns `nil` if we're already up to date,
+    /// unless `includesCurrent` asks for the installed version's own release.
     static func check(
         currentVersion: String,
         channel: UpdateChannel,
+        includesCurrent: Bool = false,
         session: URLSession = .shared
     ) async throws -> AvailableRelease? {
         var request = URLRequest(url: releasesURL, timeoutInterval: 10)
@@ -100,7 +102,8 @@ enum ReleasesChecker {
 
         let latest = best.tagName.trimmingPrefix("v").trimmingPrefix("V")
         let latestStr = String(latest)
-        guard isNewer(latestStr, than: currentVersion) else { return nil }
+        guard isNewer(latestStr, than: currentVersion)
+            || (includesCurrent && latestStr == currentVersion) else { return nil }
 
         let dmg = findMatchingDMG(assets: best.assets)
         return AvailableRelease(
@@ -121,20 +124,29 @@ enum ReleasesChecker {
     ) -> GitHubRelease? {
         let allowed = releases.filter { r in
             let version = String(r.tagName.trimmingPrefix("v").trimmingPrefix("V"))
-            if r.draft { return false }
-            switch channel {
-            case .stable:
-                return !r.prerelease && !isPrereleaseVersion(version)
-            case .releaseCandidate:
-                return !isDevVersion(version) && !isAlphaBetaVersion(version)
-            case .dev:
-                return true
-            }
+            return !r.draft && allows(channel, version: version, prerelease: r.prerelease)
         }
         return allowed.max { lhs, rhs in
             let l = String(lhs.tagName.trimmingPrefix("v").trimmingPrefix("V"))
             let r = String(rhs.tagName.trimmingPrefix("v").trimmingPrefix("V"))
             return compareVersions(l, r) == .orderedAscending
+        }
+    }
+
+    static func effectiveChannel(_ channel: UpdateChannel, currentVersion: String) -> UpdateChannel {
+        UpdateChannel.allCases
+            .drop { $0 != channel }
+            .first { allows($0, version: currentVersion, prerelease: false) } ?? .dev
+    }
+
+    private static func allows(_ channel: UpdateChannel, version: String, prerelease: Bool) -> Bool {
+        switch channel {
+        case .stable:
+            return !prerelease && !isPrereleaseVersion(version)
+        case .releaseCandidate:
+            return !isDevVersion(version) && !isAlphaBetaVersion(version)
+        case .dev:
+            return true
         }
     }
 

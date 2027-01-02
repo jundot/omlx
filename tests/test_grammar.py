@@ -10,14 +10,18 @@ Covers:
 - Scheduler grammar path (_build_sampler_and_processors)
 """
 
+import importlib
 import json
+import re
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
+import omlx.server as srv
 from omlx.api.grammar import (
     GRAMMAR_CACHE_LIMIT_BYTES,
     GrammarConstraintProcessor,
@@ -25,12 +29,18 @@ from omlx.api.grammar import (
 )
 from omlx.api.openai_models import StructuredOutputOptions
 from omlx.api.thinking import ThinkingBudgetProcessor
+from omlx.api.utils import merge_reasoning_effort_chat_template_kwargs
+from omlx.engine.base import GenerationOutput
+from omlx.engine.batched import BatchedEngine
 from omlx.patches.k2_horizon.tool_grammar import compile_tool_grammar
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.server import (
     _compile_bare_grammar,
+    _compile_grammar_for_request,
     _compile_with_structural_tag,
+    _grammar_reasoning_parser,
+    _json_instruction_for_request,
     _patch_output_format,
 )
 
@@ -452,6 +462,335 @@ class TestCompileWithStructuralTag:
         assert matcher.accept_token(ret)
         assert matcher.is_terminated()
 
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "parser,before_json",
+        [
+            ("qwen_3_5", "a" + " " * 40 + "b</think>\n\n"),
+            (
+                "harmony",
+                "<|channel|>analysis<|message|>a" + " " * 40 + "b<|end|>"
+                "<|start|>assistant<|channel|>final<|message|>",
+            ),
+        ],
+        ids=["qwen_3_5", "harmony"],
+    )
+    def test_json_whitespace_is_bounded_after_reasoning(
+        self, tool_compiler, parser, before_json
+    ):
+        fmt = {"type": "json_schema", "json_schema": _TOOL_SCHEMA}
+        compiled = self._call(tool_compiler, fmt, parser)
+
+        accepted = [
+            xgr.GrammarMatcher(compiled).accept_string(
+                before_json + "{" + " " * count + '"answer"'
+            )
+            for count in (32, 33)
+        ]
+        assert accepted == [True, False]
+
+
+class TestInkling2StructuralTag:
+    _VOCAB = [
+        "<|message_model|>", "<|content_text|>", "<|content_thinking|>",
+        "<|end_message|>", "<|content_model_end_sampling|>",
+        "Ok", '{"', "name", '":"', "A", '"}',
+    ]
+    _SCHEMA = {
+        "type": "json_schema",
+        "json_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    }
+    _JSON = ['{"', "name", '":"', "A", '"}']
+    _END = ["<|end_message|>", "<|content_model_end_sampling|>"]
+
+    def _compile(self, chat_template_kwargs=None):
+        stop = self._VOCAB.index("<|content_model_end_sampling|>")
+        compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(self._VOCAB, stop_token_ids=[stop])
+        )
+        parser = _grammar_reasoning_parser(
+            SimpleNamespace(model_type="inkling2_loop"), None
+        )
+        return _compile_with_structural_tag(
+            compiler, self._SCHEMA, parser, chat_template_kwargs
+        )
+
+    def _allowed(self, matcher, token):
+        bitmask = np.full((1, 1), -1, dtype=np.int32)
+        matcher.fill_next_token_bitmask(bitmask)
+        return bool((bitmask[0, 0] >> self._VOCAB.index(token)) & 1)
+
+    def _accept(self, matcher, tokens):
+        for token in tokens:
+            assert matcher.accept_token(self._VOCAB.index(token)), token
+
+    @requires_xgrammar
+    def test_answer_opens_its_own_text_block(self):
+        matcher = xgr.GrammarMatcher(self._compile({"enable_thinking": False}))
+
+        assert self._allowed(matcher, "<|message_model|>")
+        self._accept(matcher, ["<|message_model|>"])
+        assert not self._allowed(matcher, "<|content_thinking|>")
+        self._accept(matcher, ["<|content_text|>", *self._JSON])
+        assert not self._allowed(matcher, "<|content_model_end_sampling|>")
+        self._accept(matcher, self._END)
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_header_rendered_by_the_template_is_accepted(self):
+        matcher = xgr.GrammarMatcher(self._compile({"enable_thinking": False}))
+
+        self._accept(matcher, [*self._JSON, *self._END])
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_thinking_block_stays_one_block(self):
+        matcher = xgr.GrammarMatcher(self._compile())
+
+        self._accept(matcher, ["<|message_model|>", "<|content_thinking|>", "Ok"])
+        assert not self._allowed(matcher, "<|content_text|>")
+        assert not self._allowed(matcher, "<|message_model|>")
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "chat_template_kwargs,thinks",
+        [
+            ({"enable_thinking": False}, False),
+            ({"reasoning_effort": "0.0"}, False),
+            ({"reasoning_effort": "low", "enable_thinking": False}, True),
+        ],
+    )
+    def test_thinking_follows_the_template_effort(self, chat_template_kwargs, thinks):
+        compiled = self._compile(chat_template_kwargs)
+        matcher = xgr.GrammarMatcher(compiled)
+
+        self._accept(matcher, ["<|message_model|>"])
+        assert self._allowed(matcher, "<|content_thinking|>") is thinks
+        assert compiled._omlx_has_thinking_phase is thinks
+
+    @requires_xgrammar
+    def test_json_schema_keeps_the_whitespace_bound(self):
+        compiler = MagicMock()
+        fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+
+        _compile_with_structural_tag(
+            compiler, fmt, "inkling2", {"enable_thinking": False}
+        )
+
+        tag = compiler.compile_structural_tag.call_args[0][0]
+        answers = [block["content"] for block in tag["format"]["elements"]]
+        assert [answer["max_whitespace_cnt"] for answer in answers] == [32, 32]
+        assert "max_whitespace_cnt" not in fmt
+
+
+class TestMuseGlimmerStructuralTag:
+    _VOCAB = [
+        "<|start|>",
+        "<|message|>",
+        "<|eom|>",
+        "<|eot|>",
+        "<|end_of_text|>",
+        "assistant",
+        " to",
+        "to",
+        "=self",
+        "=user",
+        "Ok",
+        "\n",
+        '{"',
+        "name",
+        '":"',
+        "A",
+        '"}',
+    ]
+    _SCHEMA = {
+        "type": "json_schema",
+        "json_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    }
+    _JSON = ['{"', "name", '":"', "A", '"}']
+
+    def _compile(self, model_type="muse_glimmer", chat_template_kwargs=None):
+        stops = [
+            self._VOCAB.index("<|eot|>"),
+            self._VOCAB.index("<|end_of_text|>"),
+        ]
+        compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(self._VOCAB, stop_token_ids=stops)
+        )
+        parser = _grammar_reasoning_parser(
+            SimpleNamespace(model_type=model_type), None
+        )
+        return _compile_with_structural_tag(
+            compiler, self._SCHEMA, parser, chat_template_kwargs
+        )
+
+    def _allowed(self, matcher, token):
+        bitmask = np.full((1, 1), -1, dtype=np.int32)
+        matcher.fill_next_token_bitmask(bitmask)
+        return bool((bitmask[0, 0] >> self._VOCAB.index(token)) & 1)
+
+    def _accept(self, matcher, tokens):
+        for token in tokens:
+            assert matcher.accept_token(self._VOCAB.index(token)), token
+
+    def test_text_only_model_type_uses_muse_parser(self):
+        engine = SimpleNamespace(model_type="muse_glimmer_text")
+        assert _grammar_reasoning_parser(engine, None) == "muse_glimmer"
+
+    @requires_xgrammar
+    @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_spark"])
+    @pytest.mark.parametrize("lead", [" to", "to"])
+    @pytest.mark.parametrize("stop", ["<|eot|>", "<|end_of_text|>"])
+    def test_reasoning_and_user_channels_terminate_on_stop(
+        self, model_type, lead, stop
+    ):
+        matcher = xgr.GrammarMatcher(
+            self._compile(model_type, {"reasoning_effort": "low"})
+        )
+
+        assert self._allowed(matcher, lead)
+        self._accept(
+            matcher,
+            [
+                lead,
+                "=self",
+                "<|message|>",
+                "Ok",
+                "<|eom|>",
+                "<|start|>",
+                "assistant",
+                " to",
+                "=user",
+                "<|message|>",
+                *self._JSON,
+                stop,
+            ],
+        )
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_thinking_block_forbids_channel_markers(self):
+        matcher = xgr.GrammarMatcher(self._compile())
+
+        self._accept(matcher, [" to", "=self", "<|message|>", "Ok"])
+        assert not self._allowed(matcher, "<|start|>")
+        assert not self._allowed(matcher, "<|message|>")
+        assert not self._allowed(matcher, "<|eot|>")
+
+    @requires_xgrammar
+    @pytest.mark.parametrize("effort", [None, "none", "off", "low"])
+    def test_optional_thinking_channel_stays_open_across_efforts(self, effort):
+        # Like Mistral 5, oMLX remaps off/none to low for templates without an
+        # off level, so both to=self and direct to=user channels stay valid.
+        compiled = self._compile(
+            chat_template_kwargs=merge_reasoning_effort_chat_template_kwargs(
+                None, effort
+            )
+        )
+        assert compiled._omlx_has_thinking_phase is True
+        assert compiled._omlx_thinking_phase_optional is True
+
+        matcher = xgr.GrammarMatcher(compiled)
+        self._accept(matcher, [" to"])
+        assert self._allowed(matcher, "=self")
+        assert self._allowed(matcher, "=user")
+        self._accept(matcher, ["=user", "<|message|>", "\n", *self._JSON, "<|eot|>"])
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_json_schema_keeps_whitespace_bound(self):
+        compiler = MagicMock()
+        fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+
+        _compile_with_structural_tag(compiler, fmt, "muse_glimmer", {})
+
+        tag = compiler.compile_structural_tag.call_args[0][0]
+        direct_answers = [
+            block["content"]
+            for block in tag["format"]["elements"]
+            if block["type"] == "tag"
+        ]
+        assert len(direct_answers) == 2
+        for answer in direct_answers:
+            assert answer["type"] == "sequence"
+            assert answer["elements"][0] == {
+                "type": "regex",
+                "pattern": r"[ \t\r\n]{0,32}",
+            }
+            assert answer["elements"][1]["max_whitespace_cnt"] == 32
+        assert "max_whitespace_cnt" not in fmt
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "request_kwargs",
+        [
+            {"response_format": {"type": "json_object"}},
+            {"structured_outputs": {"json": _SCHEMA["json_schema"]}},
+        ],
+    )
+    @pytest.mark.parametrize("effort", [None, "none", "low"])
+    def test_request_dispatch_covers_json_object_and_structured_outputs(
+        self, request_kwargs, effort
+    ):
+        # Exercises full _compile_grammar_for_request dispatch for both
+        # OpenAI json_object (empty schema) and oMLX structured_outputs.
+        stops = [
+            self._VOCAB.index("<|eot|>"),
+            self._VOCAB.index("<|end_of_text|>"),
+        ]
+        compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(self._VOCAB, stop_token_ids=stops)
+        )
+        engine = SimpleNamespace(
+            model_type="muse_glimmer", grammar_compiler=compiler
+        )
+        parser = _grammar_reasoning_parser(engine, None)
+        compiled = _compile_grammar_for_request(
+            engine,
+            chat_template_kwargs=merge_reasoning_effort_chat_template_kwargs(
+                None, effort
+            ),
+            reasoning_parser=parser,
+            **request_kwargs,
+        )
+
+        # Reasoning channel followed by constrained user answer.
+        matcher = xgr.GrammarMatcher(compiled)
+        self._accept(
+            matcher,
+            [
+                " to",
+                "=self",
+                "<|message|>",
+                "Ok",
+                "<|eom|>",
+                "<|start|>",
+                "assistant",
+                " to",
+                "=user",
+                "<|message|>",
+            ],
+        )
+        # Non-JSON prose must be masked once inside the to=user answer slot.
+        assert not self._allowed(matcher, "Ok")
+        self._accept(matcher, [*self._JSON, "<|eot|>"])
+        assert matcher.is_terminated()
+
+        # Direct user-channel answer without reasoning stays legal too.
+        matcher = xgr.GrammarMatcher(compiled)
+        self._accept(matcher, [" to", "=user", "<|message|>"])
+        assert not self._allowed(matcher, "Ok")
+        self._accept(matcher, [*self._JSON, "<|eot|>"])
+        assert matcher.is_terminated()
+
 
 class TestCompileBareGrammar:
     """Tests for _compile_bare_grammar."""
@@ -491,6 +830,23 @@ class TestCompileBareGrammar:
         result = self._call(compiler, {"type": "grammar", "grammar": ebnf})
         assert result == "compiled_ebnf"
         compiler.compile_grammar.assert_called_once_with(ebnf)
+
+    @requires_xgrammar
+    def test_json_schema_pattern_repeat_over_128(self):
+        vocab = [chr(i) for i in range(32, 127)] + ["</s>"]
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab))
+        schema = {
+            "type": "object",
+            "properties": {"z": {"type": "string", "pattern": "^[^#]{0,240}$"}},
+            "required": ["z"],
+        }
+        compiled = self._call(compiler, {"type": "json_schema", "json_schema": schema})
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string('{"z":"' + "a" * 240)
+        assert not matcher.accept_string("a")
+        assert matcher.accept_string('"}')
+        assert matcher.is_completed()
 
 
 # =========================================================================
@@ -554,6 +910,38 @@ class TestCompileGrammarForRequest:
             ),
             max_whitespace_cnt=32,
         )
+
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        ("pattern", "accepted", "rejected"),
+        [
+            (r"\S", "two words", "  "),
+            ("^A", "A title", "No A"),
+            ("^a|b$", "xb", "xa"),
+            ("(?i)foo", "a FOO b", "bar"),
+            ("(^foo|bar)$", "foo", "xfoo"),
+        ],
+    )
+    def test_json_schema_pattern_matches_anywhere(self, pattern, accepted, rejected):
+        vocab = [chr(i) for i in range(32, 127)] + ["</s>"]
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab))
+        schema = {
+            "type": "object",
+            "properties": {"default": {"type": "string", "pattern": pattern}},
+            "patternProperties": {"^x-": {"type": "integer"}},
+            "required": ["default"],
+            "additionalProperties": False,
+        }
+        compiled = self._call(
+            _make_engine(grammar_compiler=compiler),
+            response_format={"type": "json_schema", "json_schema": {"schema": schema}},
+        )
+
+        def accepts(value):
+            return xgr.GrammarMatcher(compiled).accept_string(json.dumps(value))
+
+        assert accepts({"default": accepted, "x-id": 1})
+        assert not accepts({"default": rejected})
 
     def test_bare_regex(self):
         compiler = MagicMock()
@@ -741,6 +1129,420 @@ class TestCompileGrammarForRequest:
         assert self._call(engine, response_format=self._strict_rf(True)) is None
 
 
+_TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"enum": ["yes", "no"]}},
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+_TOOLS = [{"type": "function", "function": {"name": "check"}}]
+_TOOL_FINAL = '{"answer":"yes"}'
+_TOOL_CALL = (
+    "<tool_call>\n<function=check>\n<parameter=second>\n1\n</parameter>\n"
+    "<parameter=first>\nhello\n</parameter>\n</function>\n</tool_call>"
+)
+_TOOL_VOCAB = [bytes([i]) for i in range(256)] + [b"</s>"]
+
+
+@pytest.fixture(scope="module")
+def tool_compiler():
+    return xgr.GrammarCompiler(
+        xgr.TokenizerInfo(_TOOL_VOCAB, stop_token_ids=[256]), max_threads=1
+    )
+
+
+@requires_xgrammar
+class TestToolCallAlternative:
+    @staticmethod
+    def _compile(compiler, parser="qwen3_coder", **kwargs):
+        module = importlib.import_module(f"mlx_lm.tool_parsers.{parser}")
+        tokenizer = SimpleNamespace(
+            tool_call_start=module.tool_call_start,
+            tool_call_end=module.tool_call_end,
+        )
+        kwargs.setdefault("structured_outputs", {"json": _TOOL_SCHEMA})
+        return _compile_grammar_for_request(
+            _make_engine(grammar_compiler=compiler, tokenizer=tokenizer),
+            tools=_TOOLS,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _accepts(grammar, text):
+        matcher = xgr.GrammarMatcher(grammar)
+        return matcher.accept_string(text) and matcher.accept_token(256)
+
+    @pytest.mark.parametrize(
+        "parser,payload",
+        [
+            (
+                "json_tools",
+                '<tool_call>{"name":"check","arguments":'
+                '{"second":1,"first":"a </tool_call> b"}}</tool_call>',
+            ),
+            ("mistral", '[TOOL_CALLS]check[ARGS]{"second":1,"first":"hello"}'),
+        ],
+    )
+    def test_tool_arguments_do_not_change_final_schema(
+        self, tool_compiler, parser, payload
+    ):
+        grammar = self._compile(tool_compiler, parser)
+        for valid in (payload, "\n\n" + payload, _TOOL_FINAL, "\n\n" + _TOOL_FINAL):
+            assert self._accepts(grammar, valid)
+        for invalid in (
+            '{"answer":"invalid"}',
+            "{}",
+            "plain text",
+            "\n\n",
+            " " * 33 + _TOOL_FINAL,
+        ):
+            assert not self._accepts(grammar, invalid)
+
+    def test_json_object_final_answer_stays_object_or_array(self, tool_compiler):
+        grammar = self._compile(
+            tool_compiler,
+            structured_outputs=None,
+            response_format={"type": "json_object"},
+        )
+        for valid in ('{"a":1}', "[1]", _TOOL_CALL):
+            assert self._accepts(grammar, valid)
+        for invalid in ("123", '"abc"'):
+            assert not self._accepts(grammar, invalid)
+
+    def test_reasoning_json_object_stays_object_or_array(self, tool_compiler):
+        grammar = _compile_grammar_for_request(
+            _make_engine(grammar_compiler=tool_compiler),
+            response_format={"type": "json_object"},
+            reasoning_parser="qwen_3_5",
+        )
+        for valid in ('{"a":1}', "[1]"):
+            assert self._accepts(grammar, "Checked.</think>\n\n" + valid)
+        for invalid in ("123", '"abc"'):
+            assert not self._accepts(grammar, "Checked.</think>\n\n" + invalid)
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_reasoning_keeps_tools_and_final_json(self, tool_compiler, thinking):
+        grammar = self._compile(
+            tool_compiler,
+            reasoning_parser="qwen_3_5",
+            chat_template_kwargs={"enable_thinking": thinking},
+        )
+        prefix = "Checked.</think>\n\n" if thinking else ""
+        assert self._accepts(grammar, prefix + _TOOL_CALL * 2)
+        assert self._accepts(grammar, prefix + _TOOL_FINAL)
+
+    def test_missing_markers_preserve_enforcement(self, tool_compiler):
+        grammar = _compile_grammar_for_request(
+            _make_engine(grammar_compiler=tool_compiler, tokenizer=SimpleNamespace()),
+            tools=_TOOLS,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"schema": _TOOL_SCHEMA},
+            },
+        )
+        assert self._accepts(grammar, _TOOL_FINAL)
+        assert not self._accepts(grammar, '{"answer":"invalid"}')
+
+    @pytest.mark.parametrize(
+        "parser,begin,end,answer",
+        [
+            (
+                "inkling2",
+                "<|message_model|>",
+                "<|end_message|>",
+                "<|message_model|><|content_text|>",
+            ),
+            (
+                "harmony",
+                "<|channel|>commentary to=",
+                "<|call|>",
+                "<|channel|>final<|message|>",
+            ),
+            (
+                "muse_glimmer",
+                "<atem:invoke ",
+                "</atem:invoke>",
+                " to=user<|message|>",
+            ),
+        ],
+    )
+    def test_separate_tool_messages_keep_answer_grammar(
+        self, tool_compiler, parser, begin, end, answer
+    ):
+        tokenizer = SimpleNamespace(tool_call_start=begin, tool_call_end=end)
+        grammar = _compile_grammar_for_request(
+            _make_engine(grammar_compiler=tool_compiler, tokenizer=tokenizer),
+            tools=_TOOLS,
+            structured_outputs={"json": _TOOL_SCHEMA},
+            reasoning_parser=parser,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        matcher = xgr.GrammarMatcher(grammar)
+        assert matcher.accept_string(answer)
+        assert not matcher.accept_string(begin)
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_inkling2_declared_calls_replace_the_answer(self, tool_compiler, thinking):
+        _READ = {"type": "function", "function": {"name": "read"}}
+
+        def accepts(text, tools=[*_TOOLS, _READ]):
+            grammar = _compile_grammar_for_request(
+                _make_engine(grammar_compiler=tool_compiler),
+                structured_outputs={"json": _TOOL_SCHEMA},
+                tools=tools,
+                reasoning_parser="inkling2",
+                chat_template_kwargs={"enable_thinking": thinking},
+            )
+            thought = "<|message_model|><|content_thinking|>Ok<|end_message|>"
+            return self._accepts(grammar, thought * thinking + text)
+
+        def call(name, payload):
+            return (
+                f"<|message_model|>{name}<|content_invoke_tool_json|>"
+                f"{payload}<|end_message|>"
+            )
+
+        valid = call("check", '{"name":"check","args":{"text":"<|message_model|>"}}')
+        answer = f"<|message_model|><|content_text|>{_TOOL_FINAL}<|end_message|>"
+        free_text = "<|message_model|><|content_text|>Checking.<|end_message|>"
+        assert accepts(answer) and accepts(valid) and accepts(valid * 2)
+        assert accepts(valid + free_text)
+        assert accepts(call("read", "{}"))
+        assert not accepts(free_text)
+        assert not accepts(valid, tools=None)
+        assert not accepts(call("other", '{"name":"other","args":{}}'))
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_muse_glimmer_declared_calls_replace_the_answer(
+        self, tool_compiler, thinking
+    ):
+        def accepts(text, tools=_TOOLS):
+            grammar = _compile_grammar_for_request(
+                _make_engine(grammar_compiler=tool_compiler),
+                structured_outputs={"json": _TOOL_SCHEMA},
+                tools=tools,
+                reasoning_parser="muse_glimmer",
+            )
+            thought = " to=self<|message|>Ok<|eom|><|start|>assistant"
+            return self._accepts(grammar, thought * thinking + text)
+
+        def call(name):
+            return (
+                f" to={name}<|message|><atem:function_calls>\n"
+                f'<atem:invoke name="{name}">\n</atem:invoke>\n'
+                "</atem:function_calls>"
+            )
+
+        assert accepts(call("check"))
+        assert accepts(f"{call('check')}<|eom|><|start|>assistant{call('check')}")
+        note = " to=commentary<|message|>Checking.<|eom|><|start|>assistant"
+        assert accepts(note + call("check"))
+        assert not accepts(f"{note} to=user<|message|>{_TOOL_FINAL}")
+        assert accepts(f" to=user<|message|>{_TOOL_FINAL}")
+        assert not accepts(" to=user<|message|>Checking.")
+        assert not accepts(call("check"), tools=None)
+        assert not accepts(call("other"))
+
+    def test_schemaless_json_schema_adds_no_instruction(self):
+        rf = {"type": "json_schema"}
+        assert _json_instruction_for_request(None, None, response_format=rf) is None
+
+
+def _grammar_request_engine(
+    monkeypatch, compiler, model_type, apply_chat_template, **tokenizer_attrs
+):
+    parser = importlib.import_module("mlx_lm.tool_parsers.qwen3_coder")
+    engine = BatchedEngine(model_name="test-model")
+    engine._loaded = True
+    engine._model = SimpleNamespace(config=SimpleNamespace(model_type=model_type))
+    engine._tokenizer = SimpleNamespace(
+        tool_call_start=parser.tool_call_start,
+        tool_call_end=parser.tool_call_end,
+        **tokenizer_attrs,
+    )
+    engine._preprocess_messages = lambda messages: messages
+    engine._apply_chat_template = apply_chat_template
+    engine.start = AsyncMock()
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text=_TOOL_FINAL))
+    monkeypatch.setattr(
+        BatchedEngine, "grammar_compiler", property(lambda _self: compiler)
+    )
+    state = srv.ServerState()
+    state.engine_pool = MagicMock()
+    state.engine_pool.get_entry.return_value = None
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    return engine
+
+
+@requires_xgrammar
+@pytest.mark.parametrize("partial", [False, True])
+def test_qwen4_exp_request_grammar_follows_thinking(
+    monkeypatch, tool_compiler, partial
+):
+    engine = _grammar_request_engine(
+        monkeypatch,
+        tool_compiler,
+        "qwen4_exp",
+        MagicMock(return_value="prompt"),
+        encode=lambda *args, **kwargs: [11],
+    )
+    prefill = {"role": "assistant", "content": "Answer:", "partial": True}
+    body = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Hi"}] + [prefill] * partial,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": _TOOL_SCHEMA},
+        },
+        "tools": _TOOLS,
+    }
+
+    response = TestClient(srv.app).post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200, response.text
+    grammar = engine.chat.call_args.kwargs["compiled_grammar"]
+    prefix = "" if partial else "Check.</think>\n\n"
+    for answer in (_TOOL_FINAL, _TOOL_CALL):
+        matcher = xgr.GrammarMatcher(grammar)
+        assert matcher.accept_string(prefix + answer)
+        assert matcher.accept_token(256)
+        assert matcher.is_terminated()
+    assert not xgr.GrammarMatcher(grammar).accept_string(prefix + '{"answer":"maybe"}')
+
+
+_THOUGHT = "Check.</think>\n\n"
+_THINK_OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+_CHECK_CALL = {"name": "check", "arguments": "{}"}
+_TOOL_TURN = {
+    "messages": [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": _CHECK_CALL}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ],
+    "input": [
+        {"role": "user", "content": "Hi"},
+        {"type": "function_call", "call_id": "c1", **_CHECK_CALL},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+    ],
+}
+
+
+@requires_xgrammar
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize(
+    "model_type,opener,extra,accepted,rejected,budget",
+    [
+        (
+            "qwen3_5",
+            "<think>\n",
+            {},
+            [_THOUGHT + _TOOL_FINAL, _THOUGHT + _TOOL_CALL],
+            [_TOOL_FINAL],
+            50,
+        ),
+        (
+            "gemma4",
+            "<|think|>",
+            {},
+            ["<|channel>thought\nCheck.<channel|>" + _TOOL_FINAL, _TOOL_FINAL],
+            ["Check.<channel|>" + _TOOL_FINAL],
+            50,
+        ),
+        (
+            "minimax_m3_vl",
+            "<mm:think>",
+            {},
+            ["Check.</mm:think>" + _TOOL_FINAL],
+            [_TOOL_FINAL],
+            50,
+        ),
+        ("qwen3", "", {}, [_TOOL_FINAL], ["<think>"], None),
+        ("qwen3_5", "<think>\n", _THINK_OFF, [_TOOL_FINAL], [_THOUGHT], None),
+        ("deepseek_v3", "<think>\n", _TOOL_TURN, [_TOOL_FINAL], [_THOUGHT], None),
+        (
+            "hy_v4_flash",
+            "<think:opensource>",
+            {},
+            [
+                "Check.</think:opensource>" + _TOOL_FINAL,
+                "Check.</think:opensource>" + _TOOL_CALL,
+            ],
+            [_TOOL_FINAL, "<think:opensource>Check.</think:opensource>" + _TOOL_FINAL],
+            50,
+        ),
+    ],
+)
+def test_template_thinking_state_selects_request_grammar(
+    monkeypatch,
+    tool_compiler,
+    path,
+    model_type,
+    opener,
+    extra,
+    accepted,
+    rejected,
+    budget,
+):
+    def apply_chat_template(messages, tools=None, chat_template_kwargs=None, **_):
+        if (chat_template_kwargs or {}).get("enable_thinking") is False:
+            return "<think>\n\n</think>\n\n"
+        return "" if messages[-1]["role"] == "tool" else opener
+
+    engine = _grammar_request_engine(
+        monkeypatch,
+        tool_compiler,
+        model_type,
+        apply_chat_template,
+        encode=lambda text, **kwargs: [
+            {"<think>": 300, "</think>": 301, "<think:opensource>": 300}.get(part, 1)
+            for part in re.findall(r"</?think>|<think:opensource>|.", text, re.DOTALL)
+        ],
+        chat_template="{% if role == 'tool' %}{{ tool_calls }}{% endif %}",
+        think_start_id=300,
+        think_end_id=301,
+    )
+    schema = {"name": "answer", "schema": _TOOL_SCHEMA}
+    if path == "/v1/responses":
+        body = {
+            "input": "Hi",
+            "text": {"format": {"type": "json_schema", **schema}},
+            "tools": [{"type": "function", "name": "check"}],
+            "max_output_tokens": 100,
+        }
+    else:
+        body = {
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {"type": "json_schema", "json_schema": schema},
+            "tools": _TOOLS,
+            "max_tokens": 100,
+        }
+
+    response = TestClient(srv.app).post(
+        path, json={"model": "test-model", **body, **extra}
+    )
+
+    assert response.status_code == 200, response.text
+    grammar = engine.chat.call_args.kwargs["compiled_grammar"]
+    for text in accepted:
+        matcher = xgr.GrammarMatcher(grammar)
+        assert matcher.accept_string(text) and matcher.accept_token(256), text
+    for text in rejected:
+        matcher = xgr.GrammarMatcher(grammar)
+        assert not (matcher.accept_string(text) and matcher.accept_token(256)), text
+    assert engine.chat.call_args.kwargs.get("thinking_budget") == budget
+
+
 class TestResponseFormatRequestsStrict:
     """Tests for _response_format_requests_strict."""
 
@@ -884,9 +1686,31 @@ class TestCreateGrammarCompiler:
         xgr = pytest.importorskip("xgrammar")
         info = xgr.TokenizerInfo([f"<tok_{i}>" for i in range(8)])
         with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-            compiler = create_grammar_compiler(object(), SimpleNamespace())
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={_STOP_TOKEN_ID}
+            )
 
         assert compiler.cache_limit_bytes == GRAMMAR_CACHE_LIMIT_BYTES
+
+    def test_completed_grammar_allows_every_stop_token(self):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(8)]
+        vocab[5] = "ok"
+
+        def from_huggingface(tokenizer, **kwargs):
+            return xgr.TokenizerInfo(vocab, stop_token_ids=kwargs["stop_token_ids"])
+
+        with patch.object(xgr.TokenizerInfo, "from_huggingface", from_huggingface):
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={2, 3}
+            )
+        proc = GrammarConstraintProcessor(
+            compiler.compile_grammar('root ::= "ok"'), len(vocab)
+        )
+
+        proc.accept_token(5)
+        logits = proc(mx.array([]), mx.zeros((1, len(vocab))))
+        assert logits[0, 2:4].tolist() == [0, 0]
 
 
 # =========================================================================
@@ -926,6 +1750,60 @@ class TestGrammarConstraintProcessor:
         result_np = np.array(result).flatten()
         assert result_np.shape[0] >= vocab_size
         assert np.any(result_np[:vocab_size] == -np.inf), "Should mask some tokens"
+
+    def test_verify_rows_follow_the_prefix_they_are_called_with(self, compiler):
+        comp, vocab_size = compiler
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" (":" "}" | "," "\\"")'), vocab_size
+        )
+        logits = mx.zeros((vocab_size,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[:vocab_size]
+            return {chr(i) for i in range(vocab_size) if row[i] != -np.inf}
+
+        assert allowed([7]) == {"{"}
+        assert allowed([7, ord("{")]) == {":", ","}
+        assert allowed([7, ord("{"), ord(":")]) == {"}"}
+        assert allowed([7, ord("{"), ord(",")]) == {'"'}
+
+    def test_speculative_stop_token_is_rolled_back(self):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(256)]
+        vocab[2] = "</s>"
+        vocab[ord("{")] = "{"
+        vocab[ord("}")] = "}"
+        vocab[ord(",")] = ","
+        comp = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(vocab, xgr.VocabType.RAW, stop_token_ids=[2])
+        )
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" ("}" | "," "}")'), len(vocab)
+        )
+        logits = mx.zeros((len(vocab),))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[: len(vocab)]
+            return {i for i in range(len(vocab)) if row[i] != -np.inf}
+
+        allowed([7])
+        assert allowed([7, ord("{")]) == {ord("}"), ord(",")}
+        assert allowed([7, ord("{"), ord("}")]) == {2}
+        allowed([7, ord("{"), ord("}"), 2])
+        assert proc._terminated
+        assert allowed([7, ord("{"), ord(",")]) == {ord("}")}
+        assert not proc._terminated
+
+    def test_stop_token_text_does_not_complete_grammar(self, compiler):
+        comp, vocab_size = compiler
+        proc = GrammarConstraintProcessor(comp.compile_regex(".+"), vocab_size)
+
+        logits = proc(mx.array([]), mx.zeros((1, vocab_size)))
+        assert logits[0, _STOP_TOKEN_ID].item() == -mx.inf
+
+        proc.accept_token(ord("{"))
+        logits = proc(mx.array([]), mx.zeros((1, vocab_size)))
+        assert logits[0, _STOP_TOKEN_ID].item() == 0
 
     def test_passthrough_after_termination(self, compiler):
         """After grammar terminates, logits should pass through unmodified."""
@@ -1110,12 +1988,32 @@ _BUDGET_VOCAB = [bytes([i]) for i in range(256)] + [
     b"<ifm|arg_key>",
     b"<mm:think>",
     b"</mm:think>",
+    b"<|message_model|>",
+    b"<|content_thinking|>",
+    b"<|content_text|>",
+    b"<|end_message|>",
+    b"[THINK]",
+    b"[/THINK]",
+    b"<|start|>",
+    b"<|message|>",
+    b"<|eom|>",
+    b"</think:opensource>",
 ]
 _THINK_END, _THINK_START, _BUDGET_STOP = 256, 257, 258
+_M5_THINK_START, _M5_THINK_END = 271, 272
+_HY4_THINK_END = 276
 _MM_THINK_START, _MM_THINK_END = 265, 266
+_INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
+_MUSE_START_TOK, _MUSE_MESSAGE_TOK, _MUSE_EOM_TOK = 273, 274, 275
 
 
-def _budget_processors(compiled, think_end=_THINK_END, think_start=_THINK_START):
+def _budget_processors(
+    compiled,
+    think_end=_THINK_END,
+    think_start=_THINK_START,
+    trailing=None,
+    budget=1,
+):
     scheduler = MagicMock(spec=Scheduler)
     scheduler._xtc_special_tokens = set()
     scheduler._model_suppress_tokens = set()
@@ -1123,20 +2021,22 @@ def _budget_processors(compiled, think_end=_THINK_END, think_start=_THINK_START)
     scheduler._get_think_token_id.return_value = _THINK_START
     scheduler._resolve_think_end_token_ids.return_value = [think_end]
     scheduler._resolve_think_close_pattern.return_value = (None, None)
-    scheduler._resolve_output_parser_thinking_trailing_ids.return_value = None
+    scheduler._resolve_output_parser_thinking_trailing_ids.return_value = trailing
     scheduler._get_output_parser_thinking_end_text.return_value = (
         _BUDGET_VOCAB[think_end].decode()
     )
-    scheduler._get_output_parser_thinking_start_text.return_value = (
-        _BUDGET_VOCAB[think_start].decode()
+    start_ids = [think_start] if isinstance(think_start, int) else list(think_start)
+    scheduler._get_output_parser_thinking_start_text.return_value = b"".join(
+        _BUDGET_VOCAB[token] for token in start_ids
+    ).decode()
+    scheduler._encode_thinking_marker.side_effect = lambda text: (
+        start_ids if isinstance(think_start, list) else [_BUDGET_VOCAB.index(text.encode())]
     )
-    scheduler._encode_thinking_marker.side_effect = (
-        lambda text: [_BUDGET_VOCAB.index(text.encode())]
+    scheduler.tokenizer = MagicMock()
+    scheduler.tokenizer.convert_ids_to_tokens.side_effect = _BUDGET_VOCAB.__getitem__
+    params = SamplingParams(
+        temperature=0, thinking_budget=budget, compiled_grammar=compiled
     )
-    scheduler._thinking_budget_token_to_piece.side_effect = (
-        lambda token: _BUDGET_VOCAB[token]
-    )
-    params = SamplingParams(temperature=0, thinking_budget=1, compiled_grammar=compiled)
     request = Request(request_id="grammar-budget", prompt="test", sampling_params=params)
     request.needs_think_prefix = True
     request.think_end_token_id = think_end
@@ -1174,6 +2074,137 @@ class TestGrammarThinkingBudget:
                 _BUDGET_VOCAB, xgr.VocabType.RAW, stop_token_ids=[_BUDGET_STOP]
             )
         )
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {},
+            {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"],
+                "additionalProperties": False,
+            },
+        ],
+    )
+    @pytest.mark.parametrize(
+        "kwargs, reasoning",
+        [
+            ({}, "Check."),
+            ({"reasoning_effort": "high"}, ""),
+            ({"enable_thinking": False}, None),
+            ({"reasoning_effort": "off"}, None),
+            ({"enable_thinking": False, "reasoning_effort": "high"}, "Check."),
+            ({"reasoning_effort": "none"}, None),
+        ],
+    )
+    def test_qwen4_answer_starts_without_padding(self, compiler, schema, kwargs, reasoning):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        response_format = (
+            {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+            if schema
+            else {"type": "json_object"}
+        )
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format=response_format,
+            chat_template_kwargs=kwargs,
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        if reasoning is not None:
+            assert matcher.accept_string(reasoning)
+            assert matcher.accept_token(_THINK_END)
+        assert matcher.accept_string('{"n":')
+        assert not matcher.accept_string("not JSON")
+        if schema:
+            assert not matcher.accept_string('"wrong type"')
+        assert matcher.accept_string("791}")
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+        assert getattr(compiled, "_omlx_has_thinking_phase", False) is (
+            reasoning is not None
+        )
+        assert not getattr(compiled, "_omlx_thinking_phase_optional", False)
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert not matcher.accept_token(_THINK_START)
+        if reasoning is not None:
+            assert matcher.accept_token(_THINK_END)
+        assert matcher.accept_string('\n\n{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+    @pytest.mark.parametrize("effort", [None, "none"])
+    def test_mistral5_reasoning_precedes_the_answer(self, compiler, effort):
+        engine = SimpleNamespace(model_type="mistral_large5", grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format={"type": "json_object"},
+            chat_template_kwargs=merge_reasoning_effort_chat_template_kwargs(
+                None, effort
+            ),
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_token(_M5_THINK_START)
+        assert not matcher.accept_token(_M5_THINK_START)
+        assert matcher.accept_string("Check.")
+        assert matcher.accept_token(_M5_THINK_END)
+        assert matcher.accept_string('{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string('{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+    @pytest.mark.parametrize(
+        "expected",
+        [[*b"abc"], [_M5_THINK_START, _M5_THINK_END, *b"abc"]],
+    )
+    def test_mistral5_budget_waits_for_the_opener(self, compiler, expected):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "mistral_large5", {}
+        )
+        _sample_through(
+            _budget_processors(
+                compiled, think_end=_M5_THINK_END, think_start=_M5_THINK_START
+            ),
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _M5_THINK_END else token,
+        )
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_qwen4_budget_close_needs_no_padding(self, compiler, thinking):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            structured_outputs={"regex": "abc"},
+            chat_template_kwargs={"enable_thinking": thinking},
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        prefix = [_THINK_END] if thinking else []
+        _sample_through(
+            _budget_processors(compiled),
+            [*prefix, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _THINK_END else token,
+        )
+
+    def test_hy4_budget_close_starts_json_container(self, compiler):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "json_schema", "json_schema": {}}, "hy_v4", {}
+        )
+        _sample_through(
+            _budget_processors(compiled, think_end=_HY4_THINK_END),
+            [_HY4_THINK_END, *b'{"ok":true}', _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _HY4_THINK_END else token,
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_token(_HY4_THINK_END)
+        assert not matcher.accept_string("42")
 
     @pytest.mark.parametrize(
         "fmt, expected",
@@ -1255,6 +2286,75 @@ class TestGrammarThinkingBudget:
             ),
             [*expected, _BUDGET_STOP],
             preferred=lambda token: ord("x") if token == _MM_THINK_END else token,
+        )
+
+    @pytest.mark.parametrize(
+        "expected",
+        [
+            [_INK_MODEL, _INK_TEXT, *b"abc", _INK_END],
+            [
+                _INK_MODEL, _INK_THINKING, _INK_END,
+                _INK_MODEL, _INK_TEXT, *b"abc", _INK_END,
+            ],
+        ],
+    )
+    def test_inkling2_budget_close_opens_the_text_block(self, compiler, expected):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "inkling2", {}
+        )
+        first_end = iter([True] if _INK_THINKING in expected else [])
+        _sample_through(
+            _budget_processors(
+                compiled,
+                think_end=_INK_END,
+                think_start=_INK_THINKING,
+                trailing=[_INK_MODEL, _INK_TEXT],
+            ),
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: (
+                ord("x") if token == _INK_END and next(first_end, False) else token
+            ),
+        )
+
+    @pytest.mark.parametrize("budget", [0, 1])
+    @pytest.mark.parametrize(
+        "expected",
+        [
+            [*b" to=user", _MUSE_MESSAGE_TOK, *b"abc"],
+            [
+                *b" to=self",
+                _MUSE_MESSAGE_TOK,
+                _MUSE_EOM_TOK,
+                _MUSE_START_TOK,
+                *b"assistant to=user",
+                _MUSE_MESSAGE_TOK,
+                *b"abc",
+            ],
+        ],
+    )
+    def test_muse_glimmer_budget_waits_for_reasoning_channel(
+        self, compiler, budget, expected
+    ):
+        # Mirrors output_parser.py (#6830): thinking_start_text="=self<|message|>"
+        # with optional_thinking=True counts only after the reasoning channel opens,
+        # so direct to=user answers are untouched and to=self closes cleanly.
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            "muse_glimmer",
+            {},
+        )
+        trailing = [_MUSE_START_TOK, *b"assistant to=user", _MUSE_MESSAGE_TOK]
+        _sample_through(
+            _budget_processors(
+                compiled,
+                think_end=_MUSE_EOM_TOK,
+                think_start=[*b"=self", _MUSE_MESSAGE_TOK],
+                trailing=trailing,
+                budget=budget,
+            ),
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _MUSE_EOM_TOK else token,
         )
 
     @pytest.mark.parametrize(

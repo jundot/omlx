@@ -105,7 +105,7 @@ struct ModelCardSheet: View {
     let onDownload: (String, [String]?) -> Void
 
     @State private var state: LoadState = .idle
-    /// Files picked in the Files tab, beside the required ones.
+    /// Files picked in the Files tab, beside the locked ones.
     @State private var selected: Set<String> = []
     /// Currently selected tab in the sheet. Reset to `.card` whenever
     /// the target changes (different repo opened) so we never inherit
@@ -309,16 +309,16 @@ struct ModelCardSheet: View {
         .foregroundStyle(theme.textSecondary)
     }
 
-    // MARK: LoRA warning (gap #4)
+    // MARK: LoRA adapter note
 
     private var loraBanner: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Image(systemName: "info.circle.fill")
                 .font(.system(size: 12))
-                .foregroundStyle(theme.warningText)
-            Text(String(localized: "downloads.card.lora_warning",
-                        defaultValue: "This is a LoRA adapter. It needs a compatible base model to run — downloading on its own won't load in oMLX.",
-                        comment: "Warning banner shown in the model card sheet when the repo is an adapter rather than a full model"))
+                .foregroundStyle(theme.textSecondary)
+            Text(String(localized: "downloads.card.lora_info",
+                        defaultValue: "This is a LoRA adapter. After it downloads, choose it in a base model's Advanced Settings.",
+                        comment: "Note in the model card sheet when the repo is a LoRA adapter rather than a full model"))
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.text)
                 .fixedSize(horizontal: false, vertical: true)
@@ -326,10 +326,10 @@ struct ModelCardSheet: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(theme.warningBg)
+        .background(theme.groupBg)
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(theme.warningText.opacity(0.25), lineWidth: 0.5)
+                .strokeBorder(theme.textSecondary.opacity(0.25), lineWidth: 0.5)
         )
         .padding(.horizontal, 20)
         .padding(.bottom, 10)
@@ -451,7 +451,7 @@ struct ModelCardSheet: View {
 
     private var checkpointFilesHint: String {
         String(localized: "downloads.card.files.hint.checkpoint",
-               defaultValue: "Files the model needs stay checked. Uncheck the extras you do not want.",
+               defaultValue: "Files the model needs are checked. Uncheck the extras you do not want.",
                comment: "Hint above the Files tab of a safetensors repo")
     }
 
@@ -464,11 +464,15 @@ struct ModelCardSheet: View {
     // MARK: File selection
 
     private func isLocked(_ file: ModelCardFile) -> Bool {
-        file.required == true || file.local == true
+        file.local == true || (file.required == true && file.kind != "weights")
     }
 
     private func isSelected(_ file: ModelCardFile) -> Bool {
-        file.local != true && (file.required == true || selected.contains(file.name))
+        file.local != true && (isLocked(file) || selected.contains(file.name))
+    }
+
+    private func skipsRequired(_ dto: ModelCardDTO) -> Bool {
+        (dto.files ?? []).contains { $0.required == true && $0.local != true && !isSelected($0) }
     }
 
     /// A split GGUF's parts toggle together; a GGUF brings its projector.
@@ -549,6 +553,16 @@ struct ModelCardSheet: View {
 
     @ViewBuilder
     private func footer(dto: ModelCardDTO) -> some View {
+        if skipsRequired(dto) {
+            Text(String(localized: "downloads.card.files.weights_unchecked",
+                        defaultValue: "You unchecked a weight file. The model may not work without it. Only uncheck files you know it does not need.",
+                        comment: "Warning above the model card sheet's buttons when a weight file in the Files tab is unchecked"))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                .foregroundStyle(theme.warningText)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+        }
         Divider().overlay(theme.groupBorder)
         HStack(spacing: 10) {
             if let url = target.source.upstreamURL(repoId: target.repoId) {
@@ -567,10 +581,7 @@ struct ModelCardSheet: View {
                 .buttonStyle(.plain)
             }
             Spacer()
-            if dto.isAdapter != true {
-                // Adapters can't be downloaded as a runnable model;
-                // hide the action entirely so the user doesn't kick
-                // off a download that won't load.
+            Group {
                 if let reason = dto.unsupportedReason, !reason.isEmpty {
                     Text(reason)
                         .font(.omlxText(DesignTokens.FontSize.subheadline))
@@ -602,7 +613,7 @@ struct ModelCardSheet: View {
     private func hfDownloadButtons(dto: ModelCardDTO) -> some View {
         let picked = selectedFiles(dto)
         let pickedSize = picked.reduce(Int64(0)) { $0 + $1.size }
-        let update = Set(dto.updateFiles ?? [])
+        let update = Set(dto.updateFiles ?? []).intersection(picked.map(\.name))
         let updateSize = (dto.files ?? [])
             .filter { update.contains($0.name) }
             .reduce(Int64(0)) { $0 + $1.size }

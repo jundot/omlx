@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Storage-only block deltas for DeepSeek V4.1's packed cumulative state."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 try:
     import mlx.core as mx
 except ImportError:
@@ -13,7 +16,8 @@ CACHE_CLASS = "DeepseekV41Cache"
 def _ratio(meta):
     if tuple(meta) == ("deepseek_v41", "2"):
         return None  # Legacy full snapshots remain readable without compaction.
-    if tuple(meta[:2]) not in _SLOTS or len(meta) != 3:
+    key = tuple(meta[:2])
+    if key not in _SLOTS or len(meta) != (4 if key == _REPLAY else 3):
         raise ValueError("Unknown V4.1 cache metadata")
     ratio = int(meta[2])
     if ratio < 0:
@@ -22,7 +26,8 @@ def _ratio(meta):
 
 
 # Cache slots per format version; version 4 adds the decoder replay input.
-_SLOTS = {("deepseek_v41", "3"): 7, ("deepseek_v41", "4"): 11}
+_REPLAY = ("deepseek_v41", "5")
+_SLOTS = {("deepseek_v41", "3"): 7, ("deepseek_v41", "4"): 11, _REPLAY: 7}
 
 
 def is_delta(state):
@@ -78,13 +83,53 @@ def compact_snapshot(extracted, token_count, block_size):
     start = ((token_count - 1) // block_size) * block_size
     for layer in extracted:
         if layer.get("class_name") == CACHE_CLASS:
+            first, last, step = layer.get("replay_span", (0, 0, 0))
+            if (
+                last == token_count
+                and first <= start
+                and token_count % block_size == 0
+                and block_size % step == 0
+                and len(layer["state"]) == 11
+            ):
+                layer["state"] = layer["state"][:7]
+                layer["meta_state"] = (*_REPLAY, layer["meta_state"][2], str(step))
             layer["state"] = compact_state(
                 layer["state"], layer.get("meta_state", ()), start, token_count
             )
     return extracted
 
 
-def restore_chain(markers, metas, token_count):
+@dataclass
+class ReplayBlock:
+    tokens: list[int]
+    step: int
+    previous: list
+    guard: Callable[[int, int], None] | None
+
+
+def prepare_replay(blocks, metas, token_count, block_size, tokens, config, guard):
+    meta = metas[config.n_layers // 2]
+    if tuple(meta[:2]) != _REPLAY:
+        return None
+    _ratio(meta)
+    step = int(meta[3])
+    start = token_count - block_size
+    if (
+        step < config.ced_tail()
+        or block_size % step
+        or start < 0
+        or start % block_size
+        or len(tokens) < token_count
+    ):
+        raise ValueError("Invalid V4.1 replay boundary")
+    previous = []
+    if len(blocks) > 1:
+        for _, _, state in blocks[-2]:
+            previous.append([*state[:2], None, None, *state[4:7]])
+    return ReplayBlock(tokens[start:token_count], step, previous, guard)
+
+
+def restore_chain(markers, metas, token_count, *, replay=None):
     """Validate every absolute range before joining packed rows; reject gaps."""
     from ..patches.deepseek_v41.cache import DeepseekV41Cache
 
@@ -100,6 +145,8 @@ def restore_chain(markers, metas, token_count):
             raise ValueError("Missing V4.1 boundary state")
         name, state = marker[1:]
         if name == CACHE_CLASS and full_snapshot_slots(state):
+            if tuple(meta[:2]) == _REPLAY:
+                raise ValueError("V4.1 replay requires a delta")
             # A legacy full checkpoint can anchor a subsequent delta chain.
             last, last_meta = list(state), meta
             cursor = int(state[0].item())
@@ -156,4 +203,12 @@ def restore_chain(markers, metas, token_count):
         raise ValueError("V4.1 restored offset does not match the cache hit")
     for slot in (2, 3):
         last[slot] = mx.concatenate(parts[slot], axis=1)
+    if tuple(last_meta[:2]) == _REPLAY:
+        if replay is None:
+            raise ValueError("Missing V4.1 replay context")
+        if end - start != len(replay.tokens):
+            raise ValueError("Invalid V4.1 replay block length")
+        cache = DeepseekV41Cache.from_state(last, ("deepseek_v41", "3", last_meta[2]))
+        cache.deferred = replay
+        return cache
     return DeepseekV41Cache.from_state(last, last_meta)

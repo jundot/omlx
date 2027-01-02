@@ -2,6 +2,7 @@
 """Tests for VisionFeatureSSDCache (memory LRU + SSD persistence)."""
 
 import logging
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -273,8 +274,38 @@ class TestSSDCache:
         )
 
         # SSD index should have evicted older entries
-        assert cache._ssd_total_size <= 100 or len(cache._ssd_index) <= 1
+        assert not cache._ssd_index
         cache.close()
+
+    def test_models_share_the_ssd_limit(self, tmp_cache_dir):
+        a = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=500)
+        b = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=500)
+        try:
+            a.put("image", "model-a", mx.ones((64,)))
+            assert _wait_until(lambda: _write_finished(a, "image", "model-a"))
+            b.put("image", "model-b", mx.ones((64,)))
+            assert _wait_until(lambda: _write_finished(b, "image", "model-b"))
+            path = b._file_path_for_key(_composite_key("model-b", "image"))
+            assert list(tmp_cache_dir.rglob("*.safetensors")) == [path]
+        finally:
+            a.close()
+            b.close()
+
+    def test_restart_evicts_the_least_recently_used(self, tmp_cache_dir):
+        cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir)
+        paths = {}
+        for name in ("used", "unused"):
+            cache.put(name, "model", mx.ones((64,)))
+            paths[name] = cache._file_path_for_key(_composite_key("model", name))
+        assert _wait_until(lambda: not cache._pending_write_keys)
+        os.utime(paths["used"], (100, 100))
+        os.utime(paths["unused"], (200, 200))
+        assert cache.get("used", "model") is not None
+        cache.close()
+        del cache
+
+        VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=500).close()
+        assert list(tmp_cache_dir.rglob("*.safetensors")) == [paths["used"]]
 
     def test_corrupted_file_recovery(self, ssd_cache, tmp_cache_dir):
         features = mx.ones((4, 8))
@@ -296,6 +327,23 @@ class TestSSDCache:
         # Should return None and remove from index
         result = ssd_cache.get("img_hash", "model_a")
         assert result is None
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_put_skips_non_finite_features(self, ssd_cache, value):
+        ssd_cache.put("img_hash", "model_a", mx.array([[1.0, value]]))
+
+        assert ssd_cache.get("img_hash", "model_a") is None
+
+    def test_non_finite_file_is_dropped_on_load(self, ssd_cache):
+        ssd_cache.put("img_hash", "model_a", mx.ones((4, 8)))
+        file_path = ssd_cache._file_path_for_key(_composite_key("model_a", "img_hash"))
+        assert _wait_until(lambda: _write_finished(ssd_cache, "img_hash", "model_a"))
+        mx.save_safetensors(str(file_path), {"feature": mx.full((4, 8), float("nan"))})
+        with ssd_cache._memory_lock:
+            ssd_cache._memory_cache.clear()
+
+        assert ssd_cache.get("img_hash", "model_a") is None
+        assert not file_path.exists()
 
     @pytest.mark.parametrize("operation", ["evict", "load"])
     def test_cleanup_unlink_failure(self, ssd_cache, caplog, operation):
@@ -319,7 +367,6 @@ class TestSSDCache:
                 message = "Failed to remove unusable vision cache file"
 
         assert key not in ssd_cache._ssd_index
-        assert ssd_cache._ssd_total_size == 0
         assert file_path.exists()
         assert any(
             r.levelno == logging.WARNING
@@ -346,7 +393,6 @@ class TestSSDCache:
             assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
 
         assert key not in ssd_cache._ssd_index
-        assert ssd_cache._ssd_total_size == 0
         # Temp names carry a per-writer suffix.
         leftover_tmps = list(
             file_path.parent.glob(f"{file_path.stem}_tmp*.safetensors")

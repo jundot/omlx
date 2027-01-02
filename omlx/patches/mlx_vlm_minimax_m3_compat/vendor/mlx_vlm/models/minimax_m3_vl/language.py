@@ -18,7 +18,10 @@ from omlx.patches.m5_gather_qmm import split_gate_up_swiglu_oai
 from omlx.patches.mlx_vlm_minimax_m3_compat import a8
 from omlx.patches.qwen35_oq_a8 import _PREPARED_ATTR as _A8_PREPARED
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
-from omlx.patches.qwen35_verify_sdpa_split import row_exact_causal_sdpa
+from omlx.patches.qwen35_verify_sdpa_split import (
+    row_exact_causal_sdpa,
+    vector_row_budget,
+)
 
 from ..base import (
     LanguageModelOutput,
@@ -45,8 +48,6 @@ _MSA_PREFILL_BLOCKWISE_TOPK_BLOCK_CHUNK = 2
 # Up to this many query tokens (decode, speculative verify) gather their
 # selected blocks; longer chunks use one sparse keep-mask per KV head.
 _SPARSE_COMPACT_MAX_QUERIES = 16
-# Query rows x GQA factor one MLX vector SDPA call holds.
-_VECTOR_SDPA_ROWS = 32
 # Projections of the attention input that short calls run as one matmul.
 _INPUT_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj")
 # MLX runs calls this short as matrix-vector products that compute every
@@ -793,6 +794,9 @@ class MiniMaxMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=bias)
         self.act_fn = MiniMaxSwiGLUOAI(alpha, limit, beta)
 
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_omlx_fused_projections", None)
+
     def __call__(self, x):
         projected = _project(self, ("gate_proj", "up_proj"), x, rows_linear)
         act = self.act_fn(projected["up_proj"], projected["gate_proj"])
@@ -1273,6 +1277,9 @@ class MiniMaxAttention(nn.Module):
         )
         return out.transpose(1, 0, 2)[None]
 
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_omlx_fused_projections", None)
+
     def _input_projections(self, x: mx.array) -> dict:
         names = _INPUT_PROJECTIONS if self.has_sparse_index else _INPUT_PROJECTIONS[:3]
         return _project(self, names, x)
@@ -1508,7 +1515,7 @@ class MiniMaxAttention(nn.Module):
             keys[:, :, :kv_len],
             values[:, :, :kv_len],
             self.scale,
-            max(1, _VECTOR_SDPA_ROWS // group),
+            max(1, vector_row_budget() // group),
             mask=mask,
         )
 
