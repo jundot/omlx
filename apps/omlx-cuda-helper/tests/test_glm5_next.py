@@ -12,21 +12,25 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 
 from omlx_cuda_helper import trellis  # noqa: E402
-from omlx_cuda_helper.families import glm5_next  # noqa: E402
+from omlx_cuda_helper.families import (  # noqa: E402
+    contracts,
+    glm5_next,
+    stage_module,
+)
 from omlx_cuda_helper.families.glm5_next import kernels, model  # noqa: E402
-from omlx_cuda_helper.families.glm5_next.stage import load_stage  # noqa: E402
 
 # Recorded by tests/fixtures/record_prefill_contract.py in the oMLX tree.
 FIXTURE = Path(__file__).parents[3] / "tests/fixtures/prefill_contract/glm5_next"
+LING = FIXTURE.parent / "bailing_moe_v3_vl"
 pytestmark = pytest.mark.skipif(
     not FIXTURE.exists(), reason="the oMLX contract fixture is not next to this tree"
 )
 LAYERS = "language_model.model.layers."
 
 
-def _case():
-    meta = json.loads((FIXTURE / "meta.json").read_text())
-    data = np.load(FIXTURE / "case.npz")
+def _case(fixture):
+    meta = json.loads((fixture / "meta.json").read_text())
+    data = np.load(fixture / "case.npz")
     arrays = {name: (data[name], dtype) for name, dtype, _, _ in meta["manifest"]}
     return meta, arrays
 
@@ -35,9 +39,10 @@ def _group(arrays, tag):
     return {n[len(tag) :]: v for n, v in arrays.items() if n.startswith(tag)}
 
 
-def _replay(model, bounds, capture=None):
+def _replay(model, bounds, capture=None, fixture=FIXTURE):
     """The fixture prompt through chained stages: per chunk (boundary, state)."""
-    meta, arrays = _case()
+    meta, arrays = _case(fixture)
+    load_stage = stage_module(meta["family"]).load_stage
     k, sizes, skip = meta["layers"], meta["sizes"], meta["prefix_chunks"]
     stages = [load_stage(model, a, b) for a, b in zip(bounds, bounds[1:])]
     for stage in stages:
@@ -73,8 +78,8 @@ def _replay(model, bounds, capture=None):
     return chunks
 
 
-def _assert_fixture(chunks):
-    meta, arrays = _case()
+def _assert_fixture(chunks, fixture=FIXTURE):
+    meta, arrays = _case(fixture)
     for index, (boundary, state) in enumerate(chunks):
         for tag, got in ((f"b{index}:", boundary), (f"s{index}:", state)):
             want = _group(arrays, tag)
@@ -103,9 +108,15 @@ def _assert_fixture(chunks):
     ids=["one-stage", "cut-1", "cut-2", "fewer-layers-than-held"],
 )
 def test_stages_reproduce_the_contract_fixture(bounds):
-    assert _case()[0]["contract"] == glm5_next.CONTRACT
+    assert _case(FIXTURE)[0]["contract"] == glm5_next.CONTRACT
     assert all(a >= glm5_next.FIRST_STAGE_MIN for a in bounds[1:-1])
     _assert_fixture(_replay(FIXTURE / "model", bounds))
+
+
+@pytest.mark.parametrize("bounds", [(0, 4), (0, 1, 2, 4)], ids=["one-stage", "cuts"])
+def test_ling_stages_reproduce_the_contract_fixture(bounds):
+    assert _case(LING)[0]["contract"] == contracts()["bailing_moe_v3_vl"]
+    _assert_fixture(_replay(LING / "model", bounds, fixture=LING), LING)
 
 
 def test_captured_layers_are_the_stream_mean_from_the_wanted_row():
