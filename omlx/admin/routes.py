@@ -113,6 +113,7 @@ from ..model_settings import (
 )
 from ..oqh import remote_search
 from ..oqh.format import is_oqh_checkpoint, reads_a8
+from ..patches.bailing_moe_v3_vl import is_ling_dspark_target, ling_dspark_weights
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -1422,6 +1423,10 @@ def _mtp_compat_for_model(
     except Exception as e:
         return False, f"failed to read config: {e}"
     model_type = cfg.get("model_type")
+    if is_ling_dspark_target(cfg):
+        if ling_dspark_weights(model_path, cfg) is not None:
+            return True, ""
+        return False, "Ling 3.3 Flash requires a compatible BF16 draft in dspark/"
     if model_type in ("minimax_m3", "minimax_m3_vl"):
         # MiniMax M3.1 ships its DSpark draft in a dspark/ folder instead of
         # declaring MTP heads in the target config.

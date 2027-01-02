@@ -23,6 +23,7 @@ mx::array dsa_indexer_scores(
     // to the mx.where pass it replaces.
     int mask_ratio = 0,
     int mask_q_offset = 0,
+    bool fp32_scores = false,
     mx::StreamOrDevice s = {});
 
 // v25 M2 from-scratch MMA score kernel (zero-per-head-barrier structure,
