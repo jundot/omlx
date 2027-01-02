@@ -3009,8 +3009,7 @@ class _DepthController:
     parks at 0 when every speculative depth loses and re-enters through
     the existing bidirectional probes. ``t[0]`` gets its first real
     measurement from the warmup sweep (which ends with one depth-0
-    cycle) and stays fresh via parked cycles and the staleness explorer;
-    before a hand-off it is the median of ``EXIT_BASELINE`` new plain steps.
+    cycle) and stays fresh via parked cycles and the staleness explorer.
     Parking alone is not enough on fast backbones — a parked cycle still
     pays the MTP loop's synchronous host round-trip that the standard
     decoder pipelines away — so a sustained park hands the sequence back
@@ -3046,8 +3045,8 @@ class _DepthController:
     # the loop's synchronous host round-trip that the standard decoder
     # pipelines away. Speculation that cannot beat this taxed baseline by
     # EXIT_MARGIN is losing to the real standard step; after EXIT_STREAK
-    # losing decisions that new plain steps confirm, the sequence leaves the
-    # MTP path entirely (_park_mtp_to_standard). EXIT_MARGIN is only the
+    # consecutive losing decisions the sequence leaves the MTP path
+    # entirely (_park_mtp_to_standard). EXIT_MARGIN is only the
     # pre-measurement fallback (like MARGINAL_MS): each hand-off measures
     # the actual standard-step rate right after it and stores the real
     # loop tax on the model instance, which seeds later controllers via
@@ -3064,10 +3063,8 @@ class _DepthController:
     # depth 1 beats the plain step). 16 cycles let the acceptance EMA
     # (ALPHA 0.08) climb back from a dip; in simulation 8 cycles still
     # parked ~40% of stale dips, 16 parks ~6%, and truly losing content
-    # exits by cycle ~37 (24 before this gate), plus ``EXIT_BASELINE``.
+    # exits by cycle ~37 (24 before this gate).
     EXIT_CONFIRM = 16
-    # New plain steps before a hand-off: a GPU clock that fell since the last
-    # one makes every speculative depth look slow. The median rides out spikes.
     EXIT_BASELINE = 6
 
     def __init__(
@@ -3095,7 +3092,6 @@ class _DepthController:
         self.probe_left = 0
         self.exit_streak = 0
         self._streak_spec = 0  # speculative cycles in the current losing streak
-        # The last plain steps measured for this streak.
         self._baseline: deque[float] = deque(maxlen=self.EXIT_BASELINE)
         self._ms_probe = 0.0  # wall-time since any probe burst
         self._ms_explore = 0.0  # wall-time since a staleness-exploration burst
@@ -3320,8 +3316,7 @@ class _DepthController:
     def should_exit(self) -> bool:
         """Sustained losing speculation: hand the sequence back to the
         standard decoder. The streak must include EXIT_CONFIRM speculative
-        cycles and then EXIT_BASELINE plain ones, so the verdict is not just
-        the estimate that led to depth 0 and compares costs of the same time."""
+        cycles, so the verdict is not just the estimate that led to depth 0."""
         return self._confirmed_spec() and len(self._baseline) >= self.EXIT_BASELINE
 
     def describe(self) -> str:

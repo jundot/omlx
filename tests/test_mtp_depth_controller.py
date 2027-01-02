@@ -459,8 +459,6 @@ def test_confirmation_probe_runs_a_speculative_depth():
 
 
 def test_confirmed_losing_speculation_still_exits():
-    # Both re-measurements agree that speculation loses: exit as before,
-    # only the two confirmation bursts later.
     c = _stale_dip_at_depth_zero()
     ms = {0: 13.3, 1: 18.2, 2: 24.0, 3: 28.0}
     exits = _drive(c, 80, p_by_depth=[0.2, 0.2, 0.2], ms_by_depth=ms)
@@ -468,7 +466,6 @@ def test_confirmed_losing_speculation_still_exits():
 
 
 def test_plain_cost_follows_the_clock_when_no_hand_off_happens():
-    # A cluster leader never hands off, so its losing streak has no end.
     c = _stale_dip_at_depth_zero()
     ms = {0: 13.3, 1: 18.2, 2: 24.0, 3: 28.0}
     _drive(c, 400, p_by_depth=[0.2, 0.2, 0.2], ms_by_depth=ms)
@@ -478,8 +475,6 @@ def test_plain_cost_follows_the_clock_when_no_hand_off_happens():
 
 
 def test_a_slower_clock_does_not_hand_off_winning_speculation():
-    # Depth 1 beats the plain step by a third at every clock. The plain step was
-    # last measured at the full clock, so a verdict against that cost parks here.
     ms = {0: 16.7, 1: 22.2, 2: 28.6, 3: 34.6}
     slow = {depth: 1.6 * cost for depth, cost in ms.items()}
     parked = 0
