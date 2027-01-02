@@ -73,6 +73,13 @@ constant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
 constant constexpr int RESULTS_PER_SIMDGROUP = 4;
 constant constexpr int BN = 8;
 
+// With HALF_CODES, 4-bit and 8-bit weight codes are read as the low bits of a
+// half: the subnormal code * 2^-24, exact and with no integer conversion.
+#ifndef HALF_CODES
+#define HALF_CODES 0
+#endif
+constant constexpr float HALF_CODE_SCALE = 16777216.0f;
+
 template <typename T>
 inline float load_vector(const device T* x, thread float* x_thread) {
   float sum = 0;
@@ -102,8 +109,8 @@ inline float load_vector(const device T* x, thread float* x_thread) {
       sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 16.0f;
-      x_thread[i + 2] = x[i + 2] / 256.0f;
-      x_thread[i + 3] = x[i + 3] / 4096.0f;
+      x_thread[i + 2] = x[i + 2] / (HALF_CODES ? 1.0f : 256.0f);
+      x_thread[i + 3] = x[i + 3] / (HALF_CODES ? 16.0f : 4096.0f);
     }
   } else if (BITS == 5) {
     for (int i = 0; i < VALUES_PER_THREAD; i += 8) {
@@ -164,8 +171,8 @@ inline float load_vector_safe(const device T* x, thread float* x_thread, int N) 
       sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 16.0f;
-      x_thread[i + 2] = x[i + 2] / 256.0f;
-      x_thread[i + 3] = x[i + 3] / 4096.0f;
+      x_thread[i + 2] = x[i + 2] / (HALF_CODES ? 1.0f : 256.0f);
+      x_thread[i + 3] = x[i + 3] / (HALF_CODES ? 16.0f : 4096.0f);
     }
   } else if (BITS == 5) {
     for (int i = 0; i < N; i += 8) {
@@ -234,6 +241,19 @@ inline float qdot_n(
       accum += (w[2] & 0x1c) * x_thread[6];
       accum += (w[2] & 0xe0) * x_thread[7];
     }
+  } else if (BITS == 4 && HALF_CODES) {
+    const device uint* ws = (const device uint*)w;
+    for (int i = 0; i < (N / 8); i++) {
+      const uint lo = ws[i], hi = lo >> 8;
+      const half2 a = as_type<half2>(lo & 0x000f000fu);
+      const half2 b = as_type<half2>(lo & 0x00f000f0u);
+      const half2 c = as_type<half2>(hi & 0x000f000fu);
+      const half2 d = as_type<half2>(hi & 0x00f000f0u);
+      const thread float* xt = x_thread + 8 * i;
+      accum += (xt[0] * a.x + xt[1] * b.x + xt[2] * c.x + xt[3] * d.x);
+      accum += (xt[4] * a.y + xt[5] * b.y + xt[6] * c.y + xt[7] * d.y);
+    }
+    accum *= HALF_CODE_SCALE;
   } else if (BITS == 4) {
     const device uint16_t* ws = (const device uint16_t*)w;
     for (int i = 0; i < (N / 4); i++) {
@@ -276,6 +296,18 @@ inline float qdot_n(
 
       accum += (w[2] & 0xfc) * x_thread[3];
     }
+  } else if (BITS == 8 && HALF_CODES) {
+    const device uint* ws = (const device uint*)w;
+    for (int i = 0; i < (N / 4); i++) {
+      const half2 a = as_type<half2>(ws[i] & 0x00ff00ffu);
+      const half2 b = as_type<half2>((ws[i] >> 8) & 0x00ff00ffu);
+      const thread float* xt = x_thread + 4 * i;
+      accum += xt[0] * a.x;
+      accum += xt[1] * b.x;
+      accum += xt[2] * a.y;
+      accum += xt[3] * b.y;
+    }
+    accum *= HALF_CODE_SCALE;
   } else if (BITS == 8) {
     for (int i = 0; i < N; i++) {
       accum += x_thread[i] * w[i];
