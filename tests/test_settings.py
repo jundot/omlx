@@ -1887,6 +1887,15 @@ class TestGlobalSettings:
         errors = settings.validate()
         assert any("memory_guard_tier" in e for e in errors)
 
+    def test_validate_memory_thresholds_must_be_finite(self):
+        """Non-finite watermarks crash every enforcement tick (int(inf))."""
+        for field in ("soft_threshold", "hard_threshold"):
+            for value in (float("inf"), float("-inf"), float("nan")):
+                settings = GlobalSettings()
+                setattr(settings.memory, field, value)
+                errors = settings.validate()
+                assert any(field in e for e in errors), (field, value)
+
     def test_validate_invalid_scheduler_values(self):
         """Test validation catches invalid scheduler values."""
         settings = GlobalSettings()
