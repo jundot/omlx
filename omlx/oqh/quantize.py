@@ -37,19 +37,6 @@ def rot_in_for(k: int) -> int:
     return min(k & -k, 4096)
 
 
-def packed_shapes(shape, code, shared_isign):
-    """Shape of each serialized part for a stack ``[E, N, K]``."""
-    e, n, k = shape
-    rot = rot_in_for(k)
-    isign = (k // rot, rot // 32)
-    return {
-        "tq_words": (e, n, codes.SPEC[code]["W"] * k // codes.TILE_VALUES),
-        "tq_rscale": (e, n),
-        "tq_osign": (e, n // ROT_OUT, ROT_OUT // 32),
-        "tq_isign": isign if shared_isign else (e, *isign),
-    }
-
-
 def negative_signs(key: str, n: int) -> np.ndarray:
     """The rotation signs of ``key`` as a mask of the negative ones."""
     return fmt.make_signs(key, n) < 0
@@ -190,7 +177,6 @@ class Job:
         fines = np.stack([np.array(f) for f in self.fines], 1)
         self.states = self.fines = None
         per = self.n // 16 * nb
-        shape = packed_shapes((self.e, self.n, self.k), self.code, True)["tq_words"]
         words = [
             codes.repack(
                 encode.tile_words(
@@ -201,13 +187,13 @@ class Job:
                 self.code,
                 self.n,
                 self.k,
-            )
+            ).reshape(self.n, -1)
             for e in range(self.e)
         ]
         rot_in = rot_in_for(self.k)
         self.on_done(
             {
-                "tq_words": np.stack(words).reshape(shape),
+                "tq_words": np.stack(words),
                 "tq_rscale": np.array(self.scale) * np.float32(encode.UNIT[self.code]),
                 "tq_isign": pack_signs(self.ineg, rot_in),
                 "tq_osign": np.stack([pack_signs(o, ROT_OUT) for o in self.oneg]),
@@ -254,13 +240,6 @@ class Engine:
         self.jobs: list[Job] = []
         self.tiles_done = 0
         self.search = search or search_tiles
-
-    def add(self, path, code, w, ineg, factors, on_done, *, first=0) -> np.ndarray:
-        """Enqueue an expert span and return its whole-bank output sign masks."""
-        experts, rows, _ = w.shape
-        oneg = np.stack([negative_signs(f"{path}.{e}", rows) for e in range(first, first + experts)])
-        self.jobs.append(Job(code, w, ineg, oneg, factors, on_done))
-        return oneg
 
     def pending_tiles(self) -> int:
         return sum(j.tiles for j in self.jobs)

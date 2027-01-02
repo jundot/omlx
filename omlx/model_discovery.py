@@ -1645,14 +1645,6 @@ def _iter_readable_entries(path: Path, context: str) -> list[Path]:
         return []
 
 
-def _iter_model_container_entries(path: Path, context: str) -> list[Path]:
-    # A Ling writer output is one checkpoint, not a model group. Its DSpark
-    # sidecar can have a config before the parent config is published.
-    if (path / ".ling-oqh.json").exists():
-        return []
-    return _iter_readable_entries(path, context)
-
-
 def _is_readable_dir(path: Path, context: str) -> bool:
     try:
         return path.is_dir()
@@ -2298,7 +2290,7 @@ def discover_models(
 
     models: dict[str, DiscoveredModel] = {}
 
-    for subdir in _iter_model_container_entries(model_dir, "model directory"):
+    for subdir in _iter_readable_entries(model_dir, "model directory"):
         if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
             continue
         if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
@@ -2345,7 +2337,7 @@ def discover_models(
 
             # Level 2: organization folder — scan children
             has_children = False
-            for child in _iter_model_container_entries(subdir, "model group"):
+            for child in _iter_readable_entries(subdir, "model group"):
                 if (
                     not _is_readable_dir(child, "model group entry")
                     or child.name.startswith(".")

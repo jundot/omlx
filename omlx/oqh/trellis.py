@@ -568,7 +568,7 @@ def _activation(experts: nn.Module) -> tuple:
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
         return ("situ", float(module.beta), float(module.linear_beta))
     if hasattr(module, "limit"):
-        if module.limit is not None and getattr(module, "clamp_after_silu", False):
+        if getattr(module, "clamp_after_silu", False):
             return ("silu_post_clamp", float(module.limit))
         return ("silu",) if module.limit is None else ("silu", float(module.limit))
     raise ValueError(
@@ -582,10 +582,9 @@ class TrellisExperts(nn.Module):
     ``(x, indices)`` gives each selected expert's output ``[..., k, hidden]`` like
     ``SwitchGLU``; with ``scores`` and ``weighted_sum`` the score-weighted sum
     ``[..., hidden]``. The activation is the replaced module's: SiLU, SiLU with
-    its clamp ``limit`` before or after SiLU, SiTU with its ``beta`` and
-    ``linear_beta`` (Inkling 2's gate and up softcaps), or for non-gated
-    ``w1`` / ``w2`` experts with a ``clamp_scale`` the clamped squared ReLU,
-    whose ``gate_up_proj`` holds ``w1``.
+    its clamp ``limit``, SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
+    gate and up softcaps), or for non-gated ``w1`` / ``w2`` experts with a
+    ``clamp_scale`` the clamped squared ReLU, whose ``gate_up_proj`` holds ``w1``.
     """
 
     def __init__(self, experts: nn.Module, path: str, weights: dict):

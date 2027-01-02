@@ -70,8 +70,6 @@ class OqhWriter:
         progress,
         search=None,
         resume=False,
-        *,
-        seal=None,
     ):
         self.refine = refine
         self.scheme = scheme
@@ -81,7 +79,6 @@ class OqhWriter:
         self.shapes = shapes
         self.shard_index = shard_index
         self.progress = progress
-        self.seal = seal
         self.entries: dict[str, dict] = {}
         self.done: set[str] = set()
         self.engine = quantize.Engine(search)
@@ -184,16 +181,22 @@ class OqhWriter:
         span=None,
     ):
         code = self.specs[key_path]["code"]
-        n_exp, _, k = w.shape
+        n_exp, n, k = w.shape
         first, total = span or (0, n_exp)
         key = self.scheme.rotation(key_path, k)[0]
         ineg = quantize.negative_signs(key, k)
         if key not in factors:
             factors[key] = quantize.factor(grams.reshape(-1, k, k), ineg)
+        oneg = np.stack(
+            [
+                quantize.negative_signs(f"{path}.{e}", n)
+                for e in range(first, first + n_exp)
+            ]
+        )
         done = functools.partial(
             self._emit, path, code, experts, shared_isign, total, first
         )
-        self.engine.add(path, code, w, ineg, factors[key], done, first=first)
+        self.engine.jobs.append(quantize.Job(code, w, ineg, oneg, factors[key], done))
 
     def _dense(self, gram, items) -> None:
         factors = {}
@@ -321,8 +324,6 @@ class OqhWriter:
         mx.save_safetensors(
             str(self.output / shard), self._out, metadata={"format": "mlx"}
         )
-        if self.seal is not None:
-            self.seal(self.output / shard)
         for key in self._out:
             self.weight_map[key] = shard
         self._out = {}

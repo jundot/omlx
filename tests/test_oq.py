@@ -13,7 +13,6 @@ import sys
 import threading
 import weakref
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -688,6 +687,7 @@ class TestMuseGlimmerQuantPredicate:
 class TestHelpers:
     def test_is_moe_router_mlp_gate(self):
         assert _is_moe_router("model.layers.0.mlp.gate") is True
+        assert _is_moe_router("model.layers.4.mlp.gate.gate_proj") is True
 
     def test_is_moe_router_router(self):
         assert _is_moe_router("model.layers.0.block_sparse_moe.router") is True
@@ -1474,19 +1474,34 @@ class TestStreamingHelpers:
 
         assert not _oqe_cache_matches(cache, signature)
 
-    def test_ling_cache_from_the_unnormed_head_walk_is_recollected(self, tmp_path):
+    @pytest.mark.parametrize(
+        "config, old_walk",
+        [
+            ({"model_type": "bailing_hybrid"}, "native_inputs_v1"),
+            (
+                {
+                    "model_type": "bailing_moe_v3_vl",
+                    "text_config": {"model_type": "bailing_hybrid"},
+                },
+                "ling_mtp_normed_hidden_v1",
+            ),
+        ],
+    )
+    def test_ling_cache_from_an_older_head_walk_is_recollected(
+        self, tmp_path, config, old_walk
+    ):
         from omlx.oq import OQImatrixData, _oqe_cache_matches
 
         signature = _source_imatrix_signature(
             tmp_path,
-            {"model_type": "bailing_hybrid"},
+            config,
             num_samples=128,
             seq_length=512,
             calib_dataset="test",
         )
         cache = OQImatrixData(
             entries={},
-            metadata={**signature, "layer_walk": "native_inputs_v1"},
+            metadata={**signature, "layer_walk": old_walk},
             path="unused.npz",
         )
 
@@ -3979,21 +3994,6 @@ class TestOQECalibrationData:
         assert multilingual_share >= 0.25
         assert shares["tool_calling"] <= 0.18
         assert max(shares.values()) <= 0.18
-
-
-@pytest.mark.parametrize("num_samples, code_count", [(1, 0), (2, 0), (3, 1), (4, 1)])
-def test_sensitivity_calibration_tiny_allocation(num_samples, code_count):
-    pytest.importorskip("mlx.core")
-
-    class ByteTokenizer:
-        def encode(self, text):
-            return list(text.encode("utf-8")[:64])
-
-    rows = _load_builtin_calibration(ByteTokenizer(), "code_multilingual", num_samples, 64)
-    data = json.loads((Path(oq.__file__).parent / "oqe_calibration_data.json").read_text())
-    code = {tuple(text.encode("utf-8")[:64]) for text in data["code"]}
-    assert rows.shape == (num_samples, 64)
-    assert sum(tuple(row) in code for row in rows.tolist()) == code_count
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
@@ -8219,380 +8219,6 @@ class TestMeasureSensitivityQuantizedGroupSize:
         assert mx.array_equal(proj.weight, weight_before)
 
 
-@pytest.fixture
-def ling33_draft_source(tmp_path):
-    source = tmp_path / "source"
-    draft = source / "dspark"
-    draft.mkdir(parents=True)
-    text_config = {
-        "model_type": "bailing_hybrid",
-        "num_hidden_layers": 72,
-        "index_compress_ratio": 4,
-        "num_nextn_predict_layers": 0,
-        "hidden_size": 8,
-        "intermediate_size": 16,
-        "vocab_size": 16,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 2,
-        "num_experts": 2,
-        "num_experts_per_tok": 2,
-        "num_shared_experts": 1,
-        "n_group": 1,
-        "topk_group": 1,
-        "group_norm_size": 1,
-        "moe_intermediate_size": 4,
-        "rms_norm_eps": 1e-6,
-        "rope_theta": 10000.0,
-        "max_position_embeddings": 4096,
-        "routed_scaling_factor": 2.5,
-        "head_dim": 4,
-        "kv_lora_rank": 4,
-        "q_lora_rank": 4,
-        "qk_nope_head_dim": 2,
-        "qk_rope_head_dim": 2,
-        "v_head_dim": 2,
-    }
-    target_config = {
-        "model_type": "bailing_moe_v3_vl",
-        "text_config": text_config,
-    }
-    (source / "config.json").write_text(json.dumps(target_config))
-    weights = draft / "draft_model.safetensors"
-    draft_config = {
-        "dspark_bundle_format": "namespaced_safetensors",
-        "dspark_bundle_version": 1,
-        "quantization_config": {"quant_method": "fp8"},  # The target, not the draft.
-        "text_config": {
-            **text_config,
-            "gated_attention_proj_granularity_type": "head_wise",
-        },
-        "dspark_config": {
-            "architectures": ["LingV3ForCausalLMDSparkMLA"],
-            "attention_type": "mla",
-            "num_hidden_layers": 3,
-            "num_target_layers": 72,
-            "target_layer_ids": [55, 63, 71],
-            "block_size": 5,
-            "swa_window_size": 2048,
-            "markov_head_type": "vanilla",
-            "confidence_head_with_markov": True,
-            "layer_group_size": 1,
-            "first_k_dense_replace": 0,
-            "num_nextn_predict_layers": 0,
-            "quantization_config": None,
-            "mask_token_id": 15,
-            "markov_rank": 4,
-        },
-    }
-    (draft / "config.json").write_text(json.dumps(draft_config))
-    draft_args = SimpleNamespace(
-        **{**draft_config["text_config"], **draft_config["dspark_config"]}
-    )
-    index = _write_ling33_draft_weights(weights, draft_args)
-    (draft / "draft_model.safetensors.index.json").write_text(json.dumps(index))
-    return source
-
-
-def _write_ling33_draft_weights(path, args):
-    from omlx.patches.bailing_moe_v3_vl import ling_dspark_shapes
-
-    header = {}
-    size = 0
-    for name, shape in ling_dspark_shapes(args, args.markov_rank).items():
-        is_bias = name.endswith(".expert_bias")
-        dtype = "F32" if is_bias else "BF16"
-        end = size + (4 if is_bias else 2) * int(np.prod(shape))
-        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [size, end]}
-        size = end
-    encoded = json.dumps(header).encode()
-    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(size))
-    return {"metadata": {"total_size": size}, "weight_map": dict.fromkeys(header, path.name)}
-
-
-def test_ling33_keeps_bundled_draft(ling33_draft_source):
-    from omlx.oq import keeps_bundled_draft
-
-    assert keeps_bundled_draft(ling33_draft_source)
-    assert not keeps_bundled_draft(ling33_draft_source, text_only=True)
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["wrong_window", "wrong_total_size", "short_index", "wrong_shape", "wrong_dtype"],
-)
-def test_ling33_discovery_requires_bundle_agreement(
-    ling33_draft_source, tmp_path, monkeypatch, case
-):
-    from omlx.oq import _copy_bundled_drafts
-    from omlx.patches.bailing_hybrid.dspark import load_drafter
-    from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
-
-    source = ling33_draft_source
-    target = json.loads((source / "config.json").read_text())
-    draft = source / "dspark"
-    if case == "wrong_window":
-        path = draft / "config.json"
-        bundle = json.loads(path.read_text())
-        bundle["dspark_config"]["swa_window_size"] = 1024
-        path.write_text(json.dumps(bundle))
-    elif case in {"wrong_total_size", "short_index"}:
-        path = draft / "draft_model.safetensors.index.json"
-        bundle = json.loads(path.read_text())
-        if case == "wrong_total_size":
-            bundle["metadata"]["total_size"] += 2
-        else:
-            del bundle["weight_map"]["dspark.target_norm.weight"]
-        path.write_text(json.dumps(bundle))
-    else:
-        path = draft / "draft_model.safetensors"
-        data = path.read_bytes()
-        (size,) = struct.unpack_from("<Q", data)
-        header = json.loads(data[8 : 8 + size])
-        tensor = header["dspark.target_proj.weight"]
-        if case == "wrong_shape":
-            tensor["shape"].reverse()  # Valid shard, same byte count.
-        else:
-            tensor["dtype"] = "F16"  # Same width is not actual BF16.
-        encoded = json.dumps(header).encode()
-        path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data[8 + size:])
-
-    assert ling_dspark_weights(source, target) is None
-    output = tmp_path / "output"
-    output.mkdir()
-    _copy_bundled_drafts(source, output)
-    assert not list(output.iterdir())
-
-    def not_loaded(*args, **kwargs):
-        pytest.fail("rejected draft must not materialize tensors")
-
-    monkeypatch.setattr(mx, "load", not_loaded)
-    model = SimpleNamespace(args=SimpleNamespace(**target["text_config"]))
-    with pytest.raises(ValueError):
-        load_drafter(draft, model)
-
-
-@pytest.mark.parametrize("quantized", [False, True], ids=["missing", "quantized"])
-def test_ling33_rejects_non_bf16_metadata(ling33_draft_source, quantized):
-    from omlx.oq import _nested_bundled_draft
-    from omlx.patches.bailing_hybrid.dspark import load_drafter
-    from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
-
-    source = ling33_draft_source
-    target = json.loads((source / "config.json").read_text())
-    config_path = source / "dspark" / "config.json"
-    config = json.loads(config_path.read_text())
-    if quantized:
-        config["dspark_config"]["quantization_config"] = {"bits": 4}
-    else:
-        del config["dspark_config"]["quantization_config"]
-    config_path.write_text(json.dumps(config))
-
-    assert ling_dspark_weights(source, target) is None
-    model = SimpleNamespace(args=SimpleNamespace(num_hidden_layers=72))
-    with pytest.raises(ValueError, match="Unsupported Ling DSpark bundle"):
-        load_drafter(source / "dspark", model)
-    assert _nested_bundled_draft(source) is None
-
-
-def test_ling33_copies_only_bundled_draft_files(ling33_draft_source, tmp_path):
-    from omlx.oq import _copy_bundled_drafts
-    from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
-    from omlx.patches.bailing_hybrid.dspark import load_drafter
-    from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
-
-    source = ling33_draft_source
-    draft = source / "dspark"
-    expected = {file.name: file.read_bytes() for file in draft.iterdir()}
-    (draft / "model.py").write_text("# not part of the draft bundle\n")
-    (draft / "extra.safetensors").symlink_to(source / "config.json")
-    output = tmp_path / "output"
-    output.mkdir()
-
-    _copy_bundled_drafts(source, output)
-
-    assert (output / "dspark").is_dir()
-    assert {p.name: p.read_bytes() for p in (output / "dspark").iterdir()} == expected
-    target_config = json.loads((source / "config.json").read_text())
-    assert ling_dspark_weights(output, target_config) == (
-        output / "dspark" / "draft_model.safetensors"
-    )
-    apply_bailing_hybrid_patch()
-    bailing = sys.modules["mlx_lm.models.bailing_hybrid"]
-    args = bailing.ModelArgs.from_dict(
-        {
-            **target_config["text_config"],
-            "index_compress_ratio": 1,
-            "first_k_dense_replace": 0,
-            "layer_group_size": 1,
-        }
-    )
-    target = bailing.Model(args)
-    loaded = load_drafter(output / "dspark", target)
-    assert len(loaded.layers) == 3
-    for layer in loaded.layers:
-        gate = layer.attention.g_proj.weight
-        assert gate.dtype == mx.bfloat16
-        assert mx.array_equal(gate, mx.zeros((2, 8), dtype=mx.bfloat16))
-
-
-@pytest.mark.parametrize(
-    "case", ["missing", "root_only", "draft_only", "element_wise", "override"]
-)
-def test_ling33_rejects_invalid_gate_config(ling33_draft_source, tmp_path, case):
-    from omlx.oq import _copy_bundled_drafts, keeps_bundled_draft
-    from omlx.patches.bailing_hybrid.dspark import load_drafter
-    from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
-
-    source = ling33_draft_source
-    target = json.loads((source / "config.json").read_text())
-    config_path = source / "dspark" / "config.json"
-    bundle = json.loads(config_path.read_text())
-    key = "gated_attention_proj_granularity_type"
-    if case == "element_wise":
-        bundle["text_config"][key] = "element_wise"
-    elif case == "override":
-        bundle["dspark_config"][key] = None
-    else:
-        gate = bundle["text_config"].pop(key)
-        if case == "root_only":
-            bundle[key] = gate
-        elif case == "draft_only":
-            bundle["dspark_config"][key] = gate
-    config_path.write_text(json.dumps(bundle))
-
-    output = tmp_path / "output"
-    output.mkdir()
-    assert ling_dspark_weights(source, target) is None
-    assert not keeps_bundled_draft(source)
-    _copy_bundled_drafts(source, output)
-    assert not list(output.iterdir())
-    model = SimpleNamespace(args=SimpleNamespace(num_hidden_layers=72))
-    with pytest.raises(ValueError, match="head_wise"):
-        load_drafter(source / "dspark", model)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "no_draft", "missing", "nonregular", "empty_weights", "symlink_weights", "symlink_config",
-        "symlink_index", "symlink_directory", "malformed", "external_shard",
-        "wrong_taps", "wrong_window", "wrong_vocab", "missing_args", "truncated_weights",
-        "short_index",
-        "ling32", "other_target", "minimax_draft_on_ling",
-    ],
-)
-def test_ling33_skips_unsafe_or_incompatible_draft(ling33_draft_source, tmp_path, case):
-    from omlx.oq import _copy_bundled_drafts, keeps_bundled_draft
-    from omlx.patches.bailing_moe_v3_vl import ling_dspark_weights
-
-    source = ling33_draft_source
-    draft = source / "dspark"
-    config = draft / "config.json"
-    weights = draft / "draft_model.safetensors"
-    index = draft / "draft_model.safetensors.index.json"
-    if case == "no_draft":
-        draft.rename(tmp_path / "outside")
-    elif case == "missing":
-        index.unlink()
-    elif case == "nonregular":
-        config.unlink()
-        config.mkdir()
-    elif case == "empty_weights":
-        weights.write_bytes(b"")
-    elif case.startswith("symlink_"):
-        path = {
-            "symlink_weights": weights,
-            "symlink_config": config,
-            "symlink_index": index,
-            "symlink_directory": draft,
-        }[case]
-        outside = path.rename(tmp_path / "outside")
-        path.symlink_to(outside, target_is_directory=outside.is_dir())
-    elif case == "malformed":
-        config.write_text("{")
-    elif case in {"external_shard", "short_index"}:
-        data = json.loads(index.read_text())
-        if case == "external_shard":
-            data["weight_map"]["dspark.target_norm.weight"] = "../target.safetensors"
-        else:
-            del data["weight_map"]["dspark.target_norm.weight"]
-        index.write_text(json.dumps(data))
-    elif case in {"wrong_taps", "wrong_window", "wrong_vocab", "missing_args"}:
-        data = json.loads(config.read_text())
-        if case == "wrong_taps":
-            data["dspark_config"]["target_layer_ids"] = [54, 63, 71]
-        elif case == "wrong_window":
-            data["dspark_config"]["swa_window_size"] = 1024
-        elif case == "wrong_vocab":
-            data["text_config"]["vocab_size"] = 17
-        else:
-            del data["text_config"]["num_experts_per_tok"]
-        config.write_text(json.dumps(data))
-    elif case == "truncated_weights":
-        weights.write_bytes(weights.read_bytes()[:-2])
-    elif case in {"ling32", "other_target"}:
-        target = source / "config.json"
-        data = json.loads(target.read_text())
-        if case == "ling32":
-            data["text_config"]["num_nextn_predict_layers"] = 1
-        else:
-            data["model_type"] = "qwen3_moe"
-        target.write_text(json.dumps(data))
-    else:
-        assert case == "minimax_draft_on_ling"
-        config.write_text(json.dumps({"architectures": ["DSparkMiniMaxDraftModel"]}))
-    output = tmp_path / "output"
-    output.mkdir()
-
-    target_config = json.loads((source / "config.json").read_text())
-    # Runtime may resolve locally cached HF snapshot links; exports never copy them.
-    found = ling_dspark_weights(source, target_config)
-    assert found == (weights if case.startswith("symlink_") else None)
-    assert not keeps_bundled_draft(source)
-    _copy_bundled_drafts(source, output)
-    assert list(output.iterdir()) == []
-
-
-@pytest.mark.parametrize("link_directory", [True, False])
-def test_ling33_does_not_follow_destination_symlink(
-    ling33_draft_source, tmp_path, link_directory
-):
-    from omlx.oq import _copy_bundled_drafts
-
-    output = tmp_path / "output"
-    output.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    protected = outside / "draft_model.safetensors"
-    protected.write_bytes(b"not part of the conversion")
-    dest = output / "dspark"
-    if link_directory:
-        dest.symlink_to(outside, target_is_directory=True)
-    else:
-        dest.mkdir()
-        (dest / protected.name).symlink_to(protected)
-
-    with pytest.raises(FileExistsError):
-        _copy_bundled_drafts(ling33_draft_source, output)
-
-    assert {p.name: p.read_bytes() for p in outside.iterdir()} == {
-        protected.name: b"not part of the conversion",
-    }
-
-
-@pytest.mark.parametrize("text_only", [True, False])
-def test_oq_bundled_draft_retains_inkling_behavior(tmp_path, text_only):
-    from omlx.oq import keeps_bundled_draft
-
-    config = {
-        "model_type": "inkling2",
-        "mtp_config": {"markov_head_type": "rnn_hidden"},
-    }
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    (tmp_path / "mtp.safetensors").write_bytes(b"inkling draft")
-    assert keeps_bundled_draft(tmp_path, text_only=text_only)
-
-
 # =============================================================================
 # Test pre-computed sensitivity map loading (oq_sensitivity_map.json)
 # =============================================================================
@@ -8654,6 +8280,28 @@ class TestMiniMaxSharedExpertLayout:
         assert (output / "dspark" / "model-dspark-00001.safetensors").read_bytes() == (
             b"weights"
         )
+
+    def test_ling_dspark_draft_is_copied_for_ling33_only(self, tmp_path):
+        source, output = tmp_path / "src", tmp_path / "out"
+        draft = source / "dspark"
+        draft.mkdir(parents=True)
+        output.mkdir()
+        bundle = {
+            "architectures": ["LingV3ForCausalLMDSparkMLA"],
+            "target_layer_ids": [55, 63, 71],
+            "block_size": 5,
+        }
+        (draft / "config.json").write_text(json.dumps({"dspark_config": bundle}))
+        (draft / "draft_model.safetensors").write_bytes(b"weights")
+        text = {"num_hidden_layers": 72, "index_compress_ratio": 4}
+
+        for nextn_layers, kept in ((1, False), (0, True)):
+            text["num_nextn_predict_layers"] = nextn_layers
+            config = {"model_type": "bailing_moe_v3_vl", "text_config": text}
+            (source / "config.json").write_text(json.dumps(config))
+            assert oq.keeps_bundled_draft(source) is kept
+            oq._copy_bundled_drafts(source, output)
+            assert (output / "dspark" / "draft_model.safetensors").is_file() is kept
 
     def test_mxfp8_scale_inv_passthrough_requires_minimax_source(self, config):
         config["quantization_config"] = {"quant_method": "mxfp8"}

@@ -10,11 +10,8 @@ from __future__ import annotations
 
 import heapq
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from ..custom_kernels.trellis import codes
-from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
-from ..patches.bailing_moe_v3_vl import is_ling_dspark_target
 from . import format as fmt
 
 _LAYER = re.compile(r"^(?P<prefix>.*?)layers\.(?P<idx>\d+)\.(?P<rest>.+)$")
@@ -127,6 +124,21 @@ _ERNIE5_5_ROLES = {
     "ffn.switch_mlp.up_proj": "post",
     "ffn.switch_mlp.down_proj": "own",
 }
+_BAILING_ROLES = {
+    "attention.q_proj": "in",
+    "attention.k_proj": "in",
+    "attention.v_proj": "in",
+    "attention.f_proj": "in",
+    "attention.g_proj": "in",
+    "attention.o_proj": "own",
+    "attention.q_a_proj": "in",
+    "attention.q_b_proj": "q",
+    "attention.dense": "own",
+    "attention.indexer.wq_b": "q",
+    "attention.indexer.wk": "in",
+    "attention.indexer.wk_gate": "in",
+    **{k: v for k, v in _GLM5_NEXT_ROLES.items() if k.startswith("mlp.")},
+}
 _LFM3_ROLES = {
     "self_attn.q_proj": "in",
     "self_attn.k_proj": "in",
@@ -184,7 +196,7 @@ class Scheme:
     group_scales: bool = False
     interleaved_gate_up: bool = False
     gated_experts: bool = True
-    writer_available: bool = True
+    source_precision: dict = field(default_factory=dict)
 
     def group_size(self, oq_level) -> int | None:
         """Group size of the rotated weights at this level, None for row scales."""
@@ -212,35 +224,11 @@ class Scheme:
             return False
         return shape is None or trellis_fits(shape)
 
-
-_LING33_LAYERS = range(4, 72)
-_LING33_EXPERTS = 512
-_LING33_HIDDEN = 4096
-_LING33_INTER = 1280
-_LING33_SHAPES = {
-    f"model.layers.{layer}.mlp.switch_mlp.{proj}": (_LING33_EXPERTS, n, k)
-    for layer in _LING33_LAYERS
-    for proj, n, k in (
-        ("gate_proj", _LING33_INTER, _LING33_HIDDEN),
-        ("up_proj", _LING33_INTER, _LING33_HIDDEN),
-        ("down_proj", _LING33_HIDDEN, _LING33_INTER),
-    )
-}
-
-
-class _Ling33Scheme(Scheme):
-    def role(self, path: str) -> str | None:
-        if path.removesuffix(".weight") not in _LING33_SHAPES:
-            return None
-        return super().role(path)
-
-    def is_target(self, path: str, shape: tuple | None = None) -> bool:
-        expected = _LING33_SHAPES.get(path.removesuffix(".weight"))
-        return expected is not None and (shape is None or tuple(shape) == expected)
-
-    def rotation(self, path: str, in_dim: int) -> tuple[str, int]:
-        key, block = super().rotation(path, in_dim)
-        return key, _LING33_HIDDEN if in_dim == _LING33_HIDDEN else block
+    def keeps_source(self, path: str, planned) -> bool:
+        """A small projection left unquantized beside its planned target."""
+        m = _split(path)
+        target = m and self.source_precision.get(m.group("rest"))
+        return bool(target) and path.removesuffix(m.group("rest")) + target in planned
 
 
 # Qwen3.5, Qwen3.6 and Qwen3.8 checkpoints all use qwen3_5 / qwen3_5_moe. Their
@@ -253,8 +241,16 @@ DEEPSEEK_V41 = Scheme(_V41_ROLES, tensor_parallel=True, max_level=4)
 HY_V4 = Scheme(_HY_V4_ROLES, tensor_parallel=False, group_scales=True)
 ERNIE5_5 = Scheme(_ERNIE5_5_ROLES, tensor_parallel=False, max_level=4)
 INKLING2 = Scheme(_INKLING2_ROLES, tensor_parallel=False, interleaved_gate_up=True)
-LING33 = _Ling33Scheme(_ROUTED_ROLES, tensor_parallel=False, writer_available=False)
 _SCHEMES = {
+    "bailing_moe_v3_vl": Scheme(
+        _BAILING_ROLES,
+        tensor_parallel=False,
+        group_scales=True,
+        source_precision={
+            "attention.b_proj": "attention.q_proj",
+            "attention.g_proj": "attention.dense",
+        },
+    ),
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
     "flint": Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True),
@@ -277,20 +273,6 @@ _SCHEMES = {
 
 
 def scheme_for(config: dict) -> Scheme | None:
-    if config.get("model_type") == LING_VL_MODEL_TYPE:
-        if not is_ling_dspark_target(config):
-            return None
-        text = config["text_config"]
-        if (
-            not text.get("use_bias")
-            and text.get("first_k_dense_replace") == _LING33_LAYERS.start
-            and text.get("hidden_size") == _LING33_HIDDEN
-            and text.get("moe_intermediate_size") == _LING33_INTER
-            and text.get("num_experts") == _LING33_EXPERTS
-            and text.get("num_experts_per_tok") == 8
-        ):
-            return LING33
-        return None
     text = config.get("text_config") or {}
     for model_type in (config.get("model_type"), text.get("model_type")):
         name = str(model_type or "").replace("-", "_").removesuffix("_text")
@@ -300,12 +282,9 @@ def scheme_for(config: dict) -> Scheme | None:
 
 
 def supports(config: dict) -> bool:
-    """Whether oQ can write and the native loader can read this model's oQh."""
-    scheme = scheme_for(config)
+    """Whether oQ builds oQh for this model: its loader reads format version 2."""
     return (
-        scheme is not None
-        and scheme.writer_available
-        and config.get("model_type") in fmt.TRELLIS_TYPES
+        scheme_for(config) is not None and config.get("model_type") in fmt.TRELLIS_TYPES
     )
 
 
@@ -415,8 +394,8 @@ def price(shape: tuple, bits: int, group_size: int | None = None) -> int:
     return (n * bits + 7) // 8 + scales + 2 * shape[-1]
 
 
-_TRELLIS_RATE = {code: spec["W"] * 32 / codes.TILE_VALUES for code, spec in codes.SPEC.items()}
-TRELLIS_LADDER = tuple(sorted(_TRELLIS_RATE, key=_TRELLIS_RATE.get))
+TRELLIS_LADDER = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
+_TRELLIS_RATE = {"t2": 2, "t2p5": 2.5, "t3": 3, "t3p5": 3.5, "t4": 4, "t5": 5, "t6": 6}
 _ROUTED_UNIT = re.compile(
     r"^(?P<pre>.+\.(?:switch_mlp|experts))\.(?P<proj>(?:gate|up|down)_proj|w13|w[123])$"
 )
@@ -489,8 +468,8 @@ def trellis_bytes(shape, code: str, shared_isign: bool) -> int:
     """Serialized bytes of a trellis matrix or expert stack: words, scales, signs."""
     *lead, n, k = shape
     e = _numel(lead)
-    packed = e * n * k * codes.SPEC[code]["W"] * 4 // codes.TILE_VALUES
-    return packed + e * (4 * n + n // 8) + (k // 8 if shared_isign else e * k // 8)
+    words = e * n * k * int(2 * _TRELLIS_RATE[code]) // 16
+    return words + e * (4 * n + n // 8) + (k // 8 if shared_isign else e * k // 8)
 
 
 def trellis_outputs(members: dict) -> list[tuple[str, tuple, bool]]:
@@ -650,70 +629,6 @@ def trellis_plan(
         spent = sum(cost(k, code_of[k]) for k in g["units"])
         report[name] = {"budget": g["budget"], "bytes": spent, "units": len(g["units"])}
     return {"tensors": tensors, "groups": report}
-
-
-def ling33_bank_codes(rate: float, bank_rates: dict[int, float] | None = None) -> dict[int, str]:
-    """Resolve one trellis code per bank; partial overrides inherit the default."""
-    code_for_rate = {rate: code for code, rate in _TRELLIS_RATE.items()}
-
-    def code(value, label):
-        if type(value) not in (int, float) or value not in code_for_rate:
-            rates = ", ".join(f"{r:g}" for r in sorted(code_for_rate))
-            raise ValueError(f"unsupported Ling oQh rate {value!r} for {label}; expected one of {rates}")
-        return code_for_rate[value]
-
-    default = code(rate, "the default")
-    result = dict.fromkeys(_LING33_LAYERS, default)
-    if bank_rates is not None:
-        if not isinstance(bank_rates, dict):
-            raise ValueError("Ling oQh bank rates must map routed layer integers to rates")
-        for layer, val in bank_rates.items():
-            if type(layer) is not int or layer not in result:
-                raise ValueError(f"invalid Ling oQh bank layer {layer!r}; expected 4–71")
-            result[layer] = code(val, f"bank layer {layer}")
-    return result
-
-
-def ling33_plan(config: dict, shapes: dict[str, tuple[int, ...]], *,
-                rate: float = 3, bank_rates: dict[int, float] | None = None) -> dict:
-    """Plan Ling 3.3's routed trellis banks from canonical source shapes.
-
-    The routed budget is the required payload reservation, not an affine oQ
-    level. This does not admit a writer or validate the source tensor values.
-    """
-    if (
-        scheme_for(config) is not LING33
-        or fmt.is_oqh_config(config)
-        or "quantization" in config
-    ):
-        raise ValueError("expected a Ling 3.3 Flash source config")
-    return _ling33_plan(shapes, ling33_bank_codes(rate, bank_rates))
-
-
-def _ling33_plan(shapes, selected):
-    banks: dict[int, dict] = {}
-    tensors = {}
-    for path, expected in _LING33_SHAPES.items():
-        actual = shapes.get(path)
-        if actual != expected:
-            raise ValueError(f"{path}: expected source shape {expected}, got {actual}")
-        layer = int(_split(path).group("idx"))
-        banks.setdefault(layer, {})[path] = expected
-        tensors[path] = {"kind": "trellis", "code": selected[layer]}
-    size = sum(
-        trellis_bytes(shape, selected[layer], shared)
-        for layer, bank in banks.items()
-        for _, shape, shared in trellis_outputs(bank)
-    )
-    return {
-        "tensors": tensors,
-        "groups": {"routed": {"budget": size, "bytes": size, "units": len(banks)}},
-    }
-
-
-def ling33_t3_plan(config: dict, shapes: dict[str, tuple[int, ...]]) -> dict:
-    """The original fixed t3 recipe, with no per-bank overrides."""
-    return ling33_plan(config, shapes, rate=3)
 
 
 def affine_blocks(

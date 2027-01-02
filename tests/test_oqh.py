@@ -30,9 +30,9 @@ from omlx.custom_kernels.trellis import (  # noqa: E402
 )
 from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
 from omlx.oqh import format as fmt  # noqa: E402
-from omlx.oqh import quantize, targets, writer  # noqa: E402
+from omlx.oqh import quantize, runtime, targets, writer  # noqa: E402
 from omlx.oqh.loading import install_load_hook, require_native  # noqa: E402
-from omlx.oqh.modules import exact_rows  # noqa: E402
+from omlx.oqh.modules import OqhSwitchLinear, exact_rows  # noqa: E402
 from omlx.oqh.trellis import (  # noqa: E402
     Qwen3_5BatchInvariantForward,
     TrellisExperts,
@@ -42,6 +42,7 @@ from omlx.oqh.trellis import (  # noqa: E402
     install,
 )
 from omlx.patches import live_rows, mlx_lm_mtp, qwen35_oq_a8  # noqa: E402
+from omlx.patches.bailing_moe_v3_vl.model import bailing_hybrid  # noqa: E402
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
@@ -74,6 +75,7 @@ from omlx.patches.qwen35_verify_qmm import (  # noqa: E402
     set_verify_qmm_armed,
 )
 from omlx.prefill_helper.adapters import adapter_for  # noqa: E402
+from tests.test_bailing_moe_v3_vl import _ling33_config  # noqa: E402
 from tests.test_deepseek_v41 import write_checkpoint  # noqa: E402
 from tests.test_mlx_vlm_glm5_next_compat import (  # noqa: E402
     _arrays_cache,
@@ -85,7 +87,10 @@ from tests.test_oq import (  # noqa: E402
     _assert_streamed_sensitivity_matches,
     _flint_checkpoint,
     _flint_config,
+    _ling_released_weights,
+    _ling_write,
     _muse_glimmer_stream_source,
+    ling_vl,
 )
 
 pytestmark = pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
@@ -325,110 +330,6 @@ def test_sorted_small_route_sets_use_the_gather_gemv():
     out = m.matmul_rotated(x, idx, sorted_indices=True)
     mx.eval(out)
     assert mx.get_peak_memory() - base < 4 * out.nbytes
-
-
-def test_bailing_oqh_dense_preserves_verify_and_clamp():
-    from omlx.oqh import runtime
-    from omlx.oqh.modules import OqhLinear
-    from omlx.patches.bailing_moe_v3_vl.model import bailing_hybrid
-    from tests.test_bailing_hybrid_patch import _minimal_config
-
-    config = _minimal_config(hidden_size=256, intermediate_size=256)
-    mlp = bailing_hybrid.MLP(bailing_hybrid.ModelArgs.from_dict(config), swiglu_limit=2.0)
-    rng = np.random.default_rng(4)
-    for name in ("gate_proj", "up_proj", "down_proj"):
-        proj = OqhLinear(256, 256, 3, 256)
-        proj.weight = mx.array(rng.integers(0, 2**32, proj.weight.shape, np.uint32))
-        proj.rscale = mx.full((256,), 0.1, mx.bfloat16)
-        proj.oqh_signs = mx.ones((1, 256), mx.bfloat16)
-        setattr(mlp, name, proj)
-    x = mx.array(rng.standard_normal((1, 3, 256)), mx.bfloat16)
-    expected = mlp(x, verify=True)
-    runtime._install_mlp(mlp)
-    assert mx.array_equal(mlp(x, verify=True), expected)
-
-
-@pytest.mark.parametrize("limit", [None, 2.0])
-def test_bailing_oqh_prefill_weighted_sum(monkeypatch, limit):
-    from omlx.oqh import runtime
-    from omlx.oqh.modules import OqhSwitchLinear
-    from omlx.patches import m5_gather_qmm
-    from tests.test_bailing_hybrid_patch import _load_patch_module, _minimal_config
-
-    bh = _load_patch_module()
-    config = _minimal_config(
-        hidden_size=256,
-        moe_intermediate_size=256,
-        num_experts=512,
-        num_experts_per_tok=8,
-        index_compress_ratio=4,
-        index_topk=16,
-        index_head_dim=8,
-        index_n_heads=2,
-        router_dtype="fp32",
-        expert_swiglu_limit_list=[limit],
-    )
-    moe = bh.SparseMoeBlock(bh.ModelArgs.from_dict(config))
-    glu = moe.switch_mlp
-    rng = np.random.default_rng(5)
-    for name in ("gate_proj", "up_proj", "down_proj"):
-        proj = OqhSwitchLinear(256, 256, 512, 3, 256)
-        proj.weight = mx.array(rng.integers(0, 2**32, proj.weight.shape, np.uint32))
-        proj.rscale = mx.array(rng.uniform(0.01, 0.05, proj.rscale.shape), mx.bfloat16)
-        proj.oqh_signs = mx.ones((1, 256), mx.bfloat16)
-        setattr(glu, name, proj)
-    runtime._install_mlp(glu)
-    moe.eval()
-    x = mx.array(rng.standard_normal((1, 512, 256)) * 4, mx.bfloat16)
-    ids, scores = moe.gate(x)
-    assert scores.dtype == mx.float32
-    rotated = glu.oqh_rotated_input(x)
-    rows, idx, inv = switch_layers._gather_sort(mx.expand_dims(rotated, (-2, -3)), ids)
-    gate, up = (
-        m.matmul_rotated(rows, idx, sorted_indices=True)
-        for m in (glu.gate_proj, glu.up_proj)
-    )
-    proj = glu.down_proj
-    if limit is None:
-        activation = fast.act_pair_had(gate, up, proj.signs, proj.block)
-    else:
-        activation = proj.rotate(
-            mx.minimum(nn.silu(gate), limit) * mx.clip(up, -limit, limit)
-        )
-    down = proj.matmul_rotated(activation, idx, sorted_indices=True)
-    values = switch_layers._scatter_unsort(down, inv, ids.shape).squeeze(-2)
-    expected = (values * scores[..., None]).sum(axis=-2).astype(x.dtype)
-    calls = []
-    native = bh.weighted_sum
-
-    def record(sorted_rows, inverse, weights):
-        calls.append((sorted_rows, inverse, weights))
-        return native(sorted_rows, inverse, weights)
-
-    monkeypatch.setattr(bh, "weighted_sum", record)
-    mapped = []
-    original = m5_gather_qmm.sorted_gather_qmm_rows
-
-    def record_map(tokens, order, *args, **kwargs):
-        mapped.append((tokens.shape[0], order.shape[0]))
-        return original(tokens, order, *args, **kwargs)
-
-    monkeypatch.setattr(m5_gather_qmm, "sorted_gather_qmm_rows", record_map)
-    actual = moe(x)
-    mx.eval(actual, expected)
-    assert mapped == [(512, 4096), (512, 4096)]
-    assert len(calls) == 1
-    routed, order, weights = calls[0]
-    assert mx.array_equal(routed, down)
-    assert mx.array_equal(order, inv)
-    assert mx.array_equal(weights, scores)
-    assert actual.dtype == expected.dtype
-    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
-    one = x[:, :1]
-    ids, scores = moe.gate(one)
-    ref = (glu(one, ids) * scores[..., None]).sum(axis=-2).astype(x.dtype)
-    assert mx.array_equal(moe(one), ref)
-    assert len(calls) == 1
 
 
 def test_fused_switch_glu_serves_mlx_vlm_and_weighted_sum_callers():
@@ -955,43 +856,6 @@ def _trellis_experts(rng, code, n, k, isign=None):
     if isign is not None:
         tensors["tq_isign"] = mats[0][0]["tq_isign"]
     return tensors, np.stack([m[1] for m in mats])
-
-
-def test_ling33_trellis_routed_experts_keep_the_swiglu_clamp():
-    from omlx.patches.bailing_moe_v3_vl.model import bailing_hybrid
-
-    rng = np.random.default_rng(7096)
-    hidden, inter = 256, 384
-    gu, dense_gu = _trellis_experts(
-        rng, "t3", 2 * inter, hidden, _sign_bits(rng, hidden)
-    )
-    down, dense_down = _trellis_experts(rng, "t3", hidden, inter)
-    weights = {
-        f"switch_mlp.{proj}.{name}": mx.array(tensor)
-        for proj, parts in (("gate_up_proj", gu), ("down_proj", down))
-        for name, tensor in parts.items()
-    }
-    limit = 2.0
-    model = nn.Module()
-    model.switch_mlp = switch_layers.SwitchGLU(hidden, inter, len(dense_gu))
-    model.switch_mlp.activation = bailing_hybrid.ClampedSwiGLU(limit)
-    install_load_hook()
-    model.load_weights(list(weights.items()), strict=True)
-
-    x = mx.array(rng.normal(0, 16, (1, 2, hidden)).astype(np.float32), mx.bfloat16)
-    routes = mx.array([[[1, 6], [6, 1]]], mx.uint32)
-    gu_rows = mx.einsum(
-        "bth,btkih->btki", x.astype(mx.float32), mx.array(dense_gu, mx.float32)[routes]
-    )
-    gate, up = mx.split(gu_rows, 2, axis=-1)
-    activated = mx.minimum(nn.silu(gate), limit) * mx.clip(up, -limit, limit)
-    want = mx.einsum(
-        "btki,btkhi->btkh", activated, mx.array(dense_down, mx.float32)[routes]
-    )
-    actual = model.switch_mlp(x, routes)
-    assert actual.shape == (1, 2, 2, hidden)
-    assert actual.dtype == mx.bfloat16
-    assert _rel(actual, want) < 0.015
 
 
 def _tiny_trellis_qwen(tmp_path, shared_code):
@@ -3298,6 +3162,111 @@ def test_muse_glimmer_oqh_build_serves_trellis_linears(
     for ids in (tokens, tokens[:1, :1], tokens[:1, :8]):
         got, ref = (getattr(y, "logits", y) for y in (v2(ids), want(ids)))
         assert _rel(got, ref) < 0.05
+
+
+@pytest.mark.parametrize("limit", [None, 2.0])
+def test_ling33_reads_rotated_experts_of_the_first_oqh_format(limit):
+    glu = bailing_hybrid.SwitchGLU(256, 256, 16)
+    if limit:
+        glu.activation = bailing_hybrid.ClampedSwiGLU(limit)
+    rng = np.random.default_rng(5)
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        proj = OqhSwitchLinear(256, 256, 16, 3, 256)
+        proj.weight = mx.array(rng.integers(0, 2**32, proj.weight.shape, np.uint32))
+        proj.rscale = mx.array(rng.uniform(0.01, 0.05, proj.rscale.shape), mx.bfloat16)
+        proj.oqh_signs = mx.ones((1, 256), mx.bfloat16)
+        setattr(glu, name, proj)
+    gate, up, down = glu.gate_proj, glu.up_proj, glu.down_proj
+    runtime._install_mlp(glu)
+    for rows in (1, 64):
+        x = mx.array(rng.standard_normal((1, rows, 256)) * 4, mx.bfloat16)
+        routes = mx.array(rng.integers(0, 16, (1, rows, 2)), mx.uint32)
+        wide = mx.expand_dims(x, (-2, -3))
+        silu, value = nn.silu(gate(wide, routes)), up(wide, routes)
+        if limit:
+            silu, value = mx.minimum(silu, limit), mx.clip(value, -limit, limit)
+        want = down(silu * value, routes).squeeze(-2)
+        assert _rel(glu(x, routes), want) < 0.02
+
+
+def test_ling33_oqh_build_serves_attention_and_clamped_experts(tmp_path, monkeypatch):
+    config = _ling33_config()
+    limits = [0, 0, 0.5, 0.5]
+    config["text_config"].update(
+        hidden_size=256,
+        intermediate_size=384,
+        moe_intermediate_size=256,
+        head_dim=128,
+        q_lora_rank=128,
+        qk_nope_head_dim=56,
+        v_head_dim=64,
+        index_n_heads=1,
+        index_head_dim=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        num_shared_experts=1,
+        expert_swiglu_limit_list=limits,
+        share_expert_swiglu_limit_list=limits,
+    )
+    mx.random.seed(33)
+    model = ling_vl.Model(ling_vl.ModelArgs.from_dict(config))
+    model.set_dtype(mx.bfloat16)
+    attention = model.layers[3].attention
+    attention.w_kc = mx.random.normal(attention.w_kc.shape).astype(mx.bfloat16)
+    attention.w_vc = mx.random.normal(attention.w_vc.shape).astype(mx.bfloat16)
+    source, out = tmp_path / "source", tmp_path / "oq3h"
+    _ling_write(source, config, _ling_released_weights(config, model))
+    tokens = mx.random.randint(0, 100, (4, 72))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        3,
+        hadamard=True,
+        stream_calibration=True,
+        imatrix_num_samples=4,
+        imatrix_seq_length=72,
+    )
+    built = json.loads((out / "config.json").read_text())
+    entries = {
+        f"{i}.{name}"
+        for i, name in (
+            p.removeprefix("model.layers.").split(".", 1)
+            for p in built[fmt.CONFIG_KEY]["tensors"]
+        )
+    }
+    moe = [f"mlp.switch_mlp.{p}_proj" for p in ("gate_up", "down")]
+    moe += [f"mlp.shared_experts.{p}_proj" for p in ("gate", "up", "down")]
+    kda = [f"attention.{p}_proj" for p in "qkvfgo"]
+    csa = ["q_a_proj", "q_b_proj", "dense", "indexer.wq_b", "indexer.wk"]
+    csa = [f"attention.{p}" for p in (*csa, "indexer.wk_gate")]
+    assert entries == {
+        *(f"0.{n}" for n in (*kda, *(f"mlp.{p}_proj" for p in ("gate", "up", "down")))),
+        *(f"{i}.{n}" for i in (1, 2) for n in (*kda, *moe)),
+        *(f"3.{n}" for n in (*csa, *moe)),
+    }
+    install_load_hook()
+    v2, twin = (
+        load_model(p, get_model_classes=lambda config: (ling_vl.Model, ling_vl.ModelArgs))[0]
+        for p in (out, _decoded_twin(out, tmp_path / "twin"))
+    )
+    x = (mx.random.normal((1, 48, 256)) * 4).astype(mx.bfloat16)
+    for i, (layer, want) in enumerate(zip(v2.layers, twin.layers)):
+        small = [layer.attention.b_proj if i < 3 else layer.attention.g_proj]
+        small += [layer.mlp.gate.gate_proj] if i else []
+        assert {type(m) for m in small} == {nn.Linear}
+        for rows in (x, x[:, :1]):
+            mask = mx.tril(mx.ones((rows.shape[1],) * 2, mx.bool_)) if i == 3 else None
+            got = (layer.attention(rows, mask), layer.mlp(rows))
+            ref = (want.attention(rows, mask), want.mlp(rows))
+            assert all(_rel(a, b) < 0.05 for a, b in zip(got, ref)), i
+        if i:
+            assert layer.mlp._trellis_block
+            layer.mlp.shared_experts = want.mlp.shared_experts
+            object.__setattr__(layer.mlp, "_trellis_block", None)
+            assert _rel(layer.mlp(x), want.mlp(x)) < 0.05
 
 
 def test_job_rejects_zeroed_scales_for_nonzero_weights(monkeypatch):

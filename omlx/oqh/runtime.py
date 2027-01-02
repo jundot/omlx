@@ -188,8 +188,6 @@ def _install_mlp(mlp) -> list:
     readers = [m for m in mods[:2] if isinstance(m, OQH_MODULES)]
     if not all(isinstance(m, OQH_MODULES) for m in mods) or not _pairs(*mods[:2]):
         return readers
-    if getattr(mlp, "_oqh_keep_forward", False):
-        return readers
     _set(mlp, "_oqh_installed", True)
     switch = isinstance(mods[0], OQH_SWITCH)
     _rebase(mlp, _FusedSwitchGLU if switch else _FusedMLP)
