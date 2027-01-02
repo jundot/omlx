@@ -29,6 +29,8 @@ from omlx.prefill_helper.streaming import read_uncached
 
 logger = logging.getLogger(__name__)
 
+from . import _row_runs_native
+
 RESIDENT_READ_BYTES = 8 * 1024 * 1024
 # safetensors dtype tag -> numpy transport dtype (bf16 travels as raw uint16).
 SAFETENSORS_NUMPY_DTYPES = {
@@ -53,6 +55,7 @@ _MLX_DTYPES = {
 }
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 PAGE_IO_WORKERS = 48
+_USE_NATIVE_READS = True
 _READ_ROWS = getattr(quant_kernels._ext, "read_rows", None)
 _PAGE_IO_POOL = ThreadPoolExecutor(
     max_workers=PAGE_IO_WORKERS, thread_name_prefix="v41-page-io"
@@ -82,6 +85,8 @@ _MINCORE.restype = ctypes.c_int
 def _read_row_runs(fd, rows, base, row_bytes):
     """Copy rows in input order, one positional read per run of nearby rows."""
     unique, inverse = np.unique(rows, return_inverse=True)
+    if not unique.size:
+        return np.empty((0, row_bytes), dtype=np.uint8)
     index = np.arange(unique.size)
     first = np.ones(unique.size, dtype=bool)
     first[1:] = (np.diff(unique) - 1) * row_bytes > ROW_BATCH_MAX_GAP
@@ -89,18 +94,33 @@ def _read_row_runs(fd, rows, base, row_bytes):
     first |= (index - run) % ROW_BATCH_ROWS == 0
     run = np.maximum.accumulate(np.where(first, index, 0))
     # Byte offset of each row inside the read of its run.
-    inner = ((unique - unique[run]) * row_bytes).tolist()
+    inner = (unique - unique[run]) * row_bytes
     starts = np.flatnonzero(first)
     stops = np.append(starts[1:], unique.size)
-    runs = list(
-        zip(
-            starts.tolist(),
-            stops.tolist(),
-            (base + unique[starts] * row_bytes).tolist(),
-            ((unique[stops - 1] - unique[starts] + 1) * row_bytes).tolist(),
-        )
-    )
+    runs = np.empty((starts.size, 4), dtype=np.int64)
+    runs[:, 0] = starts
+    runs[:, 1] = stops
+    runs[:, 2] = base + unique[starts] * row_bytes
+    runs[:, 3] = (unique[stops - 1] - unique[starts] + 1) * row_bytes
     packed = np.empty((unique.size, row_bytes), dtype=np.uint8)
+
+    if _USE_NATIVE_READS and _row_runs_native._load() is not None:
+        status = _row_runs_native.read_runs(
+            fd,
+            min(PAGE_IO_WORKERS, starts.size),
+            runs,
+            inner,
+            packed,
+            row_bytes,
+        )
+        if status == 0:
+            return packed[inverse]
+        if status == -1:
+            raise ValueError("Truncated Engram rows")
+        raise OSError(status, os.strerror(status))
+
+    inner = inner.tolist()
+    runs = runs.tolist()
     target = memoryview(packed).cast("B")
 
     def copy(group):

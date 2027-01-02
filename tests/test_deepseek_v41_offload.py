@@ -1038,6 +1038,7 @@ def test_parallel_pages_preserve_order_short_reads_and_warm_hits(tmp_path, monke
         return original(fd, min(count, 4096), offset)
 
     monkeypatch.setattr(storage.os, "pread", short_read)
+    monkeypatch.setattr(storage, "_USE_NATIVE_READS", False)
     ids = np.tile(np.array([4095, 0, 255, 256, 1023, 256]), 80)
     try:
         actual, dtype = reader.read("w", ids)
@@ -1202,6 +1203,7 @@ def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
         return original(fd, count, offset)
 
     monkeypatch.setattr(storage.os, "pread", counted)
+    monkeypatch.setattr(storage, "_USE_NATIVE_READS", False)
     try:
         enough = storage.SCALE_CACHE_SHARE * scales.nbytes
         assert storage.cache_scales([embed], enough - 1) is None
@@ -1235,6 +1237,7 @@ def test_wide_mixed_reads_only_read_rows_on_new_pages(tmp_path, monkeypatch):
         offset = reader._start + crossing * row_bytes
         assert offset < storage.PAGE_SIZE < offset + row_bytes
         monkeypatch.setattr(storage.os, "pread", counted)
+        monkeypatch.setattr(storage, "_USE_NATIVE_READS", False)
         rows = np.tile([0, crossing, 2, 15], 5000).reshape(4, -1)
         actual, _ = reader.read("w", rows)
         np.testing.assert_array_equal(actual, raw[rows])
@@ -1275,6 +1278,7 @@ def test_evicted_warm_pages_keep_only_that_tensor_on_reads(tmp_path, monkeypatch
     monkeypatch.setattr(storage.os, "pread", counted)
     monkeypatch.setattr(storage, "_MINCORE", mincore)
     monkeypatch.setattr(storage.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(storage, "_USE_NATIVE_READS", False)
     try:
         for key, raw in (("w", weights), ("s", scales)):
             np.testing.assert_array_equal(reader.read(key, rows)[0], raw[rows])
@@ -1315,6 +1319,7 @@ def test_page_read_failure_drains_workers_before_close(tmp_path, monkeypatch):
         reader.close()
 
     monkeypatch.setattr(storage.os, "pread", blocked_read)
+    monkeypatch.setattr(storage, "_USE_NATIVE_READS", False)
     with ThreadPoolExecutor(max_workers=2) as executor:
         reading = executor.submit(reader.read, "w", np.arange(4096))
         try:
