@@ -57,7 +57,7 @@ Unloading the model stops the Splash process. Splash runs in its own process gro
 
 | oMLX | Splash |
 | --- | --- |
-| Model's max context window, when set | `--max-context`, at most 256K for Flint and for Qwen models before Splash 1.4.0, and up to 1,010,000 for Inkling-2-Mini and for Qwen models from Splash 1.4.0 on, and 1,048,576 for Qwen4-35B-A3B, Muse-Glimmer-1.5-30B and Mistral 5 Nano. Qwen models use YaRN past 256K, which changes answers at every length. When the memory budget cannot hold it, Splash fits the context to the budget |
+| Model's max context window, when set | `--max-context`, at most 256K for Flint and for Qwen models before Splash 1.4.0, and up to 1,010,000 for Inkling-2-Mini and for Qwen models from Splash 1.4.0 on, and 1,048,576 for Qwen4-35B-A3B, Muse-Glimmer-1.5-30B and Mistral 5 Nano. Qwen models use YaRN past 256K, which changes answers at every length. |
 | Integrations → Memory limit (empty: enough for the model's context window) | `--max-memory`, never more than the oMLX memory limit leaves free |
 | Integrations → KV cache precision | `--kv-format` |
 | Integrations → Activation precision (Splash 1.6.1+) | `--activations`, `auto` included; `bf16` pins attention to bf16 on M5 and later |
@@ -80,7 +80,7 @@ The dashboard's SSD cache Delete button also clears Splash's persistent cache, i
 
 Splash spends whatever memory budget it gets beyond the weights on KV pages, and keeps the pages it no longer needs as a prefix cache. Its context window is the whole KV pool, and concurrent requests that outgrow the pool wait for pages. With the memory limit empty, oMLX sizes the budget for the model's context window: the weights, the draft, scratch and one window of KV pages (about 29 GB for Qwen3.8-27B at 256K with int8 KV). A larger limit gives the prefix cache more room.
 
-When the memory left under the oMLX limit cannot hold the full window (a 32 GB Mac, say), Splash fits a shorter context to it, and oMLX takes that as the model's context limit: longer prompts get the usual context overflow error, and `/v1/models` reports the shorter `max_model_len`. Below the memory Splash needs for the weights and one request (about 18 GiB for Qwen3.8-27B), Splash cannot start.
+Leave the per-model context window unset to let Splash choose it. If you set a window, oMLX passes that value to Splash. Splash can fit a longer window by streaming more experts from SSD. If Splash rejects the window or reports a smaller one, loading fails. Choose a smaller window or clear the setting to restore automatic sizing. Check `max_model_len` in `/v1/models` for the effective limit. Below the memory Splash needs for the weights and one request (about 18 GiB for Qwen3.8-27B), Splash cannot start.
 
 After Splash starts, oMLX counts the budget Splash planned as the model's size, and the memory guard counts the Splash process's memory as oMLX's own. Loading other models therefore sees Splash's share, and evicting the Splash model frees it.
 

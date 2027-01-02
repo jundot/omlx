@@ -1030,9 +1030,9 @@ class TestGguf:
         pieces = [piece for piece, _ in backend.pre_tokenize_str("1234567")]
         assert pieces == ["1", "234", "567"]
 
-    @pytest.mark.parametrize(("logs", "context"), [(True, 262144), (False, None)])
-    def test_nemochonk_context_goes_to_splash_when_its_log_is_kept(
-        self, nemochonk, launchers, global_settings, logs, context
+    @pytest.mark.parametrize("logs", [True, False])
+    def test_nemochonk_context_goes_to_splash(
+        self, nemochonk, launchers, global_settings, logs
     ):
         global_settings.logging.save_to_disk = logs
         folder, draft = nemochonk
@@ -1050,7 +1050,7 @@ class TestGguf:
         pool._current_model_memory = 40 * GIB - room
         engine = pool._external_engine_for(entry, settings, "batched")
         assert engine._options.max_memory_bytes == room
-        assert engine._options.max_context == context
+        assert engine._options.max_context == 262144
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
@@ -2140,22 +2140,32 @@ class TestLifecycle:
         assert "Installing" not in str(error.value)
         assert engine._process is None
 
-    async def test_start_drops_a_context_splash_refuses(self, tmp_path, lifecycle):
-        script = tmp_path / "server.py"
-        script.write_text(FAKE_SERVER)
+    async def test_start_reports_a_refused_context_without_retrying(
+        self, tmp_path, lifecycle
+    ):
+        starts = tmp_path / "starts"
         engine = lifecycle(
-            'case " $* " in *" --max-context "*)\n'
-            "  echo 'error: --max-context 262144 exceeds the 32768 tokens' >&2\n"
-            "  exit 1;;\nesac\n"
-            f'exec "{sys.executable}" "{script}" "$@"\n'
+            f'echo start >> "{starts}"\n'
+            'case " $* " in *" --max-context 262144 "*)\n'
+            "  echo 'error: --max-context 262144 exceeds the 32768 tokens' >&2;; esac\n"
+            "exit 1\n"
         )
         engine._options = SplashOptions(max_context=262144)
 
-        await engine.start()
-        try:
-            assert engine.max_context_tokens == 32768
-        finally:
-            await engine.stop()
+        with pytest.raises(RuntimeError, match="262144 exceeds the 32768 tokens"):
+            await engine.start()
+        assert starts.read_text() == "start\n"
+        assert engine._process is None
+
+    async def test_start_reports_a_smaller_planned_window(self, tmp_path, lifecycle):
+        script = tmp_path / "server.py"
+        script.write_text(FAKE_SERVER)
+        engine = lifecycle(f'exec "{sys.executable}" "{script}" "$@"\n')
+        engine._options = SplashOptions(max_context=65536)
+
+        with pytest.raises(RuntimeError, match="32768.*65536"):
+            await engine.start()
+        assert engine._process is None
 
     async def test_other_start_failures_are_not_retried(self, tmp_path, lifecycle):
         starts = tmp_path / "starts"
@@ -2498,7 +2508,7 @@ class TestEnginePool:
         with pytest.raises(ModelLoadingError, match="leaves no memory"):
             pool._external_engine_for(entry, settings, "vlm")
 
-    def test_limit_the_shrunk_budget_cannot_hold_is_left_to_splash(
+    def test_explicit_context_reaches_splash_below_the_estimate(
         self, tmp_path, launchers, global_settings
     ):
         launchers("splash")
@@ -2513,26 +2523,25 @@ class TestEnginePool:
         assert engine._options.max_memory_bytes == wanted
         assert engine._options.max_context == 262144
 
-        # Other models take memory, and the room left cannot hold 256K:
-        # Splash would refuse --max-context 262144, so it fits the context.
+        # Other models leave less room than the estimate.
         pool._current_model_memory = 40 * GIB - (wanted - 1)
         engine = pool._external_engine_for(entry, settings, "vlm")
         assert engine._options.max_memory_bytes == wanted - 1
-        assert engine._options.max_context is None
+        assert engine._options.max_context == 262144
 
         # A smaller limit the shrunk room still holds goes to Splash.
         small = ModelSettings(external_engine="splash", max_context_window=32768)
         engine = pool._external_engine_for(entry, small, "vlm")
         assert engine._options.max_context == 32768
 
-        # A configured budget too small for the limit leaves it to Splash too.
+        # The same applies to a fixed memory budget.
         pool._current_model_memory = 0
         global_settings.integrations.splash_max_memory_gb = 4
         engine = pool._external_engine_for(entry, settings, "vlm")
         assert engine._options.max_memory_bytes == 4 * GIB
-        assert engine._options.max_context is None
+        assert engine._options.max_context == 262144
 
-    def test_context_past_the_native_window_needs_room_and_yarn(
+    def test_explicit_context_is_independent_of_the_budget_estimate(
         self, tmp_path, launchers, global_settings, caplog
     ):
         launchers("splash", version="1.4.0")
@@ -2545,21 +2554,21 @@ class TestEnginePool:
         def estimate(context):
             return splash_memory_estimate(entry.model_path, draft, context, "int8")
 
-        assert engine._options.max_context == 1010000
+        assert engine._options.max_context == 2 * 10**6
         assert engine._options.max_memory_bytes == estimate(1010000)
-        assert "YaRN is on" in caplog.text
+        assert "requires YaRN" in caplog.text
 
-        # No room for the longer window: the budget of the native one.
+        # An explicit window can use the remaining room up to the ceiling.
         caplog.clear()
         pool._get_final_ceiling = lambda: estimate(1010000) - 1
         engine = pool._external_engine_for(entry, settings, "vlm")
-        assert engine._options.max_context is None
-        assert engine._options.max_memory_bytes == estimate(262144)
-        assert "YaRN is on" not in caplog.text
+        assert engine._options.max_context == 2 * 10**6
+        assert engine._options.max_memory_bytes == estimate(1010000) - 1
+        assert "requires YaRN" in caplog.text
 
         launchers("splash", version="1.3.2")
         engine = pool._external_engine_for(entry, settings, "vlm")
-        assert engine._options.max_context == 262144
+        assert engine._options.max_context == 2 * 10**6
         assert SplashTarget(_binary("1.7.1"), "Flint", draft).max_context == 262144
 
     async def test_load_counts_the_planned_budget_and_unload_skips_mlx_barrier(
