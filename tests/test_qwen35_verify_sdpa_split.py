@@ -12,11 +12,14 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 from mlx_lm.models.cache import BatchKVCache, KVCache
+from mlx_vlm.models.cache import BatchKVCache as VLMBatchKVCache
 from mlx_vlm.models.qwen3_5 import language as q35
 
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention
 from omlx.patches import live_rows
+from omlx.patches import qwen35_deferred_realign as dr
 from omlx.patches import qwen35_verify_sdpa_split as vs
+from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.patches.qwen35_verify_sdpa_split import (
     _chunked_causal_sdpa,
     _eligible,
@@ -566,3 +569,78 @@ def test_eligible_chunks_at_the_gpu_row_budget(monkeypatch, generation, limit):
     k = mx.random.normal((1, 2, 256, HD)).astype(mx.bfloat16)
     monkeypatch.setattr(vs, "get_apple_gpu_generation", lambda: generation)
     assert _eligible(q, k, None) == limit
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("cls", [BatchKVCache, VLMBatchKVCache])
+def test_unpadded_batch1_cache_uses_verify_split_and_padded_falls_back(cls):
+    apply_batch_kv_capacity_patch()
+    assert apply_qwen35_verify_sdpa_split_patch()
+
+    mx.random.seed(19)
+    q_len, kv_len = 8, 1024
+    q = mx.random.normal((1, HQ, q_len, HD)).astype(mx.bfloat16)
+    k_pair = mx.random.normal((2, HKV, kv_len - q_len, HD)).astype(mx.bfloat16)
+    v_pair = mx.random.normal((2, HKV, kv_len - q_len, HD)).astype(mx.bfloat16)
+    k_step = mx.random.normal((1, HKV, q_len, HD)).astype(mx.bfloat16)
+    v_step = mx.random.normal((1, HKV, q_len, HD)).astype(mx.bfloat16)
+    scale = HD**-0.5
+
+    drained = cls([0, 16])
+    drained.update_and_fetch(k_pair, v_pair)
+    drained.filter(mx.array([0]))
+    k, v = drained.update_and_fetch(k_step, v_step)
+    assert drained.make_mask(q_len) == "causal"
+    ref = _per_row_reference(q, k, v, scale).astype(mx.float32)
+
+    got = q35._qwen3_5_left_padded_attention(
+        q, k, v, cache=drained, scale=scale, mask="causal"
+    )
+    assert got is not None
+    assert mx.abs(ref - got.astype(mx.float32)).max().item() <= 2e-2
+
+    assert (
+        q35._qwen3_5_left_padded_attention(
+            q, k, v, cache=drained, scale=scale, mask=None
+        )
+        is None
+    )
+
+    padded = cls([4])
+    got_padded = q35._qwen3_5_left_padded_attention(
+        q, k, v, cache=padded, scale=scale, mask="causal"
+    )
+    ref_padded = _per_row_reference(
+        q, k[:, :, 4:, :], v[:, :, 4:, :], scale
+    ).astype(mx.float32)
+    assert got_padded is not None
+    assert mx.abs(ref_padded - got_padded.astype(mx.float32)).max().item() <= 2e-2
+    assert mx.abs(ref - got_padded.astype(mx.float32)).max().item() > 1e-2
+
+    rpad = cls([0])
+    rpad._right_padding = mx.array([2])
+    assert (
+        q35._qwen3_5_left_padded_attention(
+            q, k, v, cache=rpad, scale=scale, mask="causal"
+        )
+        is None
+    )
+
+    tailed = cls([0])
+    tailed.__dict__[dr.TAIL] = [2]
+    assert (
+        q35._qwen3_5_left_padded_attention(
+            q, k, v, cache=tailed, scale=scale, mask="causal"
+        )
+        is None
+    )
+
+    class SubBatchKVCache(cls):
+        pass
+
+    assert (
+        q35._qwen3_5_left_padded_attention(
+            q, k, v, cache=SubBatchKVCache([0]), scale=scale, mask="causal"
+        )
+        is None
+    )

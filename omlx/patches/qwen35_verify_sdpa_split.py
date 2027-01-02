@@ -952,7 +952,7 @@ def _eligible(queries, keys, cache) -> int:
     # guard could rule it out, so it crashed instead of falling through.
     if getattr(queries, "ndim", None) != 4 or getattr(keys, "ndim", None) != 4:
         return 0
-    if queries.shape[0] != 1:
+    if queries.shape[0] != 1 or keys.shape[0] != 1:
         return 0
     if cache is not None and hasattr(cache, "bits"):
         return 0
@@ -981,11 +981,32 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
         return False
 
     try:
+        from mlx_lm.models.cache import BatchKVCache as LMBatchKVCache
+        from mlx_vlm.models.cache import BatchKVCache
         from mlx_vlm.models.qwen3_5 import language as q35_lang
 
+        from . import qwen35_deferred_realign as dr
         from .mlx_vlm_mtp import qwen35_verify_attention
     except ImportError:
         return False
+
+    batch_kv_classes = (LMBatchKVCache, BatchKVCache)
+
+    def _unpadded_batch1_cache(cache) -> bool:
+        lp = getattr(cache, "left_padding", None)
+        if lp is None:
+            return True
+        if (
+            type(cache) not in batch_kv_classes
+            or hasattr(cache, "bits")
+            or not isinstance(lp, mx.array)
+            or lp.shape != (1,)
+            or getattr(cache, "_right_padding", None) is not None
+            or dr.tails(cache)
+        ):
+            return False
+        has_left = getattr(cache, "_has_left_padding", None)
+        return not (has_left() if callable(has_left) else bool(mx.any(lp).item()))
 
     if getattr(q35_lang, "_qwen3_5_left_padded_attention", None) is None:
         logger.debug("verify-split: target-verify seam not found; patch skipped")
@@ -1004,11 +1025,14 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
         scale,
         mask,
     ):
-        # Only the batch-1 dense-cache shape is ours; a batch with real left
-        # padding (or anything unexpected) keeps the original behavior.
-        if mask is None or (isinstance(mask, str) and mask == "causal"):
+        # left_padded_decode arrives with mask=None, so batch caches require mask="causal".
+        is_causal = isinstance(mask, str) and mask == "causal"
+        has_lp = getattr(cache, "left_padding", None) is not None
+        if (is_causal or (mask is None and not has_lp)) and _unpadded_batch1_cache(
+            cache
+        ):
             limit = _eligible(queries, keys, cache)
-            if limit and getattr(cache, "left_padding", None) is None:
+            if limit:
                 try:
                     q_len = queries.shape[-2]
                     wide_from = min(limit + 1, _WIDE_MIN_ROWS)
