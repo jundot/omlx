@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -95,7 +96,12 @@ INKLING2_TEXT = {
     "head_dim": 128,
 }
 MUSE_TEXT = dict(splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"])
-NEMOCHONK_TEXT = dict(splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"])
+NEMOCHONK_TEXT = {
+    **splash_mod.SPLASH_FAMILIES["NemoChonk-Nano-95B-A7B"],
+    "model_type": "mistral_large5",
+    "n_routed_experts": 512,
+}
+NEMOCHONK_TEXT.pop("num_experts")
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -529,6 +535,64 @@ class TestCompatibility:
         (model / "config.json").write_text(json.dumps(config))
         assert resolve_splash_target(model, None, [str(draft)])[0] is not None
 
+    def test_nemochonk_mlx_needs_splash_1_9_3_and_72_layer_draft(
+        self, tmp_path, launchers
+    ):
+        quant = {
+            **MLX_4BIT,
+            "language_model.model.layers.3.mlp.switch_mlp.w1": {
+                "group_size": 32,
+                "bits": 4,
+                "mode": "mxfp4",
+            },
+        }
+        text = NEMOCHONK_TEXT
+        model = _write_model(
+            tmp_path / "NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp", text, quant
+        )
+        config = json.loads((model / "config.json").read_text())
+        config["model_type"] = "mistral_large5"
+        config["vision_config"] = {
+            "model_type": "pixtral",
+            "patch_size": 14,
+            "image_size": 1540,
+        }
+        (model / "config.json").write_text(json.dumps(config))
+        draft_40 = _write_draft(tmp_path / "draft-40", text, target_layers=40)
+        draft_72 = _write_draft(tmp_path / "draft-72", text, target_layers=72)
+
+        launchers("splash", version="1.9.2")
+        assert resolve_splash_target(model, None, [str(draft_72)]) == (
+            None,
+            "NemoChonk-Nano-95B-A7B needs Splash 1.9.3 or later",
+        )
+
+        launchers("splash", version="1.9.3")
+        assert splash_mod.splash_draft_to_download(model, None, [str(draft_40)]) == (
+            "tlwu/NemoChonk-Nano-95B-A7B-DFlash2"
+        )
+        target, reason = resolve_splash_target(
+            model, None, [str(draft_40), str(draft_72)]
+        )
+        assert reason == ""
+        assert target.family == "NemoChonk-Nano-95B-A7B"
+        assert target.draft_path == draft_72
+        assert target.max_context == target.native_context == 1048576
+        assert splash_mod.splash_has_vision(config)
+
+        snapshot = stage_model(model, REPO_ID, tmp_path / "hub")
+        assert not (snapshot / "preprocessor_config.json").exists()
+
+        oqh = {**config, "omlx_oqh": {"version": 2, "tensors": {}}}
+        (model / "config.json").write_text(json.dumps(oqh))
+        target, reason = resolve_splash_target(model, None, [str(draft_72)])
+        assert target is None and "oQh" in reason
+
+        pruned = {**config, "text_config": {**text, "n_routed_experts": 256}}
+        (model / "config.json").write_text(json.dumps(pruned))
+        target, reason = resolve_splash_target(model, None, [str(draft_72)])
+        assert target is None and "all 512 routed experts" in reason
+
     def test_flash_next_mlx_checkpoint_explains_gguf_requirement(
         self, tmp_path, launchers
     ):
@@ -563,7 +627,7 @@ class TestCompatibility:
     @pytest.mark.parametrize(
         "text_config, quantization, match",
         [
-            ({**QWEN38_TEXT, "hidden_size": 4096}, None, "Splash serves"),
+            ({**QWEN38_TEXT, "hidden_size": 4096}, None, "models Splash supports"),
             (None, {"bits": 8, "group_size": 64, "lm_head": {"bits": 8}}, "4-bit"),
         ],
     )
@@ -1118,6 +1182,7 @@ class TestGguf:
         assert target.family == "Qwen3.8-27B"
         gguf_bytes = (repo / "Qwen3.8-27B-UD-Q4_K_M.gguf").stat().st_size
         assert splash_mod._weight_bytes(Path(folder)) == gguf_bytes + 512
+        assert splash_mod._weight_bytes(Path(folder), language_only=True) == gguf_bytes
         split = models["Qwen3.8-27B-BF16"].model_path
         assert resolve_splash_target(split, None, [str(draft)]) == (
             None,
@@ -2349,6 +2414,32 @@ class TestEnginePool:
         command = engine._serve_command(9000)
         assert command[command.index("--lora") + 1] == "/a"
 
+    def test_skip_vision_encoder_reaches_splash(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash")
+        pool, entry = _pool(tmp_path)
+        config = Path(entry.model_path) / "config.json"
+        config.write_text(
+            json.dumps({**json.loads(config.read_text()), "vision_config": VISION_CONFIG})
+        )
+        tower = np.zeros(1024, dtype=np.float32)
+        save_file({"vision_tower.w": tower}, str(config.with_name("model.safetensors")))
+
+        full, skipped = (
+            pool._external_engine_for(
+                entry,
+                ModelSettings(external_engine="splash", skip_vision_encoder=skip),
+                "vlm",
+            )
+            for skip in (False, True)
+        )
+
+        assert "--language-only" in skipped._serve_command(9000)
+        assert not skipped.accepts_image_input
+        budgets = [e._options.max_memory_bytes for e in (full, skipped)]
+        assert budgets[0] - budgets[1] == tower.nbytes
+
     def test_lora_adapter_needs_a_splash_that_applies_it(
         self, tmp_path, launchers, global_settings
     ):
@@ -2766,6 +2857,7 @@ class TestAdminAPI:
     ):
         launchers("splash")
         pool, entry = _pool(tmp_path)
+        entry.text_only_size = entry.estimated_size - GIB
 
         rows = {
             info["id"]: admin_routes._external_engines_for_model(pool, info, None)
@@ -2779,13 +2871,13 @@ class TestAdminAPI:
                 "compatible": True,
                 "reason": "",
                 "draft_repo": None,
+                "vision_encoder_bytes": GIB,
             },
             {
                 "id": "transformers",
                 "label": "Transformers",
                 "compatible": False,
-                "reason": "The Transformers engine loads Hugging Face weights, and "
-                "this checkpoint is quantized for MLX",
+                "reason": "Not available for models quantized for MLX",
                 "note": "",
                 "draft_repo": None,
             },
@@ -3246,7 +3338,7 @@ class TestProcessMemory:
 
 
 def _bench_engine(prompt_tokens=10_000) -> MagicMock:
-    engine = MagicMock(lora_adapters=None)
+    engine = MagicMock(lora_adapters=None, deployment=None)
     engine.benchmark_endpoint.return_value = {
         "base_url": "http://127.0.0.1:8123/v1",
         "api_key": "key",
@@ -3301,6 +3393,7 @@ class TestSplashBenchmark:
         pool = MagicMock()
         pool.get_loaded_model_ids.return_value = []
         pool.get_engine = AsyncMock(return_value=_bench_engine(2000))
+        pool.hold_requests = AsyncMock()
         pool._unload_engine = AsyncMock()
         pool.get_entry.return_value = SimpleNamespace(
             model_type="qwen3_5", model_settings=None, model_path=Path("/tmp/model")
@@ -3613,6 +3706,27 @@ class TestVision:
             {"type": "text", "text": "?"},
             {"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
         ]
+
+
+async def test_chat_request_renders_the_prompt_once_off_the_event_loop(tmp_path):
+    engine = _engine(tmp_path)
+    render_threads = []
+
+    def apply_chat_template(messages, **kwargs):
+        render_threads.append(threading.get_ident())
+        return [1, 2, 3]
+
+    engine._tokenizer = SimpleNamespace(apply_chat_template=apply_chat_template)
+    messages = [{"role": "user", "content": "hi"}]
+
+    count, prepared = await srv._prepare_prompt_off_loop(
+        engine, srv._prepare_chat_prompt_for_request, messages
+    )
+    srv._chat_prompt_opens_thinking(engine, messages, {"_prepared_prompt": prepared})
+
+    assert count == 3
+    assert len(render_threads) == 1
+    assert render_threads[0] != threading.get_ident()
 
 
 # -- later system messages (#4697) -------------------------------------------------

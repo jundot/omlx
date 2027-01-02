@@ -62,9 +62,10 @@ _SOLVE = (
         qk[8 * i + r][4 * j + c] = reads[i][j];
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    const int from = lane;
-    if (from >= BLOCK) return;
-    for (int hv = hk * (HV / HK); hv < (hk + 1) * (HV / HK); hv++) {
+    constexpr int heads = HV / HK;
+    const int from = lane % BLOCK;
+    for (int head = lane / BLOCK; head < heads; head += 32 / BLOCK) {
+        const int hv = hk * heads + head;
         float gate[BLOCK], rate[BLOCK], kept[BLOCK], solved[BLOCK], fall = 1, fallen = 1;
         UNROLL for (int i = 0; i < BLOCK; i++) {
             const size_t at = (size_t)(first + i) * HV + hv;
@@ -98,7 +99,7 @@ _SCAN = (
     + """
     const int hv = threadgroup_position_in_grid.y, hk = hv / (HV / HK);
     const int rows = q_shape[1], blocks = coefficients_shape[1];
-    const size_t value_row = (size_t)hv * 128 + 8 * threadgroup_position_in_grid.x + r;
+    const size_t value_row = (size_t)hv * 128 + 8 * (thread_position_in_grid.x / 32) + r;
     const size_t stride = (size_t)HK * 128, value_stride = (size_t)HV * 128;
     const device ushort* key = (const device ushort*)k + hk * 128;
     const device ushort* query = (const device ushort*)q + hk * 128;
@@ -229,7 +230,7 @@ def gated_delta_blocks(
         inputs=[q, k, v, state.astype(mx.float32), coefficients],
         template=template,
         grid=(32 * _DIM // _VALUE_ROWS, hv, 1),
-        threadgroup=(32, 1, 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[v.shape, state.shape],
         output_dtypes=[v.dtype, mx.float32],
     )

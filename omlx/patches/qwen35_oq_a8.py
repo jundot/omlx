@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import importlib
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,6 +46,7 @@ _MIN_TOKENS_DEFAULT = 128
 # Attached by apply_qwen35_oq_a8_patch() to the modules of one loaded model.
 # Its presence is the opt-in.
 _CONFIG_ATTR = "_omlx_oq_a8_config"
+_TAIL: ContextVar[OqA8Config | None] = ContextVar("glimmer_a8_tail", default=None)
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,18 @@ class OqA8Config:
     """One model's oQ A8 settings, as the engine passed them in."""
 
     min_tokens: int = _MIN_TOKENS_DEFAULT
+
+    def accepts(self, rows: int) -> bool:
+        return rows > 1 and (rows >= self.min_tokens or _TAIL.get() is self)
+
+    @contextmanager
+    def continuation(self):
+        """Keep this model's projections on A8 for the tail of a long prompt."""
+        token = _TAIL.set(self)
+        try:
+            yield
+        finally:
+            _TAIL.reset(token)
 
 
 def _config_for(module: Any) -> OqA8Config | None:
@@ -137,6 +152,7 @@ def _layout_for_bits(bits: int) -> int:
 # window per row and prefers a smaller tile.
 _DEFAULT_VARIANT_Q4 = 806
 _DEFAULT_VARIANT_Q5 = 800
+_GLIMMER_Q6_TAIL = 806
 
 _VARIANT_MIN = 800
 
@@ -330,6 +346,9 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
     from omlx.custom_kernels.quant_matmul import fast
 
     weight, scales, biases = _prepared_weights(linear)
+    active = _TAIL.get()
+    tail = active is not None and getattr(linear, _CONFIG_ATTR, None) is active
+    short_q6 = tail and plan.bits == 6 and stage.sa.size <= 32
     return fast.oq_a8_qmm_t(
         stage.qa,
         stage.sa,
@@ -339,7 +358,7 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
         biases,
         plan.bits,
         plan.act_mode,
-        plan.variant,
+        _GLIMMER_Q6_TAIL if short_q6 else plan.variant,
         packed=plan.packed,
     )
 
@@ -368,7 +387,7 @@ def _shape_eligible(x: mx.array, config: OqA8Config) -> bool:
         return False
     if verify_is_armed():
         return False
-    if x.shape[-2] <= 1 or x.shape[-2] < config.min_tokens:
+    if not config.accepts(x.shape[-2]):
         return False
     return x.shape[-1] % _GROUP_SIZE == 0
 
@@ -385,6 +404,9 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
         return None
 
     gate, up, down = mlp.gate_proj, mlp.up_proj, mlp.down_proj
+    trellis = getattr(down, "trellis_swiglu", None)
+    if trellis is not None and activation is _swiglu():
+        return trellis(x, gate, up)
     gate_plan = classify_linear(gate)
     up_plan = classify_linear(up)
     down_plan = classify_linear(down)
@@ -487,12 +509,7 @@ def _make_patched_mlp(orig_call):
     def patched(self, x, *args, **kwargs):
         # Skip single-token decoding before probing kernels or importing SwiGLU.
         config = getattr(self, _CONFIG_ATTR, None)
-        if (
-            config is None
-            or x.ndim < 3
-            or x.shape[-2] <= 1
-            or x.shape[-2] < config.min_tokens
-        ):
+        if config is None or x.ndim < 3 or not config.accepts(x.shape[-2]):
             return orig_call(self, x, *args, **kwargs)
         target_verify = bool(kwargs.get("target_verify", False))
         if args and isinstance(args[0], bool):
@@ -585,12 +602,7 @@ def oq_a8_muse_projections(
 def _make_patched_muse_attention(orig_call):
     def patched(self, x, mask=None, cache=None):
         config = getattr(self, _CONFIG_ATTR, None)
-        if (
-            config is None
-            or x.ndim < 3
-            or x.shape[-2] <= 1
-            or x.shape[-2] < config.min_tokens
-        ):
+        if config is None or x.ndim < 3 or not config.accepts(x.shape[-2]):
             return orig_call(self, x, mask=mask, cache=cache)
         o_plan = classify_linear(self.o_proj)
         if o_plan is None:
@@ -634,6 +646,7 @@ def _make_patched_muse_attention(orig_call):
             cache=cache,
             scale=self.scale,
             mask=mask,
+            int8=self.glimmer_int8_prefill,
             sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)

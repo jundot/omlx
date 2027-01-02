@@ -16,9 +16,9 @@ signs into fp16; ``UNROTATE``: input Hadamard and signs into bf16) and the
 rows run through one MLX matmul, so no input rotation and no per-row-tile
 decode remain.
 
-``quantize`` and ``a8`` serve A8 prefill in the rotated basis: rows as int8
-with one scale per 512 columns, the matrix decoded once per call to its code
-bytes (``EXPAND_BYTES``), and an int8 tensor-unit product (``GEMM_A8``).
+``quantize`` and ``a8`` serve A8 prefill in the rotated basis with one scale
+per 512 columns. ``GEMM_A8`` decodes short products in registers. Larger
+products reuse the code bytes from ``EXPAND_BYTES`` across row tiles.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from __future__ import annotations
 import functools
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from ...utils.hardware import get_apple_gpu_generation
 from ..nax import is_nax_available
@@ -33,7 +34,7 @@ from ..nax_tiles import NAX_TILE_HEADER
 from . import codes
 from .gemv import int_input
 
-ROTATE = r"""
+_ROTATE_INPUT = r"""
     constexpr int T = ROT / 16;
     constexpr int G = ROT / 512;
     threadgroup float xs[ROT];
@@ -70,6 +71,9 @@ ROTATE = r"""
     }
     #pragma unroll
     for (int j = 0; j < 16; ++j) xs[tid * 16 + j] = v[j];
+"""
+
+_ROTATE_SUM = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float sc = rsqrt(float(ROT));
     float gs[G];
@@ -106,9 +110,11 @@ ROTATE = r"""
     if (int(tid) < G) {
         float t = 0.0f;
         for (int q = 0; q < T / 32; ++q) t += csum[q][tid];
-        xsumo[m * (K / 512) + b * G + int(tid)] = t;
+        xsumo[m * (K / 512) + rb / 512 + int(tid)] = t;
     }
 """
+
+ROTATE = _ROTATE_INPUT + _ROTATE_SUM
 
 ROTATE_SMALL = r"""
     constexpr int T = ROT / 16;
@@ -222,11 +228,9 @@ GEMM_NAX = r"""
         for (int kk1 = 0; kk1 < BK; kk1 += SK) {
             NAXTile<half, TM, TK> Atile;
             NAXTile<half, TN, TK> Btile;
-            volatile int compiler_barrier;
             Atile.load(xa + k + kk1, K);
             Btile.template load<half, BKP, 1>(Ws + tn * BKP + kk1);
             tile_matmad_nax(Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
-            (void)compiler_barrier;
         }
     }
 
@@ -515,20 +519,147 @@ UNROTATE_SMALL = r"""
     for (int j = 0; j < 16; ++j) om[j] = bfloat(((sbits >> j) & 1u) ? -v[j] * sc : v[j] * sc);
 """
 
-EXPAND_BYTES = r"""
+_BYTE_GROUP = r"""
+    uint quads[16];
     constexpr int W4 = W / 4, NB = W4 - 4;
     #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
-    const int R = int(thread_position_in_grid.y);
-    const int C = int(thread_position_in_grid.x) >> 2, dg = int(thread_position_in_grid.x) & 3;
     const device uint4* tp = (const device uint4*)w + size_t(R) * (K / 16) * W4 + (C >> 5) * (W4 * 32) + (C & 31);
     const uint4 c = tp[dg * 32];
     const uint pv = NB > 0 ? BWORDG(tp, dg == 0 ? 4 * NB - 1 : NB * dg - 1, 32) : tp[((dg + 3) & 3) * 32].w;
     uint e[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) e[i] = i < NB ? BWORDG(tp, NB * dg + i, 32) : 0u;
-    device uint* o = (device uint*)(y + size_t(R * 16 + 4 * dg) * K + C * 16);
+    if constexpr (NB == 6) {
+        const int offset = 4 + (NB * dg) / 4;
+        const uint4 a = tp[offset * 32], b = tp[(offset + 1) * 32];
+        const uint4 u = (dg & 1) ? uint4(a.zw, b.xy) : a;
+        const uint2 v = (dg & 1) ? b.zw : b.xy;
+        for (int i = 0; i < 4; ++i) e[i] = u[i];
+        e[4] = v.x; e[5] = v.y;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) e[i] = i < NB ? BWORDG(tp, NB * dg + i, 32) : 0u;
+    }
 STORE
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        o[t * STRIDE] = uint4(quads[t], quads[t + 4], quads[t + 8], quads[t + 12]);
+    }
 """
+
+EXPAND_BYTES = r"""
+    const int R = int(thread_position_in_grid.y);
+    const int C = int(thread_position_in_grid.x) >> 2, dg = int(thread_position_in_grid.x) & 3;
+    const int lane = ((R & 1) * 4 + dg) * 4 + (C & 3);
+    device uint4* o = (device uint4*)(y + size_t(R / 2) * 32 * K) + (C / 4) * 128 + lane;
+    constexpr int STRIDE = 32;
+"""
+
+_NORM = r"""
+        float ss = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) ss += float(y[i]) * float(y[i]);
+        const float inv = metal::precise::rsqrt(simd_sum(ss) / 128.0f + float(eps));
+        const bfloat4 w = *(const device bfloat4*)(norm_w + lane * 4);
+        y = w * bfloat4(float4(y) * inv);
+"""
+
+_GATE = r"""
+        const ushort4 ids = *(const device ushort4*)(gate + at);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) y[i] = bfloat(float(y[i]) * float(silu[ids[i]]));
+"""
+
+_ROTATE_512 = r"""
+    constexpr int G = (ROT + 511) / 512, T = 32 * G;
+    threadgroup float xs[ROT];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const int m = int(pos.x);
+    const int b = int(pos.y) * G + int(sg);
+    float v[16];
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const int col = b * 512 + h * 128 + int(lane) * 4;
+        const size_t at = size_t(m) * K + col;
+        const uint bits = isign[col / 32] >> (col % 32);
+        bfloat4 y = *(const device bfloat4*)(x + at);
+        ACTIVATE
+        float u[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) u[i] = ((bits >> i) & 1u) ? -float(y[i]) : float(y[i]);
+        fwht128_simd<ROT>(u, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[h * 4 + i] = u[i];
+    }
+    #pragma unroll
+    for (int h = 4; h < 16 && h * 32 < ROT; h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if ((i & h) == 0) {
+                const float a = v[i], c = v[i + h];
+                v[i] = a + c;
+                v[i + h] = a - c;
+            }
+        }
+    }
+"""
+
+_GATED_ROTATE = (
+    "    const uint2 pos = threadgroup_position_in_grid.yx;\n"
+    + _ROTATE_512.replace("ACTIVATE", _GATE)
+    + r"""
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) xs[sg * 512 + (j / 4) * 128 + lane * 4 + j % 4] = v[j];
+    const int rb = int(pos.y) * ROT;
+    device half* om = y + size_t(m) * K + rb;
+    threadgroup float csum[T / 32][G];
+"""
+    + _ROTATE_SUM
+)
+
+_QUANTIZE_PACKED = (
+    "    const uint2 pos = threadgroup_position_in_grid.xy;\n"
+    + _ROTATE_512
+    + r"""
+    #pragma unroll
+    for (int h = 1; h < G; h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) xs[i * T + tid] = v[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float t = xs[i * T + (tid ^ (h * 32))];
+            v[i] = (sg & h) ? t - v[i] : v[i] + t;
+        }
+        if (2 * h < G) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    half4 values[4];
+    half top = 0.0h;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 z = float4(v[4*i], v[4*i+1], v[4*i+2], v[4*i+3]);
+        values[i] = half4(z * rsqrt(float(ROT)));
+        const half4 a = abs(values[i]);
+        top = max(top, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    const float scale = max(float(simd_max(top)), 1e-8f) / 127.0f;
+    int sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int4 c = int4(rint(float4(values[i]) / scale));
+        sum += c.x + c.y + c.z + c.w;
+        // Each NAX lane reads four rows eight apart for the same four K columns.
+        const int g = b * 8 + i * 2 + lane / 16;
+        const int frag = (lane % 4) * 32 + (m % 8) * 4 + (lane / 4) % 4;
+        const size_t dst = size_t(m / BM) * BM * K + g * BM * 64 + frag * 16 + (m % BM / 8) * 4;
+        *(device char4*)(q + dst) = char4(c);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        qs[m * (K / 512) + b] = scale;
+        qsum[m * (K / 512) + b] = scale * float(sum);
+    }
+"""
+)
 
 QUANTIZE = r"""
     constexpr int V = G / 128;
@@ -561,7 +692,7 @@ QUANTIZE = r"""
 
 GEMM_A8 = r"""
     using namespace omlx_nax;
-    constexpr int BM = 32, BN = 128, G = K / 512;
+    constexpr int BN = 128, G = K / 512;
     threadgroup float Cs[BM * BN];
     threadgroup float xsr_t[BM];
     const uint lid = thread_position_in_threadgroup.x;
@@ -570,8 +701,8 @@ GEMM_A8 = r"""
     const int y_row = int(threadgroup_position_in_grid.y) * BM;
     const int y_col = int(threadgroup_position_in_grid.x) * BN;
     const short2 sc = BaseNAXFrag::get_coord();
-    const device int8_t* xp = x + size_t(y_row + sc.y) * K + 4 * sc.x;
-    const device int8_t* wp = w + size_t(y_col + 32 * sgid + sc.y) * K + 4 * sc.x;
+    const device int8_t* xp = x + size_t(y_row) * K + sc.y * 64 + 4 * sc.x;
+    const int base = y_col + 32 * sgid;
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -588,19 +719,32 @@ GEMM_A8 = r"""
     for (int b = 0; b < G; ++b) {
         OMLX_NAX_UNROLL
         for (int i = 0; i < 16; ++i) { acc0[i] = 0; acc1[i] = 0; }
+        UNROLL_GROUPS
         for (int g = 8 * b; g < 8 * b + 8; ++g) {
+            uint4 o[4];
+            if constexpr (DIRECT) {
+                constexpr int STRIDE = 1;
+                const int R = (base >> 4) + (sc.y >> 2);
+                const int C = 4 * g + (sc.x >> 2), dg = sc.y & 3;
+                LOAD_GROUP
+            } else {
+                const int lane = 4 * sc.y + (sc.x >> 2);
+                const device uint4* wp = (const device uint4*)w + size_t(base) * (K / 16) + g * 128 + lane;
+                OMLX_NAX_UNROLL
+                for (int t = 0; t < 4; ++t) o[t] = wp[t * 32];
+            }
             OMLX_NAX_UNROLL
             for (int t = 0; t < 4; ++t) {
                 OMLX_NAX_UNROLL
                 for (int q = 0; q < 4; ++q) {
-                    const char4 v = as_type<char4>(((const device uint*)(wp + size_t(8 * q) * K + 64 * g))[t]);
+                    const char4 v = as_type<char4>(o[t][q]);
                     ct_b[4 * q] = v.x; ct_b[4 * q + 1] = v.y; ct_b[4 * q + 2] = v.z; ct_b[4 * q + 3] = v.w;
                 }
                 OMLX_NAX_UNROLL
                 for (int h = 0; h < 2; ++h) {
                     OMLX_NAX_UNROLL
                     for (int q = 0; q < 2; ++q) {
-                        const char4 v = as_type<char4>(((const device uint*)(xp + size_t(16 * h + 8 * q) * K + 64 * g))[t]);
+                        const char4 v = as_type<char4>(((const device uint*)(xp + (BM * g + 8 * t) * 64))[2 * h + q]);
                         ct_a[4 * q] = v.x; ct_a[4 * q + 1] = v.y; ct_a[4 * q + 2] = v.z; ct_a[4 * q + 3] = v.w;
                     }
                     if (h == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
@@ -621,18 +765,21 @@ GEMM_A8 = r"""
         for (int b = 0; b < G; ++b) t += xsum[size_t(y_row + int(lid)) * G + b];
         xsr_t[lid] = t * CENTRE;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     OMLX_NAX_UNROLL
     for (int i = 0; i < 32; ++i) {
         const int row = 16 * (i >> 4) + sc.y + 8 * ((i & 7) >> 2);
-        const int col = 32 * sgid + 16 * ((i & 15) >> 3) + sc.x + (i & 3);
-        Cs[row * BN + col] = (cf[i >> 4][i & 15] - xsr_t[row]) * rs[y_col + col];
+        const int j = 16 * ((i & 15) >> 3) + sc.x + (i & 3);
+        Cs[row * BN + 32 * sgid + j] = cf[i >> 4][i & 15];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint sb = (osign[(y_col >> 5) + (slid >> 3)] >> ((4 * slid) & 31)) & 15u;
+    const float4 scales = *(const device float4*)(rs + y_col + 4 * slid);
     for (int row = sgid; row < BM; row += 4) {
-        const float4 v = *(threadgroup float4*)(Cs + row * BN + 4 * slid);
-        float z[4] = {v.x, v.y, v.z, v.w};
+        // Each Trellis group decodes four adjacent rows, while NAX places them eight columns apart.
+        const int col = (slid / 8) * 32 + slid % 8;
+        float z[4];
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 4; ++i) z[i] = (Cs[row * BN + col + 8 * i] - xsr_t[row]) * scales[i];
         fwht128_simd(z, slid);
         OMLX_NAX_UNROLL
         for (int q = 0; q < 4; ++q) z[q] = ((sb >> q) & 1u) ? -z[q] : z[q];
@@ -645,15 +792,15 @@ GEMM_A8 = r"""
 _KERNELS: dict = {}
 
 
-def rotate_kernel(small: bool):
-    key = "rotate_small" if small else "rotate"
+def rotate_kernel(small: bool, gated: bool = False):
+    key = "rotate_gate" if gated else "rotate_small" if small else "rotate"
     if key not in _KERNELS:
         _KERNELS[key] = mx.fast.metal_kernel(
             name=f"omlx_trellis_{key}",
-            input_names=["x", "isign"],
+            input_names=["x", "isign"] + (["gate", "silu"] if gated else []),
             output_names=["y", "xsumo"],
             header=codes.HELPERS,
-            source=ROTATE_SMALL if small else ROTATE,
+            source=_GATED_ROTATE if gated else ROTATE_SMALL if small else ROTATE,
         )
     return _KERNELS[key]
 
@@ -722,18 +869,22 @@ def _gemm_kernel(code: str, nax: bool):
     return _KERNELS[key]
 
 
+def _byte_group(code: str) -> str:
+    stores = "\n".join(
+        f"    {{ {codes.quad_d(code, i)} quads[{i}] = d ^ 0x80808080u; }}"
+        for i in range(16)
+    )
+    return _BYTE_GROUP.replace("STORE", stores)
+
+
 def _bytes_kernel(code: str):
     key = ("bytes", code)
     if key not in _KERNELS:
-        store = "\n".join(
-            f"    {{ {codes.quad_d(code, ql)} o[{ql >> 2} * (K / 4) + {ql & 3}] = d ^ 0x80808080u; }}"
-            for ql in range(16)
-        )
         _KERNELS[key] = mx.fast.metal_kernel(
             name=f"omlx_trellis_bytes_{code}",
             input_names=["w"],
             output_names=["y"],
-            source=EXPAND_BYTES.replace("STORE", store),
+            source=EXPAND_BYTES + _byte_group(code),
         )
     return _KERNELS[key]
 
@@ -758,15 +909,47 @@ def quantize_rows(x: mx.array, group: int) -> tuple[mx.array, mx.array, mx.array
     )
 
 
-def _a8_kernel(code: str):
-    key = ("a8", code)
+@functools.cache
+def _silu_table(normalized: bool) -> mx.array:
+    # mlx-vlm: the GDN norm takes its gate SiLU in fp32, the MLP rounds it to bf16.
+    gate = mx.arange(65536, dtype=mx.uint16).view(mx.bfloat16)
+    silu = nn.silu(gate.astype(mx.float32) if normalized else gate)
+    mx.eval(silu)
+    return silu
+
+
+@functools.cache
+def _quantize_kernel(gated: bool, normalized: bool):
+    names = ["x", "isign"]
+    activation = ""
+    if gated:
+        names.extend(["gate", "silu"])
+        if normalized:
+            names.extend(["norm_w", "eps"])
+            activation = _NORM
+        activation += _GATE
+    return mx.fast.metal_kernel(
+        name=f"omlx_trellis_quantize_{len(names)}",
+        input_names=names,
+        output_names=["q", "qs", "qsum"],
+        header=codes.HELPERS,
+        source=_QUANTIZE_PACKED.replace("ACTIVATE", activation),
+    )
+
+
+def _a8_kernel(code: str, direct: bool):
+    key = ("a8", code, direct)
     if key not in _KERNELS:
+        source = GEMM_A8.replace("LOAD_GROUP", _byte_group(code) if direct else "")
+        source = source.replace(
+            "UNROLL_GROUPS", "" if direct else "#pragma clang loop unroll_count(2)"
+        )
         _KERNELS[key] = mx.fast.metal_kernel(
-            name=f"omlx_trellis_gemm_a8_{code}",
+            name=f"omlx_trellis_gemm_a8_{code}{'_direct' if direct else ''}",
             input_names=["w", "x", "xs", "xsum", "rs", "osign"],
             output_names=["y"],
             header=NAX_TILE_HEADER + codes.HELPERS,
-            source=GEMM_A8.replace("CENTRE", f"({codes.CENTRE[code] - 128.0!r}f)"),
+            source=source.replace("CENTRE", f"({codes.CENTRE[code] - 128.0!r}f)"),
         )
     return _KERNELS[key]
 
@@ -775,6 +958,8 @@ EXPAND_ROWS = 4096
 EXPAND_ROWS_SIMD = 1536
 _M3_GENERATION = 15
 A8_ROWS = 256
+_A8_BM = 32
+_A8_DIRECT_ROWS = 640
 
 
 @functools.cache
@@ -843,27 +1028,49 @@ class DensePrefill:
         ``t6`` stays on fp16: int8 rows add a quarter to its rounding error."""
         return self.nax and m >= A8_ROWS and self.k % 512 == 0 and self.code != "t6"
 
-    def quantize(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
-        """Rotated int8 rows, padded to whole tiles, with a scale and a scaled
-        sum per 512 columns."""
-        return quantize_rows(self.rotate(x)[0], 512)
+    def quantize(
+        self, x: mx.array, gate: mx.array | None = None, norm: nn.Module | None = None
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Pack rotated A8 tiles, optionally applying the MLP or normalized GDN gate."""
+        m = x.shape[0]
+        mp = (m + _A8_BM - 1) // _A8_BM * _A8_BM
+        g = self.k // 512
+        kernel = _quantize_kernel(gate is not None, norm is not None)
+        inputs = [x, self.isign]
+        if gate is not None:
+            inputs.extend([gate, _silu_table(norm is not None)])
+        if norm is not None:
+            inputs.extend([norm.weight, mx.array(norm.eps, dtype=mx.float32)])
+        block = max(512, self.rot_in)
+        threads = block // 16
+        return kernel(
+            inputs=inputs,
+            template=[("K", self.k), ("BM", _A8_BM), ("ROT", self.rot_in)],
+            grid=(m * threads, self.k // block, 1),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[(mp, self.k), (mp, g), (mp, g)],
+            output_dtypes=[mx.int8, mx.float32, mx.float32],
+        )
 
     def a8(self, m: int, quantized: tuple[mx.array, mx.array, mx.array]) -> mx.array:
-        """The product with the ``m`` rows ``quantize`` packed, on int8 weights
-        decoded for one call."""
+        """Multiply the ``m`` rows ``quantize`` packed by the trellis matrix."""
         mp = quantized[0].shape[0]
-        (w,) = _bytes_kernel(self.code)(
-            inputs=[self.words],
-            template=[("K", self.k), ("W", codes.SPEC[self.code]["W"])],
-            grid=(self.k // 4, self.n // 16, 1),
-            threadgroup=(32, 8, 1),
-            output_shapes=[(self.n, self.k)],
-            output_dtypes=[mx.int8],
-        )
-        (y,) = _a8_kernel(self.code)(
+        direct = mp <= _A8_DIRECT_ROWS
+        dims = [("K", self.k), ("W", codes.SPEC[self.code]["W"])]
+        w = self.words
+        if not direct:
+            (w,) = _bytes_kernel(self.code)(
+                inputs=[w],
+                template=dims,
+                grid=(self.k // 4, self.n // 16, 1),
+                threadgroup=(32, 8, 1),
+                output_shapes=[(self.n, self.k)],
+                output_dtypes=[mx.int8],
+            )
+        (y,) = _a8_kernel(self.code, direct)(
             inputs=[w, *quantized, self.rs, self.osign],
-            template=[("N", self.n), ("K", self.k)],
-            grid=(self.n, mp // 32, 1),
+            template=[*dims, ("N", self.n), ("BM", _A8_BM), ("DIRECT", direct)],
+            grid=(self.n, mp // _A8_BM, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(mp, self.n)],
             output_dtypes=[mx.bfloat16],
@@ -875,15 +1082,23 @@ class DensePrefill:
             return 32
         return 16 if m <= 16 else 32 if m <= 32 else 64
 
-    def rotate(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    def rotate(
+        self, x: mx.array, gate: mx.array | None = None
+    ) -> tuple[mx.array, mx.array]:
         """``x~`` and its per-512-column sums, padded to whole row tiles."""
         m, ro = x.shape[0], self.rot_in
         bm = self._bm(m)
         mp = (m + bm - 1) // bm * bm
-        return rotate_kernel(ro < 512)(
-            inputs=[x.view(mx.uint16), self.isign],
+        if gate is None:
+            inputs = [x.view(mx.uint16), self.isign]
+            launch = rotation_launch(m, self.k, ro)
+        else:
+            inputs = [x, self.isign, gate, _silu_table(False)]
+            launch = dict(grid=(self.k // 16, m, 1), threadgroup=(ro // 16, 1, 1))
+        return rotate_kernel(ro < 512, gate is not None)(
+            inputs=inputs,
             template=[("K", self.k), ("ROT", ro)],
-            **rotation_launch(m, self.k, ro),
+            **launch,
             output_shapes=[(mp, self.k), (mp * (self.k // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )

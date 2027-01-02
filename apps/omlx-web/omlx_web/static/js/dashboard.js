@@ -537,7 +537,6 @@
             updateAvailable: false,
             latestVersion: null,
             releaseUrl: null,
-            versionHover: false,
             _updateCheckTimer: null,
 
             // HF Downloader state
@@ -709,6 +708,7 @@
             benchPromptLengths: { 1024: true, 4096: true, 8192: false, 16384: false, 32768: false, 65536: false, 131072: false, 200000: false },
             benchBatchSizes: { 2: true, 4: true, 8: false },
             benchForceLmEngine: false,
+            benchHoldRequests: true,
             benchAdvancedOptionsOpen: false,
             benchExternalEnabled: false,
             // Shared external endpoint settings (persisted in localStorage,
@@ -729,7 +729,6 @@
             benchShowMetrics: false,
             benchShowText: false,
             benchCopied: false,
-            benchTip: null,
             benchDeviceInfo: null,
             benchUploadResults: [],
             benchUploadDone: null,
@@ -1074,6 +1073,7 @@
                 if (tab === 'cluster' && !this.globalSettings.server.distributed_inference_active) return;
                 this.mainTab = tab;
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
             },
 
             handleMainTabKeydown(event) {
@@ -1114,6 +1114,7 @@
                 this.mainTab = 'settings';
                 if (tab === 'theme') this.initCustomThemeEditor();
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
             },
 
             settingsGoToSection(id) {
@@ -1228,6 +1229,7 @@
                 this.modelsTab = tab;
                 this.mainTab = 'models';
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
                 if (tab === 'quantizer') {
                     this.loadOQModels();
                 }
@@ -2106,30 +2108,6 @@
                 } finally {
                     this.refreshingPresets = false;
                 }
-            },
-
-            // Floating tooltip shared by preset/profile pills (position:fixed escapes
-            // the scroll container's overflow clipping, unlike absolute+group-hover).
-            tip: { visible: false, text: '', x: 0, y: 0 },
-
-            showTip(el, text) {
-                if (!text) return;
-                // A tooltip must share the dialog's top layer to remain visible.
-                const tooltip = this.$refs.floatingTooltip;
-                const container = el.closest('dialog') || this.$root;
-                if (tooltip.parentElement !== container) {
-                    Alpine.mutateDom(() => container.appendChild(tooltip));
-                }
-                const rect = el.getBoundingClientRect();
-                this.tip = {
-                    visible: true,
-                    text: text,
-                    x: rect.left + rect.width / 2,
-                    y: rect.bottom + 6,
-                };
-            },
-            hideTip() {
-                this.tip.visible = false;
             },
 
             isDiffusionModel(model) {
@@ -3839,7 +3817,7 @@
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
                 }
-                if (this.selectedModel?.skip_vision_encoder_supported) {
+                if (this.visionEncoderBytes()) {
                     payload.skip_vision_encoder = !!ms.skip_vision_encoder;
                 }
                 if (isDiffusion) {
@@ -5020,6 +4998,14 @@
                 return this.firstUsableExternalEngine() || this.modelSettings.external_engines?.[0]?.id || '';
             },
 
+            visionEncoderBytes() {
+                const id = this.effectiveExternalEngine();
+                const server = id
+                    ? this.modelSettings.external_engines.find(e => e.id === id)
+                    : this.selectedModel;
+                return server?.vision_encoder_bytes || 0;
+            },
+
             externalEngineDraftRepo() {
                 const engines = this.modelSettings.external_engines || [];
                 const engine = engines.find(e => e.id === this.effectiveExternalEngine()) || engines[0];
@@ -5400,8 +5386,11 @@
             startStatsRefresh() {
                 this.stopStatsRefresh();
                 this.loadStats();
-                this._statsRefreshTimer = setInterval(() => {
-                    this.loadStats(false);
+                this._statsRefreshTimer = setInterval(async () => {
+                    if (this._statsRefreshPending) return;
+                    this._statsRefreshPending = true;
+                    await this.loadStats(false);
+                    this._statsRefreshPending = false;
                 }, 500);
             },
 
@@ -5476,11 +5465,14 @@
                 return Math.max(0, Math.round(bytes)) + ' B';
             },
 
+            formatTokenSpeed(value, digits = 1) {
+                return Number(value).toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits }) + ' tok/s';
+            },
             formatTokenCount(n) {
                 const compact = window.omlxCount?.eastAsian?.(n);
                 if (compact != null) return compact;
                 if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
-                if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+                if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
                 return String(n);
             },
 
@@ -5514,10 +5506,10 @@
             },
 
             activityDotClass(seconds) {
-                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-400 animate-pulse';
-                if (seconds < 15) return 'bg-green-400 animate-pulse';
-                if (seconds < 30) return 'bg-amber-400 animate-pulse';
-                return 'bg-red-400';
+                if (seconds == null || !Number.isFinite(seconds)) return 'bg-green-500 animate-pulse';
+                if (seconds < 15) return 'bg-green-500 animate-pulse';
+                if (seconds < 30) return 'bg-amber-500 animate-pulse';
+                return 'bg-red-500';
             },
 
             get runtimeHotCachePercent() {
@@ -5784,6 +5776,7 @@
                     generation_length: 128,
                     batch_sizes: batchSizes,
                     force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
+                    hold_other_requests: this.benchExternalEnabled ? false : this.benchHoldRequests,
                     external: this.benchExternalEnabled ? this.externalRequestBody() : null,
                 });
 
@@ -6485,6 +6478,7 @@
                             model_id: data.model_id,
                             context_profile: data.context_profile || 'code_python',
                             force_lm_engine: !!data.force_lm_engine,
+                            hold_other_requests: !!data.hold_other_requests,
                             external: !!data.external,
                         };
                         return;
@@ -6526,6 +6520,7 @@
                 } else {
                     this.benchModelId = data.model_id;
                     this.benchForceLmEngine = !!data.force_lm_engine;
+                    this.benchHoldRequests = !!data.hold_other_requests;
                     this.benchExternalEnabled = false;
                 }
             },
@@ -6548,6 +6543,7 @@
                     ane_aligned_prompt: 'bench.upload_skipped.reason_ane_aligned_prompt',
                     custom_generation_length: 'bench.upload_skipped.reason_custom_generation_length',
                     lora_adapter: 'bench.upload_skipped.reason_lora_adapter',
+                    cluster: 'bench.upload_skipped.reason_cluster',
                 };
                 return window.t(keys[reason] || 'bench.upload_skipped.reason_default');
             },
@@ -6590,6 +6586,7 @@
                 this.benchTab = tab;
                 this.mainTab = 'bench';
                 this.syncTabStateToUrl();
+                window.scrollTo({ top: 0 });
                 if (tab === 'throughput') {
                     this.loadBenchDeviceInfo();
                     this.loadBenchState();
@@ -7613,7 +7610,7 @@
                                 ? 'settings.resource.guard_tier.breakdown_custom_kernel_limit'
                                 : 'settings.resource.guard_tier.breakdown_custom'
                         )
-                        .replace('{custom_gb}', bold(custom))
+                        .replace('{custom_gb}', `<strong>${(custom / GB).toFixed(1)}</strong>`)
                         .replace('{ceiling}', bold(ceiling));
                 }
 
@@ -8299,7 +8296,6 @@
 
             openCustomThemeSettings() {
                 this.setSettingsTab('theme');
-                window.scrollTo({ top: 0 });
             },
 
             applyTheme() {
@@ -8652,7 +8648,7 @@
                 const pct = Math.round(task.progress || 0);
                 const dlGB = (task.downloaded_size / (1024 ** 3)).toFixed(1);
                 const totalGB = (task.total_size / (1024 ** 3)).toFixed(1);
-                const base = `${pct}% \u00b7 ${dlGB} GB / ${totalGB} GB \u00b7 ${this.formatSpeed(task)}`;
+                const base = `${pct}% \u00b7 ${dlGB} GB / ${totalGB} GB` + ` \u00b7 ${this.formatSpeed(task)}`;
                 const eta = this.formatEta(task.eta_seconds);
                 return eta ? `${base} \u00b7 ${eta}` : base;
             },
@@ -8872,7 +8868,7 @@
             oqSelectedModelHasNgramTable() {
                 const type = (this.oqSelectedModelType() || '')
                     .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
-                return type === 'deepseek_v41' || type === 'qwen4_exp' || type === 'qwen4_moe';
+                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro', 'agnes_moe'].includes(type);
             },
 
             oqPreservesNgram() {
@@ -9315,9 +9311,9 @@
             // Roomy, getting full, tight.
             recMemoryBarClass(item) {
                 const share = this.recMemoryShare(item);
-                if (share >= 85) return 'bg-red-400';
-                if (share >= 60) return 'bg-orange-300';
-                return 'bg-emerald-400';
+                if (share >= 85) return 'bg-red-500';
+                if (share >= 60) return 'bg-amber-500';
+                return 'bg-green-500';
             },
 
             recSpeedVs(item) {
@@ -9404,8 +9400,8 @@
                 const memory = this.recommendations.memory;
                 const now = memory.scenarios.now;
                 return [
-                    { key: 'usable', bytes: now.usable_bytes, cls: 'bg-emerald-500', label: 'models.recommend.bar.usable' },
-                    { key: 'headroom', bytes: now.ceiling_bytes - now.usable_bytes, cls: 'bg-emerald-500/30', label: 'models.recommend.bar.headroom' },
+                    { key: 'usable', bytes: now.usable_bytes, cls: 'bg-green-500', label: 'models.recommend.bar.usable' },
+                    { key: 'headroom', bytes: now.ceiling_bytes - now.usable_bytes, cls: 'bg-green-500/30', label: 'models.recommend.bar.headroom' },
                     { key: 'gpu', bytes: memory.static_ceiling_bytes - now.ceiling_bytes, cls: 'bg-amber-500/40', label: 'models.recommend.bar.gpu_limit' },
                     // A custom memory guard ceiling below what the tier reserve allows.
                     { key: 'custom', bytes: memory.total_bytes - memory.reserve_bytes - memory.static_ceiling_bytes, cls: 'bg-neutral-200', label: 'models.recommend.bar.custom_limit' },
@@ -9504,7 +9500,10 @@
                     } else if (sortBy === 'likes') {
                         return dir * ((a.likes || 0) - (b.likes || 0));
                     } else if (sortBy === 'size') {
-                        return dir * ((a.size || 0) - (b.size || 0));
+                        const aKnown = a.size > 0;
+                        const bKnown = b.size > 0;
+                        if (aKnown !== bKnown) return aKnown ? -1 : 1;
+                        return dir * (a.size - b.size);
                     } else if (sortBy === 'params') {
                         return dir * ((a.params || 0) - (b.params || 0));
                     }

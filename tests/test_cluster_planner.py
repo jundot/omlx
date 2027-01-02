@@ -41,6 +41,17 @@ def _write_safetensors(path, tensors):
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"\0" * offset)
 
 
+def test_a_model_type_mlx_lm_remaps_is_judged_on_the_module_it_loads(tmp_path):
+    _write_safetensors(
+        tmp_path / "model.safetensors", [("model.layers.0.mlp.up_proj.weight", 8)]
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "kimi_k2"}))
+
+    layout = inspect_safetensors_layout(tmp_path)
+
+    assert layout.supports_tensor_parallel and layout.supports_pipeline
+
+
 def test_inspect_safetensors_layout_reads_headers_without_loading_tensors(tmp_path):
     _write_safetensors(
         tmp_path / "model.safetensors",

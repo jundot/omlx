@@ -16,8 +16,8 @@ final class ModelsScreenVM {
     /// double-tap deletes against a model the server is still unloading.
     private(set) var deletingID: String?
 
-    /// Files tab of the model card opened from an update badge.
-    var updateTarget: ModelCardTarget?
+    /// Files tab of the model card opened from an update badge or a row's Files action.
+    var cardTarget: ModelCardTarget?
     private(set) var isCheckingUpdates = false
     private(set) var isReloading = false
     private(set) var updateStatus: String?
@@ -41,7 +41,11 @@ final class ModelsScreenVM {
 
     func showUpdate(for id: String) {
         guard let repo = repoByModel[id] else { return }
-        updateTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
+        showFiles(repo: repo)
+    }
+
+    func showFiles(repo: String) {
+        cardTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
     }
 
     func reload(client: OMLXClient) async {

@@ -3946,6 +3946,27 @@ def test_without_vision_encoder_rejects_media(family, video):
         )
 
 
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (ValueError("absolute aspect ratio"), InvalidRequestError),
+        (MemoryError("out of memory"), ValueError),
+    ],
+)
+def test_only_processor_rejection_is_invalid_request(error, expected):
+    engine = _make_loaded_engine(model_type="test-vlm")
+    engine._tokenizer.pad_token = "<pad>"
+    engine._processor.process = MagicMock(side_effect=error)
+    engine._render_vlm_prompt = MagicMock(return_value=("<image>", [], [], None))
+
+    with pytest.raises(expected, match=str(error)):
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "describe"}],
+            images=[Image.new("RGB", (4, 4))],
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("side_limit, expected_tokens", [(2048, 3072), (0, 11750)])

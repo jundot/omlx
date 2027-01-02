@@ -357,6 +357,9 @@ class LanguageModel(nn.Module):
     # generator extracts for it, so the drafter reads that row's caches.
     _omlx_mtp_multi_request = True
     _omlx_mtp_independent_verify = True
+    _omlx_mtp_max_verify_rows = 128
+    _omlx_mtp_wide_copy_rows = 128
+    _omlx_mtp_wide_after_one_window = True
 
     def __init__(self, config: TextConfig):
         super().__init__()

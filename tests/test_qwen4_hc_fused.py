@@ -19,6 +19,7 @@ from omlx.oqh.trellis import TrellisLinear
 from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+from omlx.utils.hardware import get_apple_gpu_generation
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -1983,9 +1984,13 @@ def test_live_window_rows_keep_verify_bits(live, with_write):
         mx.eval(out)
         return out
 
-    want = run(live)
+    want = [a[:, :live] for a in run(8)]
     with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
         got = run(8)
     assert len(got) == len(want) > 0
     for a, b in zip(got, want, strict=True):
         assert mx.array_equal(a[:, :live], b).item()
+    # mlx: M1/M2 quantized matmuls can change kernel, and rounding, from 5 to 8 rows
+    if get_apple_gpu_generation() >= 15:
+        for a, b in zip(run(live), want, strict=True):
+            assert mx.array_equal(a, b).item()

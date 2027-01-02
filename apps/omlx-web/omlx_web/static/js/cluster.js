@@ -3854,11 +3854,11 @@ function clusterWizard() {
 
         toastTone(type) {
             return {
-                success: 'border-green-200 bg-green-50 text-green-800',
-                error: 'border-red-200 bg-red-50 text-red-800',
-                warning: 'border-amber-200 bg-amber-50 text-amber-800',
-                info: 'border-neutral-200 bg-white text-neutral-800',
-            }[type] || 'border-neutral-200 bg-white text-neutral-800';
+                success: 'border-green-200 bg-green-50 text-green-700',
+                error: 'border-red-200 bg-red-50 text-red-700',
+                warning: 'border-amber-200 bg-amber-50 text-amber-700',
+                info: 'border-neutral-200 bg-white text-neutral-900',
+            }[type] || 'border-neutral-200 bg-white text-neutral-900';
         },
 
         toastIcon(type) {

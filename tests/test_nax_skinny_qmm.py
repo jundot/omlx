@@ -174,6 +174,7 @@ def test_timed_wide_shapes_leave_sg8_for_the_skinny_kernel(monkeypatch):
     monkeypatch.setattr(vq, "_tensor_wins", win)
     monkeypatch.setattr(vq, "_TENSOR_ROUTES", {})
     monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    monkeypatch.setattr(vq, "_m1_route", lambda *args: None)
     routes = [vq.tensor_rows_route(gate, M, bf16) for M in (3, 4, 6, 8, 9)]
     assert routes == [False, True, True, True, False]
     assert timed == [("verify_linear", 1)]

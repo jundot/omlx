@@ -26,6 +26,7 @@ from omlx.api.grammar import GRAMMAR_CACHE_LIMIT_BYTES
 from omlx.engine.base import BaseEngine, BaseNonStreamingEngine, GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.model_settings import ModelSettings
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
 
 
 class FakeStreamingCore:
@@ -1193,6 +1194,18 @@ class TestBatchedEngineSpecPrefillForwarding:
         ]
         await engine.chat(messages[1:])
         assert "system_prefix_ids" not in engine._engine.generate.call_args.kwargs
+
+    def test_system_prefix_ids_keep_the_renderer_token_ids(self):
+        engine = BatchedEngine(model_name="test-model")
+        engine._tokenizer = MagicMock()
+        engine._tokenizer.encode.side_effect = lambda text: [1, *map(ord, text)]
+        engine._apply_chat_template = lambda msgs, *args, **kwargs: TokenizedPrompt(
+            f"<s>sys{msgs[-1]['content']}", [1, 7, 8, ord(msgs[-1]["content"])]
+        )
+        messages = [{"role": "system", "content": "sys"}]
+
+        assert engine._system_prefix_ids(messages, None, None) is None
+        assert engine._system_prefix_ids(messages, None, None) == [1, 7, 8]
 
 
 class _TemplateTokenizer:

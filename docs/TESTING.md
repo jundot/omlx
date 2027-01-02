@@ -44,7 +44,7 @@ xcodebuild -project apps/omlx-mac/oMLX.xcodeproj -scheme oMLX -destination 'plat
 
 ## CI
 
-PRs and pushes to `main` run the default suite on Python 3.11 with three workers, then the web UI script tests, the API-only server check, and the macOS app build and tests. A daily run, which can also be started by hand, covers Python 3.11, 3.12 and 3.13. Each run lists the 50 slowest tests and uploads `test-results.xml`.
+PRs and pushes to `main` run the default suite on Python 3.11 with three workers, then the web UI script tests, the API-only server check, and the macOS app build and tests. A daily run, which can also be started by hand, covers Python 3.11, 3.12, 3.13 and 3.14. Each run lists the 50 slowest tests and uploads `test-results.xml`.
 
 Workers take whole test files. A test that keeps the GPU busy for seconds can hit the Metal GPU timeout while other workers use the GPU. When CI reports `kIOGPUCommandBufferCallbackErrorTimeout` for a test, add it to `_GPU_SERIAL_TESTS` in `tests/conftest.py`, which runs those tests on one worker.
 

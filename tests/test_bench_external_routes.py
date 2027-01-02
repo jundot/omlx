@@ -23,9 +23,6 @@ class _FakePool:
     def get_entry(self, model_id):
         return self._entries.get(model_id)
 
-    def _distributed_deployment_for_entry(self, entry):
-        return getattr(entry, "deployment", None)
-
 
 EXTERNAL = {
     "base_url": "http://localhost:8001/v1",
@@ -93,22 +90,6 @@ class TestExternalThroughputRoutes:
         )
         assert r.status_code == 404
 
-    def test_start_refuses_a_cluster_deployment_before_unloading(self, client):
-        pool = admin_routes._get_engine_pool()
-        pool._entries["local-model"].deployment = object()
-        run = AsyncMock()
-        with patch("omlx.admin.benchmark.run_benchmark", run):
-            r = client.post(
-                "/admin/api/bench/start",
-                json={
-                    "model_id": "local-model",
-                    "prompt_lengths": [1024],
-                    "batch_sizes": [],
-                },
-            )
-        assert r.status_code == 400
-        run.assert_not_called()
-
     def test_active_reports_external_flag(self, client):
         with patch("omlx.admin.benchmark.run_benchmark", AsyncMock()):
             r = client.post(
@@ -170,6 +151,41 @@ class TestExternalThroughputRoutes:
             },
         )
         assert response.status_code == 400
+
+
+class TestBenchmarkOverlapRoutes:
+    @pytest.mark.parametrize(
+        ("extra", "status"), [({}, 409), ({"external": EXTERNAL}, 200)]
+    )
+    def test_start_while_accuracy_is_running(self, client, monkeypatch, extra, status):
+        monkeypatch.setattr("omlx.admin.accuracy_benchmark._queue_running", True)
+        with patch("omlx.admin.benchmark.run_benchmark", AsyncMock()):
+            r = client.post(
+                "/admin/api/bench/start",
+                json={"model_id": "local-model", "prompt_lengths": [1024], **extra},
+            )
+        assert r.status_code == status, r.text
+
+    @pytest.mark.parametrize("waiting", [False, True])
+    def test_accuracy_is_refused_for_a_throughput_run(self, client, waiting):
+        from omlx.admin import accuracy_benchmark, benchmark
+
+        request = benchmark.BenchmarkRequest(
+            model_id="local-model", prompt_lengths=[1024]
+        )
+        if waiting:
+            benchmark.add_to_queue(request)
+        else:
+            benchmark.create_run(request)
+
+        with patch("omlx.admin.accuracy_benchmark.start_next_from_queue"):
+            r = client.post(
+                "/admin/api/bench/accuracy/queue/add",
+                json={"model_id": "local-model", "benchmarks": {"mmlu": 30}},
+            )
+
+        assert r.status_code == 409, r.text
+        assert accuracy_benchmark._queue == []
 
 
 class TestExternalAccuracyRoutes:

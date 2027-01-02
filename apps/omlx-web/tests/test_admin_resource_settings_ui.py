@@ -83,7 +83,8 @@ const setUrl = (href) => {
 const context = {
     localStorage: {getItem: () => null},
     THEME_STORAGE_KEY: 'theme', ENHANCED_READABILITY_KEY: 'readability',
-    window: {t: key => key, location, history: {replaceState: (_s, _t, url) => setUrl(String(url))}},
+    window: {t: key => key, location, scrollTo() {},
+        history: {replaceState: (_s, _t, url) => setUrl(String(url))}},
     navigator: {language: 'en'}, document: {}, console, URL, URLSearchParams,
 };
 const state = vm.runInNewContext(source + '\n dashboard;', context)();

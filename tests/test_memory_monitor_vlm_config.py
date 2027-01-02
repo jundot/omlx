@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import pytest
-from mlx_lm.models.cache import ArraysCache
+from mlx_lm.models.cache import ArraysCache, KVCache
 
 from omlx.memory_monitor import (
     _SDPA_FALLBACK_SCORE_DTYPE_SIZE,
@@ -25,6 +25,7 @@ from omlx.memory_monitor import (
     collect_kv_layer_specs,
     estimate_mla_kv_bytes_per_token,
     estimate_qwen4_exp_kv_bytes_per_token,
+    set_model_info_from_model,
 )
 from omlx.patches.mistral_large5.config import ModelConfig, TextConfig
 from omlx.scheduler import Scheduler, SchedulerConfig
@@ -446,6 +447,53 @@ class TestMlaKvMemoryEstimate:
 
         kwargs = sched.memory_monitor.set_model_info.call_args.kwargs
         assert kwargs["kv_bytes_per_token"] == 61 * (512 + 64) * 2
+
+    def test_ling33_admission_prices_raw_index_features_and_fixed_state(self):
+        text = SimpleNamespace(
+            model_type="bailing_hybrid",
+            num_hidden_layers=72,
+            num_attention_heads=64,
+            num_key_value_heads=64,
+            head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            index_head_dim=128,
+            index_compress_ratio=4,
+        )
+        config = SimpleNamespace(model_type="bailing_moe_v3_vl", text_config=text)
+        caches = [KVCache() if i % 8 == 7 else ArraysCache(4) for i in range(72)]
+        attention = SimpleNamespace(w_kc=object(), w_vc=object())
+        sched = _make_scheduler()
+        sched.model = SimpleNamespace(
+            config=config,
+            dtype=mx.bfloat16,
+            modules=lambda: [attention],
+            make_cache=lambda: caches,
+        )
+        sched._turboquant_kv_bits = 4
+        sched._mla_model = sched._mla_latent_model = None
+        sched._set_model_info_for_monitor()
+
+        assert not sched._turboquant_eligible(caches)
+        assert sched.memory_monitor.estimate_prompt_kv_bytes(1) == 16_704
+        assert sched.memory_monitor.estimate_block_memory(2048) == 34_209_792
+        monitor = MemoryMonitor(None, eviction_enabled=False)
+        set_model_info_from_model(monitor, sched.model)
+        assert monitor.estimate_prompt_kv_bytes(1) == 16_704
+
+        assert sched.memory_monitor.fixed_state_bytes == 0
+        for cache in caches:
+            if isinstance(cache, ArraysCache):
+                for slot in range(4):
+                    cache[slot] = mx.zeros((1, 1), dtype=mx.bfloat16)
+        sched._maybe_record_fixed_state_bytes(caches)
+        assert sched.memory_monitor.fixed_state_bytes == 504
+        caches[0][0] = mx.zeros((1, 2), dtype=mx.bfloat16)
+        sched._maybe_record_fixed_state_bytes(caches)
+        estimate = sched._admission_estimate(
+            num_prompt_tokens=2061, cached_tokens=2048, current=1024
+        )
+        assert estimate.kv_exact == 13 * 16_704 + 504
 
     def test_scheduler_passes_mla_kv_override_to_monitor(self):
         sched = _make_scheduler()

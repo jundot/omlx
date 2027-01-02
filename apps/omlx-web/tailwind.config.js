@@ -1,20 +1,20 @@
 /** @type {import('tailwindcss').Config} */
 module.exports = {
   darkMode: ['selector', '[data-theme="dark"]'],
+  blocklist: ['card', 'field', 'option', 'radio', 'switch', 'menu', 'meter', 'badge', 'hint', 'btn'].map(name => `!${name}`),
   content: [
     "./omlx_web/templates/**/*.html",
     "./omlx_web/static/js/**/*.js",
   ],
   safelist: [
     "max-w-[90rem]", "max-w-[100rem]", "max-w-none",  // dashboardWidthClass in dashboard_layout.js
-    "bg-emerald-500", "text-white", "border-emerald-500",
-    "bg-emerald-50", "text-emerald-700", "border-emerald-200", "hover:bg-emerald-100",
   ],
   theme: {
     extend: {
       // The caption step below text-xs (see docs/web-ui-design.md).
       fontSize: {
-        caption: '10px',
+        caption: ['10px', '1rem'],
+        display: ['32px', '40px'],
       },
       fontFamily: {
         sans: ['Inter', 'system-ui', 'sans-serif'],
@@ -289,15 +289,11 @@ module.exports = {
         },
         code: 'var(--code-bg)',
       },
-      animation: {
-        'fade-in-up': 'fadeInUp 0.5s ease-out forwards',
+      boxShadow: {
+        sm: 'var(--shadow-raised)',
+        lg: 'var(--shadow-menu)',
+        '2xl': 'var(--shadow-dialog)',
       },
-      keyframes: {
-        fadeInUp: {
-          '0%': { opacity: '0', transform: 'translateY(10px)' },
-          '100%': { opacity: '1', transform: 'none' },
-        }
-      }
     },
   },
   plugins: [],

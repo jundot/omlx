@@ -595,7 +595,7 @@ def dspark_head_gemv(module, inputs: mx.array) -> mx.array:
     rows = int(inputs.size) // input_dims
     output_dims = int(module.weight.shape[0])
     if not (
-        1 <= rows <= 6
+        1 <= rows <= 8
         and inputs.dtype in (mx.bfloat16, mx.float16)
         and module.weight.dtype == inputs.dtype
         and input_dims % 128 == 0

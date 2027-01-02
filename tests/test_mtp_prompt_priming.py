@@ -1186,6 +1186,29 @@ def test_parked_singleton_reenters_with_its_head_history():
     assert prompt_priming.pop_history_target() is plan
 
 
+@pytest.mark.parametrize("captured_offset, activation_offset", [(12, 12), (11, 14)])
+def test_late_join_history_is_dropped_on_a_broken_timeline(
+    captured_offset, activation_offset
+):
+    host = RecordingHead()
+    head = [SimpleNamespace(pairs=[])]
+    prompt_priming.retain_parked_head_history(
+        host, 3, head, 10, None, [SimpleNamespace(offset=10)], None, fail_closed=True
+    )
+    with prompt_priming.decode_scope(host, [3]):
+        prompt_priming.maybe_capture(
+            host,
+            mx.array([[10]]),
+            mx.array([[[100]]]),
+            [SimpleNamespace(offset=captured_offset)],
+        )
+    result = prompt_priming.take_primed(
+        host, [], mx.array(11), uid=3, cache_offset=activation_offset
+    )
+    assert result is None
+    assert head[0].pairs == []
+
+
 @pytest.mark.parametrize("failure", ["queued", "owned"])
 def test_retention_preflight_does_not_replace_another_row(failure):
     batch, owner = parked_batch()

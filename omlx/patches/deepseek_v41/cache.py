@@ -33,6 +33,10 @@ class DeepseekV41Cache(ArraysCache):
         self.replay_span = (0, 0, 0)
         self.deferred = None
 
+    @staticmethod
+    def unpadded_rows(rows, width):
+        return True
+
     # -- storage: dense arrays or rows ------------------------------------------------
     @property
     def cache(self):

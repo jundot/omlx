@@ -390,12 +390,11 @@ _NUMERICS_REVISIONS = {
     # and runs Mage-VL's norms and GELU in FP32.
     "mlx_vlm.models.phi4mm.vision": "mlx-vlm-36494b4",
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
-    # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
-    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
     "mlx_vlm.models.llama4.language": "chunked-kv-blocks-1",
+    "mlx_vlm.models.qwen4_exp.language": "qsa-kv-stride-1",
 }
 
 
@@ -450,6 +449,12 @@ def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
         for module in modules
         if (name := type(module).__module__) in _NUMERICS_REVISIONS
     }
+    for module in modules:
+        if getattr(module, "glimmer_int8_prefill", False) is True:
+            revisions.add("glimmer-int8-attention-2")
+            if config := getattr(module, "_omlx_oq_a8_config", None):
+                revisions.add(f"glimmer-a8-min-{config.min_tokens}")
+            break
     if yarn := _yarn_revision(modules):
         revisions.add(yarn)
     # Set by cast_bf16_params_to_fp16: KV computed before the recast is bf16.

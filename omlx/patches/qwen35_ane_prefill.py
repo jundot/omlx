@@ -14,7 +14,10 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
+from itertools import accumulate
 from typing import Any
 
 import mlx.core as mx
@@ -68,19 +71,22 @@ _PATCHED_TEXT_MODEL_CLASSES: set[type] = set()
 # still grew process RSS to 48.3GB on a 48GB machine and was jetsam-killed
 # mid-retry.
 _ANE_BANK_RETRY_MAX_MEMORY_FRACTION = 0.70
+_ANE_BANK_MAX_MEMORY_RESERVE_BYTES = 24 << 30
 _ANE_BANK_RETRY_SETTLE_SECONDS = 0.5
 
 
 def _ane_bank_memory_footprint_snapshot() -> tuple[int, int]:
-    """``(current phys_footprint, total system memory)`` in bytes for the
-    headroom gate and its skip-warning log, so "why did ANE bank compile
-    stop retrying on this box" is answerable from one log line instead of
-    just the fixed 70% threshold. Best-effort: returns ``(0, 0)`` if either
-    measurement is unavailable."""
     try:
         return proc_memory.get_phys_footprint(), hardware.get_total_memory_bytes()
     except Exception:
         return 0, 0
+
+
+def _ane_bank_memory_limit(total: int) -> float:
+    return max(
+        total * _ANE_BANK_RETRY_MAX_MEMORY_FRACTION,
+        total - _ANE_BANK_MAX_MEMORY_RESERVE_BYTES,
+    )
 
 
 def _ane_bank_memory_headroom_ok() -> bool:
@@ -92,7 +98,7 @@ def _ane_bank_memory_headroom_ok() -> bool:
     current, total = _ane_bank_memory_footprint_snapshot()
     if total <= 0:
         return True
-    return current < total * _ANE_BANK_RETRY_MAX_MEMORY_FRACTION
+    return current < _ane_bank_memory_limit(total)
 
 
 @dataclass(frozen=True)
@@ -1687,6 +1693,173 @@ def _prepare_gdn_runtime_state(
         cpu_weight=cpu_weight,
         cpu_outputs=cpu_outputs,
     )
+
+
+@dataclass(frozen=True)
+class _Qwen4AttentionState:
+    model: Any
+    model1: Any
+    splits: tuple[int, ...]
+
+
+def qwen4_text_model(model: Any) -> Any | None:
+    text_model = getattr(getattr(model, "language_model", model), "model", None)
+    return text_model if hasattr(text_model, "hyper_connection_mixer") else None
+
+
+def _qwen4_attention_inputs(layer: Any) -> list[tuple[Any, str]]:
+    if layer.is_linear:
+        gdn = layer.linear_attn
+        return [(gdn, "in_proj_qkv"), (gdn, "in_proj_z")]
+    attention = layer.self_attn
+    return [
+        (attention, "q_proj"),
+        (attention, "k_proj"),
+        (attention, "v_proj"),
+        (attention.indexer, "index_qk_proj"),
+    ]
+
+
+def _project_qwen4_attention(
+    state: _Qwen4AttentionState, slot: int, x: mx.array
+) -> list[mx.array]:
+    from omlx.custom_kernels.quant_matmul import ane as fast
+
+    rows, width = x.shape[1], int(state.model.sequence_length)
+    if rows < width:
+        x = _pad_fixed_shape_tail(x, width)
+    launched = fast.ane_dual_launch(
+        mx.contiguous(x), state.model, state.model1, slot=slot, profile_category=1
+    )
+    mx.async_eval(launched)
+    projected = fast.ane_dual_consume(
+        launched,
+        state.model,
+        state.model1,
+        slot=slot,
+        profile_category=1,
+        output_dtype=x.dtype,
+    )
+    return mx.split(projected[:, :rows], list(state.splits), axis=-1)
+
+
+@contextmanager
+def qwen4_attention_on_ane(layer: Any, slot: int):
+    """Serve ``layer``'s attention input projections from one ANE program.
+
+    The program starts at the first projection call and its outputs stay lazy, so
+    the GPU keeps running work queued by other chunks until the layer reads them.
+    """
+    outputs: list[mx.array] = []
+
+    def serve(index: int, x: mx.array) -> mx.array:
+        if not outputs:
+            state = layer._omlx_ane_attention_state
+            outputs.extend(_project_qwen4_attention(state, slot, x))
+        return outputs[index]
+
+    targets = _qwen4_attention_inputs(layer)
+    for index, (owner, name) in enumerate(targets):
+        owner.__dict__[name] = partial(serve, index)
+    try:
+        yield
+    finally:
+        for owner, name in targets:
+            del owner.__dict__[name]
+
+
+def qwen4_causal_pairs(text_model: Any, rows: int) -> list[tuple[slice, ...]]:
+    """Split ``rows`` into the chunk pairs the ANE pipeline runs, plus the rest.
+
+    Empty while the pipeline is off, failed, or ``rows`` holds no pair."""
+    config = text_model.__dict__.get("_omlx_ane_qwen4_config")
+    if config is None or not config.pipeline.active:
+        return []
+    width = config.sequence_length
+    smallest = width + max(config.tail_padding_min_tokens or width, 2)
+    if rows < smallest:
+        return []
+    try:
+        for layer in text_model.layers:
+            state = layer._omlx_ane_attention_state
+            _raise_if_latched(state.model, state.model1)
+    except RuntimeError:
+        config.pipeline.active = False
+        logger.warning("Disabling Qwen4 ANE prefill", exc_info=True)
+        return []
+    pairs, start = [], 0
+    while rows - start >= smallest:
+        middle, stop = start + width, min(start + 2 * width, rows)
+        pairs.append((slice(start, middle), slice(middle, stop)))
+        start = stop
+    config.pipeline.pairs += len(pairs)
+    return pairs + ([(slice(start, rows),)] if start < rows else [])
+
+
+def _compile_qwen4_attention(text_model: Any, sequence_length: int) -> tuple[int, int]:
+    from omlx.custom_kernels.quant_matmul import ane as fast
+
+    builders = [fast.ane_linear_bank_builder(sequence_length) for _ in range(2)]
+    splits: list[tuple[int, ...]] = []
+    source_bytes: list[int] = []
+    with _COMPILE_LOCK:
+        for layer in text_model.layers:
+            linears = [
+                getattr(owner, name) for owner, name in _qwen4_attention_inputs(layer)
+            ]
+            if any(
+                _affine_spec(
+                    linear, getattr(getattr(linear, "scales", None), "dtype", None)
+                )
+                is None
+                for linear in linears
+            ):
+                logger.warning("Qwen4 ANE prefill needs affine attention projections")
+                return 0, 0
+            dense = mx.concatenate(
+                [
+                    mx.dequantize(
+                        linear.weight,
+                        linear.scales,
+                        linear.biases,
+                        group_size=linear.group_size,
+                        bits=linear.bits,
+                    ).astype(mx.float32)
+                    for linear in linears
+                ]
+            )
+            halves = [mx.contiguous(half) for half in mx.split(dense, 2)]
+            mx.eval(halves)
+            for builder, half in zip(builders, halves, strict=True):
+                builder.add(half)
+            source_bytes.append(halves[0].nbytes)
+            rows = [int(linear.weight.shape[0]) for linear in linears]
+            splits.append(tuple(accumulate(rows[:-1])))
+        banks = _bank_split_ladder(
+            source_bytes,
+            lambda start, stop: [
+                builder.compile(instance, start, stop)
+                for instance, builder in enumerate(builders, 1)
+            ],
+        )
+    if banks is None:
+        return 0, 0
+    models0, models1, programs = banks
+    for layer, *state in zip(text_model.layers, models0, models1, splits, strict=True):
+        _pair_dual_models(*state[:2])
+        layer._omlx_ane_attention_state = _Qwen4AttentionState(*state)
+    _warm_ane_models(models0 + models1)
+    mx.synchronize()
+    mx.clear_cache()
+    proc_memory.release_free_malloc_memory()
+    logger.info(
+        "Compiled the attention inputs of %d Qwen4 layers into %d ANE programs "
+        "(sequence_length=%d)",
+        len(splits),
+        programs,
+        sequence_length,
+    )
+    return len(splits), programs
 
 
 def _raise_if_latched(*models: Any) -> None:
@@ -3464,12 +3637,11 @@ def _bank_split_ladder(
             logger.warning(
                 "Skipping ANE procedure bank compile attempt %d/4: phys "
                 "footprint %.2f GiB / %.2f GiB total already past the "
-                "%.0f%% safety fraction of system memory. Falling back to "
-                "per-layer programs instead of risking a jetsam kill.",
+                "%.2f GiB limit that avoids a jetsam kill.",
                 attempt + 1,
                 current / (1 << 30),
                 total / (1 << 30),
-                _ANE_BANK_RETRY_MAX_MEMORY_FRACTION * 100,
+                _ane_bank_memory_limit(total) / (1 << 30),
             )
             return None
         spans = (
@@ -3581,12 +3753,12 @@ def _compile_single_banks(
             logger.warning(
                 "Skipping single-ANE procedure bank compile attempt %d/4: "
                 "phys footprint %.2f GiB / %.2f GiB total already past the "
-                "%.0f%% safety fraction of system memory. Falling back to "
-                "per-layer programs instead of risking a jetsam kill.",
+                "%.2f GiB limit. Falling back to per-layer programs "
+                "instead of risking a jetsam kill.",
                 attempt + 1,
                 current / (1 << 30),
                 total / (1 << 30),
-                _ANE_BANK_RETRY_MAX_MEMORY_FRACTION * 100,
+                _ane_bank_memory_limit(total) / (1 << 30),
             )
             return None
         spans = (
@@ -4569,6 +4741,17 @@ def enable_qwen35_ane_prefill(
     model._omlx_ane_qgate_prefill_count = 0
     text_models = _find_qwen35_text_models(model)
     _clear_causal_pipeline(model, text_models)
+    qwen4_model = qwen4_text_model(model)
+    if pipeline is not None and qwen4_model is not None:
+        layers, programs = _compile_qwen4_attention(qwen4_model, sequence_length)
+        model._omlx_ane_mlp_prefill_count = 0
+        model._omlx_ane_gdn_prefill_count = layers
+        model._omlx_ane_dual_prefill_count = layers
+        model._omlx_ane_resident_program_count = programs
+        if layers:
+            model._omlx_ane_causal_pipeline_config = pipeline
+            qwen4_model._omlx_ane_qwen4_config = config
+        return 0
     if ane_down_fraction > 0 and not dual_ane:
         logger.warning(
             "Experimental ANE down projection currently requires dual ANE; "
@@ -4941,6 +5124,7 @@ def ane_prefill_transient_bytes(model: Any) -> int:
             "_omlx_ane_gdn_state",
             "_omlx_ane_fused_down_state",
             "_omlx_ane_qgate_state",
+            "_omlx_ane_attention_state",
         ):
             state = getattr(module, state_attr, None)
             if state is None:
@@ -5021,6 +5205,7 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
             ("_omlx_ane_fused_down_state", "_omlx_ane_prefill_failed"),
             ("_omlx_ane_gdn_state", "_omlx_ane_gdn_failed"),
             ("_omlx_ane_qgate_state", "_omlx_ane_qgate_failed"),
+            ("_omlx_ane_attention_state", "_omlx_ane_gdn_failed"),
         ):
             if getattr(module, state_attr, None) is None:
                 continue

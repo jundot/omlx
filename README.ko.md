@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
+  <img src="https://img.shields.io/badge/python-3.11--3.14-green" alt="Python 3.11-3.14">
   <img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Apple Silicon">
 </p>
 
@@ -87,7 +87,7 @@ make install                # 웹 UI와 네이티브 커스텀 커널까지 edit
 make mcp                    # 선택: MCP 지원 추가, `omlx serve` 재시작 후 적용
 ```
 
-macOS 15.0+ (Sequoia), Python 3.11–3.13, Apple Silicon (M1/M2/M3/M4/M5)이 필요합니다.
+macOS 15.0+ (Sequoia), Python 3.11–3.14, Apple Silicon (M1/M2/M3/M4/M5)이 필요합니다.
 
 > **네이티브 커스텀 커널 관련 노트:** GLM-5.2, MiniMax M3, Qwen3.5에는 커널이
 > 필요합니다. 커널이 없으면 해당 모델 계열은 아무런 경고 없이 훨씬 느린 일반 경로로

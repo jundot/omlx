@@ -6,6 +6,13 @@ from ..qwen3_5.config import resolve_qwen_eos_token_id, sanitize_quantization_co
 from ..qwen3_vl.config import VisionConfig as Qwen3VLVisionConfig
 from ..qwen3_vl.config import _config_kwargs, _maybe_deserialize_config
 
+_LAYER_TYPE_ALIASES = {
+    "full_attention": "qwen_sparse_attention",
+    "indexed_attention": "qwen_sparse_attention",
+    "agnes_global_attention": "qwen_sparse_attention",
+    "agnes_delta_attention": "linear_attention",
+}
+
 
 @dataclass
 class VisionConfig(Qwen3VLVisionConfig):
@@ -96,12 +103,7 @@ class TextConfig(BaseModelConfig):
             ]
         else:
             self.layer_types = [
-                (
-                    "qwen_sparse_attention"
-                    if kind in {"full_attention", "indexed_attention"}
-                    else kind
-                )
-                for kind in self.layer_types
+                _LAYER_TYPE_ALIASES.get(kind, kind) for kind in self.layer_types
             ]
 
         if len(self.layer_types) != self.num_hidden_layers:

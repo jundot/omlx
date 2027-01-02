@@ -24,6 +24,7 @@ try:
     import mlx.core as mx
     import mlx.nn as nn
     from mlx.utils import tree_flatten
+    from mlx_lm.models import nemotron_h
     from mlx_lm.models.switch_layers import SwitchGLU
 
     HAS_MLX = True
@@ -50,6 +51,7 @@ if HAS_MLX:
         release_moe_offload_slots,
         restore_moe_offload_slots,
     )
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 # toy geometry: E large enough that a 25% fraction clears the capacity floor
 E, D, INTER, K, GROUP = 32, 64, 32, 2, 32
@@ -930,6 +932,22 @@ class TestSlotRelease:
         cache.ensure(mx.array(hot))
         assert (cache.hits - hits, reads) == (12, [])
 
+    def test_in_place_release_frees_active_memory(self, tmp_path):
+        model, _ = self._switch(tmp_path, seed=45)
+        cache = model.layers[0].experts.switch_glu.cache
+        cache.ensure(mx.arange(24))
+        hot = cache.slot_expert[:12].tolist()
+        cache.ensure(mx.array(hot))
+        mx.eval(cache.map, cache.resident)
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        freed = cache.release_slots(12)
+        mx.synchronize()
+        mx.clear_cache()
+        assert before - mx.get_active_memory() >= freed
+        assert cache.slot_expert.tolist() == hot
+
     def test_restore_keeps_every_resident_expert(self, tmp_path):
         model, (glu,) = self._switch(tmp_path, seed=41)
         cache = model.layers[0].experts.switch_glu.cache
@@ -1713,6 +1731,76 @@ def test_mtp_resident_keeps_native_head_unwrapped(tmp_path, mtp_resident):
     assert isinstance(model.layers[0].experts.switch_glu, OffloadSwitchGLU)
     assert (model.mtp.layers[0].experts.switch_glu is head) is mtp_resident
     assert (priced > streamed) is mtp_resident
+
+
+@pytest.mark.parametrize("latent", [None, 32])
+def test_nemotron_h_streams_two_projection_experts(tmp_path, latent):
+    config = {
+        "model_type": "nemotron_h",
+        "vocab_size": 64,
+        "hidden_size": 64,
+        "intermediate_size": 64,
+        "max_position_embeddings": 128,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "attention_bias": False,
+        "mamba_num_heads": 4,
+        "mamba_head_dim": 32,
+        "mamba_proj_bias": False,
+        "ssm_state_size": 32,
+        "conv_kernel": 4,
+        "n_groups": 1,
+        "mlp_bias": False,
+        "layer_norm_epsilon": 1e-5,
+        "use_bias": False,
+        "use_conv_bias": True,
+        "hybrid_override_pattern": "ME*E",
+        "moe_intermediate_size": 64,
+        "moe_shared_expert_intermediate_size": 64,
+        "moe_latent_size": latent,
+        "n_group": 1,
+        "topk_group": 1,
+        "n_routed_experts": E,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": K,
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 2.5,
+        "quantization": {"group_size": GROUP, "bits": 4},
+    }
+    mx.random.seed(7)
+    model = nemotron_h.Model(nemotron_h.ModelArgs.from_dict(config))
+    moe = [model.backbone.layers[i].mixer for i in (1, 3)]
+    for block in moe:
+        block.gate.weight = mx.random.normal(block.gate.weight.shape)
+        nn.quantize(block.switch_mlp, group_size=GROUP, bits=4)
+    _save_checkpoint(tmp_path, dict(tree_flatten(model.parameters())))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    expert_bytes = sum(
+        a.nbytes for m in moe for _, a in tree_flatten(m.switch_mlp.parameters())
+    )
+    prompt, token = mx.arange(48)[None], mx.array([[5]])
+
+    def run():
+        cache = model.make_cache()
+        logits = [model(prompt, cache=cache), model(token, cache=cache)]
+        mx.eval(logits)
+        return logits
+
+    expected = run()
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    assert (
+        estimate_offload_admission_bytes(tmp_path, 10**9, 0.25)
+        == 10**9 - expert_bytes * 3 // 4
+    )
+    assert apply_moe_expert_offload(model, tmp_path, 0.25) == 2
+    prefill, decode = run()
+    assert moe[0].switch_mlp.cache.misses > moe[0].switch_mlp.cache.capacity
+    assert mx.allclose(prefill, expected[0], rtol=1e-4, atol=1e-5).item()
+    assert mx.allclose(decode, expected[1], rtol=1e-4, atol=1e-5).item()
+
+    config["hybrid_override_pattern"] = "M-*-"
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert not moe_offload_compatibility(tmp_path)[0]
 
 
 def _offloaded_switch(tmp_path, glu, fraction):

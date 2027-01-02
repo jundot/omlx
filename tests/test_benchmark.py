@@ -785,6 +785,12 @@ class _FakeBenchEnginePool:
         self.force_lm_values.append(force_lm)
         return self._engine
 
+    async def hold_requests(self):
+        pass
+
+    def release_held_requests(self):
+        pass
+
     async def _unload_engine(self, model_id):
         pass
 
@@ -962,6 +968,23 @@ class TestBenchmarkEngineSelection:
 
         assert run.status == "completed"
         assert [r["test_type"] for r in run.results] == ["single"]
+
+    @pytest.mark.asyncio
+    async def test_cluster_run_completes_without_uploading(self):
+        engine = _FakeBenchEngine()
+        engine.deployment = object()
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(model_id="test-model", prompt_lengths=[1024]),
+        )
+        upload = AsyncMock()
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", upload):
+            await run_benchmark(run, _FakeBenchEnginePool(engine=engine))
+
+        assert run.status == "completed"
+        upload.assert_not_awaited()
+        assert run.upload_state["skipped_reason"] == "cluster"
 
     @pytest.mark.asyncio
     async def test_diffusion_warmup_uses_benchmark_generation_length(self):
@@ -2688,6 +2711,32 @@ class TestBenchmarkConcurrencyLift:
         assert pool._engine._engine.peak_running == 8
         assert pool.applied == [8, 2]
         assert pool._scheduler_config.max_num_seqs == 2
+
+    @pytest.mark.asyncio
+    async def test_held_requests_resume_under_the_users_cap(self):
+        class HoldingPool(_CapPool):
+            async def hold_requests(self):
+                self.cap_at_release = None
+
+            def release_held_requests(self):
+                if self.cap_at_release is None:
+                    self.cap_at_release = self._scheduler_config.max_num_seqs
+
+        pool = HoldingPool(cap=1, engine=_CapEngine(cap=1))
+        run = _batch_run([8])
+        run.request.generation_length = 128
+        during_upload = []
+
+        async def upload(*args):
+            during_upload.append(
+                (pool.cap_at_release, pool._scheduler_config.max_num_seqs)
+            )
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", upload):
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        assert during_upload == [(1, 1)]
 
     @pytest.mark.asyncio
     async def test_wide_enough_cap_is_left_alone(self):

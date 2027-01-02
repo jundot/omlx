@@ -179,7 +179,8 @@ def _from_mlx_lm_layout(model, weights):
             for name in _PLE_ID_CONSTANTS:
                 renamed.setdefault(f"{path}.{name}", getattr(module, name))
     # mlx-lm: stores each Qwen4ExpRMSNorm weight as 1 + weight.
-    _recenter_rmsnorm_weights(model, renamed)
+    if not any(key.endswith(".layer_multipliers") for key in weights):
+        _recenter_rmsnorm_weights(model, renamed)
     patch_key = "vision_tower.patch_embed.proj.weight"
     if patch_key in renamed and renamed[patch_key].ndim == 2:
         vision = model.config.vision_config

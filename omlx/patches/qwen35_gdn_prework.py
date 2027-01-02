@@ -2,7 +2,7 @@
 #
 # Kernel adapted from mlx-serve (src/transformer.zig, GDN_PREWORK_SOURCE),
 # itself a port of the mlxfast-challenge qwen35_packed_gdn_prework kernel.
-"""Fused GDN prework for Qwen3.5/3.6 verify and selected decode paths.
+"""Fused GDN prework for Qwen3.5/3.6 verify, Trellis prefill and decode.
 
 The composed target-verify prework in mlx-vlm's ``Qwen3_5GatedDeltaNet`` —
 conv-state concat + depthwise conv1d + SiLU + q/k/v split + reshapes + two
@@ -20,10 +20,9 @@ mlx-lm ``normalize_qk`` (see ``apply_qwen35_vlm_qk_norm_patch``).
 
 For S=2, the next conv state retains one row from the old conv state.
 Longer verify windows fill the entire next state from the new qkv rows.
-This kernel also runs automatically for compatible FP16/BF16 B1/T1 decode
-through Qwen3_5GatedDeltaNet on Metal. Gates,
-recurrence, final norm and projections remain unchanged. Other Qwen3.5
-decode shapes and prefill keep the stock path. Qwen4 has its separate
+This kernel also runs for compatible FP16/BF16 B1/T1 decode and single-batch
+BF16 Trellis prefill through Qwen3_5GatedDeltaNet on Metal. Gates,
+recurrence, final norm and projections remain unchanged. Qwen4 has its separate
 FP16/BF16 decode prework and norm-gate kernels below, and its planned decode runs
 them with the recurrence as one launch between the two projections. Its B1
 speculative verify runs the same step for every row in one launch between
@@ -273,7 +272,7 @@ _QWEN4_DECODE_HEADER = """
         if constexpr (metal::is_same_v<T, half>) {
             return T(float(positive) + omlx_log1p(float(metal::exp(neg_abs))));
         } else {
-            const T exp_term = T(metal::precise::exp(float(neg_abs)));
+            const T exp_term = metal::exp(neg_abs);
             const T log_term = T(omlx_log1p(float(exp_term)));
             return T(float(positive) + float(log_term));
         }
@@ -2208,15 +2207,14 @@ def _qwen4_decode_dynamic_eligible(
         and gdn_sink is None
         and mask is None
         and cache is not None
-        and _qwen4_decode_static_eligible(module)
         and _qwen4_decode_state_eligible(
             module, inputs, cache, module.conv1d.weight.dtype
         )
+        and _qwen4_decode_static_eligible(module)
     )
 
 
-def _qwen35_decode_eligible(module, inputs, mask, cache) -> bool:
-    """Check the fused kernel shape, precision and cache requirements."""
+def _qwen35_prework_eligible(module, inputs, mask, cache) -> bool:
     from mlx_vlm.models.cache import ArraysCache
     from mlx_vlm.models.qwen3_5.language import Qwen3_5GatedDeltaNet
 
@@ -2224,7 +2222,9 @@ def _qwen35_decode_eligible(module, inputs, mask, cache) -> bool:
         type(module) is not Qwen3_5GatedDeltaNet
         or module.training
         or not isinstance(inputs, mx.array)
-        or inputs.shape != (1, 1, module.hidden_size)
+        or inputs.ndim != 3
+        or inputs.shape[0] != 1
+        or inputs.shape[2] != module.hidden_size
         or inputs.dtype not in (mx.float16, mx.bfloat16)
         or mx.default_device() != mx.gpu
         or mask is not None
@@ -2241,14 +2241,16 @@ def _qwen35_decode_eligible(module, inputs, mask, cache) -> bool:
         or getattr(module.conv1d, "bias", None) is not None
     ):
         return False
-    return (
-        isinstance(cache[0], mx.array)
-        and cache[0].shape == (1, 3, module.conv_dim)
-        and cache[0].dtype == inputs.dtype
-        and isinstance(cache[1], mx.array)
-        and cache[1].shape == (1, module.num_v_heads, 128, 128)
-        and cache[1].dtype == mx.float32
-    )
+    if inputs.shape[1] != 1:
+        if (
+            inputs.shape[1] < 256
+            or inputs.dtype != mx.bfloat16
+            or not isinstance(module.in_proj_qkv, TrellisLinear)
+        ):
+            return False
+        if cache[0] is None and cache[1] is None:
+            return True
+    return _qwen4_states_ok(module, cache, 1, inputs.dtype)
 
 
 def _qwen4_l2_norm_sites():
@@ -2303,7 +2305,7 @@ def apply_qwen35_vlm_qk_norm_patch() -> bool:
 
 
 def apply_qwen35_gdn_prework_patch() -> bool:
-    """Install fused prework at ordinary decode and speculative entry points."""
+    """Install fused prework at prefill, decode and speculative entry points."""
     global _PATCHED
     # The fused kernel assumes the patched q/k normalization.
     apply_qwen35_vlm_qk_norm_patch()
@@ -2403,7 +2405,12 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # Qwen4 B1/T1 decode first: its one-row input is below the prefill
         # floor and its class is not Qwen3_5GatedDeltaNet, so the two gates
         # below could not claim it.
-        if _QWEN4_DECODE_PLAN_ENABLED and mask is None and cache is not None:
+        if (
+            _QWEN4_DECODE_PLAN_ENABLED
+            and mask is None
+            and cache is not None
+            and inputs.shape[1] == 1
+        ):
             plan = _qwen4_decode_plan(self)
             if plan is not None:
                 dtype = plan[2].dtype  # conv_w: the layer's compute dtype
@@ -2413,21 +2420,27 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     return _qwen4_batch_decode(self, plan, inputs, cache)
         if _qwen4_prefill_eligible(self, inputs, mask, cache):
             return _qwen4_prefill(self, inputs, cache)
-        if _qwen35_decode_eligible(self, inputs, mask, cache):
+        if _qwen35_prework_eligible(self, inputs, mask, cache):
+            length = inputs.shape[1]
             mixed_qkv = self.in_proj_qkv(inputs)
             # The kernel reads projections, convolution weights and state as one dtype.
             if mixed_qkv.dtype != inputs.dtype or mixed_qkv.shape != (
                 1,
-                1,
+                length,
                 self.conv_dim,
             ):
                 return original(self, inputs, mask=mask, cache=cache)
-            z = self.in_proj_z(inputs).reshape(1, 1, self.num_v_heads, self.head_v_dim)
+            z = self.in_proj_z(inputs).reshape(
+                1, length, self.num_v_heads, self.head_v_dim
+            )
             b, a = self._project_gates(inputs)
             q_scale, k_scale = scales[inputs.dtype]
+            conv_state = cache[0]
+            if conv_state is None:
+                conv_state = mx.zeros((1, 3, self.conv_dim), dtype=inputs.dtype)
             q, k, v, conv_state = gdn_prework_fused(
                 mixed_qkv,
-                cache[0],
+                conv_state,
                 self.conv1d.weight,
                 q_scale,
                 k_scale,
@@ -2450,13 +2463,20 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 state=cache[1],
                 use_kernel=True,
             )
-            out = self.norm(out, z)
-            result = self.out_proj(out.reshape(1, 1, -1))
+            result = None
+            if (
+                length > 1
+                and type(self.out_proj) is TrellisLinear
+                and type(self.norm) is q35.Qwen3_5RMSNormGated
+            ):
+                result = self.out_proj.trellis_norm_gate(out, z, self.norm)
+            if result is None:
+                result = self.out_proj(self.norm(out, z).reshape(1, length, -1))
             cache[0], cache[1] = conv_state, state
-            cache.advance(1)
-            q35._qwen3_5_advance_lengths_info(cache, 1)
+            cache.advance(length)
+            q35._qwen3_5_advance_lengths_info(cache, length)
             global _QWEN35_DECODE_ENGAGED_LOGGED
-            if not _QWEN35_DECODE_ENGAGED_LOGGED:
+            if length == 1 and not _QWEN35_DECODE_ENGAGED_LOGGED:
                 _QWEN35_DECODE_ENGAGED_LOGGED = True
                 logger.info("Qwen B1/T1 fused GDN prework engaged")
             return result

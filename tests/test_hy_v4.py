@@ -430,6 +430,42 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
         row = accepted
 
 
+def test_wide_copy_rolls_back_to_the_accepted_prefix():
+    cache_rollback.apply()
+    config = _with_dfly21(_flash_config())
+    config["text_config"].update(sliding_window=512, index_topk=128)
+    model = _model(config)
+    lm = model.language_model
+    lm.configure_mtp(True, 3)
+    rows = lm._omlx_mtp_wide_copy_rows
+    prompt = 700
+    ids = mx.array(_ids(7, n=prompt + rows + 20)[None])
+    for accepted in (0, rows // 2, rows - 1):
+        cache = model.make_cache()
+        lm(ids[:, :prompt], cache=cache, skip_logits=True)
+        cache_rollback.set_undo_armed(True)
+        try:
+            wide = lm(ids[:, prompt : prompt + rows], cache=cache).logits
+            mx.eval(wide)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        assert lm.mtp_partial_rollback(cache, accepted, rows - 1)
+
+        kept = prompt + accepted + 1
+        clean = model.make_cache()
+        lm(ids[:, :prompt], cache=clean, skip_logits=True)
+        serial = [
+            lm(ids[:, i : i + 1], cache=clean).logits for i in range(prompt, kept)
+        ]
+        want = mx.concatenate(serial, axis=1)
+        assert mx.allclose(wide[:, : accepted + 1], want, atol=2e-3).item()
+        for i in range(kept, kept + 20):
+            token = ids[:, i : i + 1]
+            after = lm(token, cache=cache).logits
+            expected = lm(token, cache=clean).logits
+            assert mx.allclose(after, expected, atol=2e-3).item()
+
+
 def _quantized_model(kind, bits, dfly=False, calm=False, dtype=mx.bfloat16):
     config = _hy4_config() if kind == "hy4" else _flash_config()
     if calm:
@@ -533,6 +569,9 @@ def test_exact_block_kernels_match_one_row_calls():
     one_x = [mxfp8(x[:, i : i + 1]) for i in range(7)]
     one_h = [exact.fp32_head(head, h[:, i : i + 1]) for i in range(7)]
     one_d = [head(h[:, i : i + 1]) for i in range(7)]
+    assert mx.array_equal(
+        exact.fp32_head(head, h), mx.concatenate(one_h, axis=1)
+    ).item()
     exact.set_armed(True)
     try:
         with exact.scope(mx.zeros((1, 7), dtype=mx.int32), [None]):
@@ -1135,6 +1174,27 @@ def test_native_index_selection_matches_mlx(monkeypatch, kind):
         overlap.append(len(a & b) / max(len(b), 1))
     # bf16 scores reorder only near-ties at the cutoff.
     assert np.mean(overlap) > 0.995 and np.min(overlap) > 0.95
+
+
+@pytest.mark.skipif(not indexing.available(), reason="needs sparse_index kernels")
+@pytest.mark.parametrize(
+    ("batch", "length", "count"), [(1, 1, 4096), (2, 1, 2048), (1, 5, 32768)]
+)
+def test_flash_decode_16h_matches_mlx(batch, length, count):
+    mx.random.seed(17 + batch + length)
+    q = (mx.random.normal((batch, 16, length, 128)) * 0.3).astype(mx.bfloat16)
+    keys = (mx.random.normal((batch, count, 128)) * 0.3).astype(mx.bfloat16)
+    w = mx.random.normal((batch, length, 16)) * 0.3
+    own = mx.full((batch, length), count)
+    valid = mx.ones((batch, count), dtype=mx.bool_)
+    indexer = CompressedIndexer(ModelConfig.from_dict(_flash_config()).text_config)
+    native = indexer._native_select(q, keys, w, own, valid, 511)
+    assert native is not None
+    dots = q.astype(mx.float32) @ keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+    ref = (mx.maximum(dots, 0) * w.swapaxes(-1, -2)[..., None]).sum(axis=1)
+    want = np.array(mx.argpartition(-ref, kth=510, axis=-1)[..., :511])
+    for a, b in zip(np.array(native[0]).reshape(-1, 511), want.reshape(-1, 511)):
+        assert len(set(a) & set(b)) / 511 > 0.98
 
 
 def _sparse_reference(q, kv, idx, scale, q_pe, k_pe, sinks):

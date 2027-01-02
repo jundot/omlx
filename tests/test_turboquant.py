@@ -1275,8 +1275,8 @@ def test_rebuild_codecs_mse():
 
 def test_rebuild_codecs_fractional_bits():
     """Rebuild codecs with fractional bits (3.5 → key=3bit, value=4bit)."""
-    keys = mx.random.normal((1, 2, 16, 64))
-    values = mx.random.normal((1, 2, 16, 64))
+    keys = mx.random.normal((1, 2, 16, 80))
+    values = mx.random.normal((1, 2, 16, 128))
 
     tq = TurboQuantKVCache(bits=3.5, seed=42)
     tq.update_and_fetch(keys, values)

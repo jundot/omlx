@@ -102,11 +102,17 @@ globalThis.localStorage = {getItem: () => null};
 globalThis.window = {t: key => key};
 """ + _dashboard_script() + """
 const app = dashboard();
-for (const supported of [true, false]) {
-    app.selectedModel = {skip_vision_encoder_supported: supported};
-    app.modelSettings = app.buildModelSettingsState(app.selectedModel, {skip_vision_encoder: true});
+const external_engines = [
+    {id: 'splash', compatible: true, vision_encoder_bytes: 300},
+    {id: 'transformers', compatible: true},
+];
+for (const [vision_encoder_bytes, external_engine, shown] of [
+    [300, null, true], [0, null, false], [0, 'splash', true], [300, 'transformers', false],
+]) {
+    app.selectedModel = {vision_encoder_bytes, external_engines};
+    app.modelSettings = app.buildModelSettingsState(app.selectedModel, {skip_vision_encoder: true, external_engine});
     const payload = app.buildModelSettingsPayload(app.modelSettings);
-    assert.equal(payload.skip_vision_encoder, supported ? true : undefined);
+    assert.equal(payload.skip_vision_encoder, shown ? true : undefined);
 }
 """
     result = subprocess.run([node], input=script, capture_output=True, text=True)

@@ -88,7 +88,7 @@ make install                # Installation editable avec l'interface web et les 
 make mcp                    # Optionnel : support MCP, redémarrer `omlx serve` pour le charger
 ```
 
-Nécessite macOS 15.0+ (Sequoia), Python 3.11–3.13, et Apple Silicon (M1/M2/M3/M4/M5).
+Nécessite macOS 15.0+ (Sequoia), Python 3.11–3.14, et Apple Silicon (M1/M2/M3/M4/M5).
 
 > **Note sur les kernels natifs :** GLM-5.2, MiniMax M3 et Qwen3.5 en ont besoin ; sans eux, ces familles retombent sans avertissement sur des chemins génériques bien plus lents. `make install` les compile aussi et vérifie que chacun se charge, ce qui demande Xcode complet avec la toolchain Metal (`xcodebuild -downloadComponent MetalToolchain`) ; les Command Line Tools seules ne suffisent pas. Sans Xcode, utilisez le DMG officiel qui inclut les kernels précompilés, ou `make install-no-kernels`. `make kernels` recompile seulement les kernels depuis zéro. Pour vérifier une installation :
 >

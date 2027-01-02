@@ -13,6 +13,7 @@ import time
 import weakref
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -44,6 +45,7 @@ from omlx.patches.mlx_vlm_muse_glimmer_compat import span_attention
 from omlx.patches.module_cache import stacked_weights
 from omlx.patches.moe_expert_offload import OffloadSwitchGLU
 from omlx.patches import qwen35_gdn_prework as prework
+from omlx.patches.qwen35_ane_prefill import qwen4_attention_on_ane, qwen4_causal_pairs
 from omlx.patches.qwen35_gdn_prework import _decode_quantized_linears_fused
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
@@ -272,6 +274,7 @@ class _QSAIndexerCache:
     """
 
     index_step = 8192
+    _omlx_trims_exactly = True
 
     def _init_indexer_cache(self):
         self._index_keys = None
@@ -676,6 +679,10 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     @classmethod
     def merge(cls, caches):
         return BatchQSAKVCache.merge(caches)
+
+    @staticmethod
+    def unpadded_rows(rows, width):
+        return rows <= qsa_verify._MAX_SEPARATE_ROWS and _separate_kv_width(width)
 
     def _kv_bytes_per_token(self) -> int:
         return (self.keys.nbytes + self.values.nbytes) // max(1, self.keys.shape[2])
@@ -5031,6 +5038,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 f"{runtime_prefix}.shard_{shard_index}",
                 f"{runtime_prefix}.shards.{shard_index}",
                 f"{mlx_lm_prefix}.{shard_index}",
+                f"{mlx_lm_prefix}.shard_{shard_index}",
             )
             base = next(
                 (
@@ -6785,6 +6793,74 @@ class Qwen4ExpModel(nn.Module):
             i for i, layer in enumerate(self.layers) if "ple" in layer
         )
 
+    def _captured(self, draft_capture, hidden_states, write, target_verify=False):
+        if draft_capture == "stream_mean":
+            completed = hidden_states if write is None else _hc_write(hidden_states, *write)
+            feature = completed.reshape(
+                *completed.shape[:-1], self.args.hc_count, -1
+            ).mean(axis=-2)
+            return feature, hidden_states, write
+        if write is None:
+            feature = self.hyper_connection_mixer(
+                hidden_states, target_verify=target_verify
+            )
+            return feature, hidden_states, None
+        feature, hidden_states = self.hyper_connection_mixer(
+            hidden_states, target_verify=target_verify, write=write
+        )
+        return feature, hidden_states, None
+
+    def _run_ane_pairs(
+        self, pairs, hidden_states, inputs, cache, position_ids, capture, draft_capture
+    ):
+        finished, features = [], []
+        for pair in pairs:
+            chunks = [(hidden_states[:, span], None) for span in pair]
+            sinks = [[] for _ in pair]
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                for side, span in enumerate(pair):
+                    residual, write = chunks[side]
+                    with (
+                        qwen4_attention_on_ane(layer, (2 * index + side) % 4)
+                        if len(pair) == 2
+                        else nullcontext()
+                    ):
+                        residual, *write = layer(
+                            residual,
+                            inputs[:, span],
+                            mask=(
+                                None
+                                if layer.is_linear
+                                else _create_qwen3_5_attention_mask(residual, layer_cache)
+                            ),
+                            cache=layer_cache,
+                            position_ids=(
+                                None if position_ids is None else position_ids[..., span]
+                            ),
+                            write=write,
+                            defer_write=True,
+                            attention_sink=(
+                                sinks[side]
+                                if draft_capture == "attention_input" and index - 1 in capture
+                                else None
+                            ),
+                        )
+                    if draft_capture != "attention_input" and index in capture:
+                        feature, residual, write = self._captured(
+                            draft_capture, residual, write
+                        )
+                        sinks[side].append(feature)
+                    chunks[side] = residual, write
+            mx.async_eval(chunks)
+            finished.extend((residual, *(write or ())) for residual, write in chunks)
+            features.extend(sinks)
+        residual, *write = (mx.concatenate(parts, axis=1) for parts in zip(*finished))
+        return (
+            residual,
+            write or None,
+            [mx.concatenate(parts, axis=1) for parts in zip(*features)],
+        )
+
     def __call__(
         self,
         inputs: mx.array,
@@ -6847,9 +6923,23 @@ class Qwen4ExpModel(nn.Module):
         write = None
         block = hidden_states
         layout = packed_rows.current()
+        first = 0
         if layout is not None:
             hidden_states = layout.pack(hidden_states)[None]
-        first = 0
+        elif (
+            hidden_states.shape[0] == 1
+            and inputs is not None
+            and fa_cache is not None
+            and ssm_mask is None
+            and not target_verify
+            and (pairs := qwen4_causal_pairs(self, hidden_states.shape[1]))
+        ):
+            hidden_states, write, features = self._run_ane_pairs(
+                pairs, hidden_states, inputs, cache, position_ids, capture, draft_capture
+            )
+            if hidden_sink is not None:
+                hidden_sink.extend(features)
+            first = len(self.layers)
         front = _VERIFY_FRONT.get()
         if (
             front is not None
@@ -6902,24 +6992,15 @@ class Qwen4ExpModel(nn.Module):
                 )
             ):
                 mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
-                completed = hidden_states if write is None else _hc_write(hidden_states, *write)
-                hidden_sink.append(
-                    completed.reshape(
-                        *completed.shape[:-1], self.args.hc_count, -1
-                    ).mean(axis=-2)
+            if (
+                hidden_sink is not None
+                and draft_capture != "attention_input"
+                and index in capture
+            ):
+                feature, hidden_states, write = self._captured(
+                    draft_capture, hidden_states, write, target_verify
                 )
-            if hidden_sink is not None and not draft_capture and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
-                    )
-                else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
-                    )
-                    write = None
-                hidden_sink.append(mixed)
+                hidden_sink.append(feature)
 
         mixed = None
         if write is not None:

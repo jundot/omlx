@@ -24,7 +24,7 @@ def _joined(parts) -> mx.array | None:
 def _experts(moe: model.Moe) -> None:
     """The expert kernels against the MLX gather over the same routes."""
     count = moe.gate.weight.shape[0]
-    if moe.oqh_pair is not None:
+    if moe.gate.rotation is not None:
         # The oQh reference rebuilds the experts in use dense: keep them few.
         count = min(count, 2 * moe.top_k)
     x = mx.random.normal((1, 96, moe.router_t.shape[0])).astype(mx.bfloat16)
@@ -37,7 +37,7 @@ def _experts(moe: model.Moe) -> None:
         return kernels.moe_routed(moe, x, experts, weights)
 
     kernels.verify(
-        "moe oqh" if moe.oqh_pair is not None else "moe", run, want, _EXPERTS
+        "moe pair" if moe.pair is not None else "moe", run, want, _EXPERTS
     )
 
 
@@ -104,7 +104,8 @@ def _sparse(attention: model.SparseAttention) -> None:
     pool = mx.random.normal((windows, dim)).astype(mx.bfloat16)
     weights = mx.random.normal((rows, heads)).astype(mx.bfloat16)
     try:
-        picked = kernels.select_windows(q, pool, weights, first, kp, count)
+        dtype = attention.score_dtype
+        picked = kernels.select_windows(q, pool, weights, first, kp, count, dtype)
         if picked is not None:
             scores = attention.window_scores(q, pool, weights, first)
             share = _kept(picked, attention.top(scores, count))
@@ -115,9 +116,9 @@ def _sparse(attention: model.SparseAttention) -> None:
     except RuntimeError as failure:
         kernels.reject("index", f"does not run ({failure})")
     width = count * kp + kp - 1
-    q_latent = mx.random.normal((1, config.heads, 24, config.kv_rank))
-    q_latent = q_latent.astype(mx.bfloat16)
-    kv = mx.random.normal((1, 1, 4096, config.kv_rank)).astype(mx.bfloat16)
+    size = config.kv_rank + attention.rotary_dim
+    q_latent = mx.random.normal((1, config.heads, 24, size)).astype(mx.bfloat16)
+    kv = mx.random.normal((1, 1, 4096, size)).astype(mx.bfloat16)
     tokens = mx.random.randint(-64, 4096, (24, width)).astype(mx.int32)
     kernels.verify(
         "attention",
@@ -129,7 +130,8 @@ def _sparse(attention: model.SparseAttention) -> None:
 
 def layer(layer: model.Layer) -> None:
     """Check every kernel this layer can use."""
-    _hyper_connection(layer.attn_hc)
+    if hasattr(layer, "attn_hc"):
+        _hyper_connection(layer.attn_hc)
     (_kda if layer.linear else _sparse)(layer.attn)
     if isinstance(layer.mlp, model.Moe) and layer.mlp.trellis is None:
         _experts(layer.mlp)

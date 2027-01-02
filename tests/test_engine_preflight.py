@@ -19,13 +19,19 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import mlx.core as mx
 import pytest
+from mlx_lm.models.cache import BatchKVCache, KVCache
 
+import omlx.scheduler as scheduler_mod
 from omlx.engine import base
 from omlx.engine.base import _run_scheduler_preflight_with_cleanup_retry
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.exceptions import PrefillMemoryExceededError
+from omlx.memory_monitor import _DeepSeekV4PrefillMemoryProfile
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
 
 _GB = 1024**3
@@ -1173,3 +1179,325 @@ class TestRejectionMessageNamesBindingCeiling:
         assert "memory_guard_tier" in rej.message
         assert "iogpu.wired_limit_mb" not in rej.message
         assert "custom_ceiling_bytes" not in rej.message
+
+
+def _decoding_bank(*lengths):
+    rows = []
+    for length in lengths:
+        row = KVCache()
+        kv = mx.zeros((1, 1, length, 1))
+        row.update_and_fetch(kv, kv)
+        rows.append(row)
+    return BatchKVCache.merge(rows)
+
+
+def _add(scheduler, request_id, num_tokens):
+    request = Request(
+        request_id=request_id,
+        prompt=list(range(num_tokens)),
+        sampling_params=SamplingParams(max_tokens=1),
+    )
+    scheduler.add_request(request)
+    return request
+
+
+def _join_scheduler(monkeypatch, *, bank, running, incoming, profile=None):
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(scheduler_mod, "get_phys_footprint", lambda: 0)
+    scheduler = _make_scheduler()
+    if profile is not None:
+        scheduler.memory_monitor.set_model_info(
+            num_layers=32,
+            num_kv_heads=8,
+            head_dim=192,
+            prefill_memory_profile=profile,
+        )
+    scheduler._prefill_memory_guard = True
+    scheduler.batch_generator = MagicMock()
+    scheduler.batch_generator._generation_batch.prompt_cache = [bank]
+    scheduler.batch_generator._generation_batch.uids = [41]
+    scheduler.batch_generator.insert.return_value = [42]
+    scheduler._ensure_batch_generator = MagicMock()
+    scheduler._build_sampler_and_processors = MagicMock(return_value=(None, []))
+    scheduler._build_state_machine = MagicMock(return_value=None)
+    scheduler._do_external_prefill = MagicMock(return_value=([], [8]))
+    peer = _add(scheduler, "running", running)
+    peer.batch_uid = 41
+    scheduler.running["running"] = scheduler.waiting.popleft()
+    alone = scheduler._admission_estimate(
+        num_prompt_tokens=incoming, cached_tokens=0, current=0
+    ).estimated
+    slack = scheduler.memory_monitor.estimate_prompt_kv_bytes(1000)
+    scheduler._memory_hard_limit_bytes = int((alone + slack) * 1.2)
+    return scheduler
+
+
+@pytest.mark.parametrize(
+    ("running", "incoming"),
+    [(40000, 500), (500, 40000)],
+    ids=["short-joins-long", "long-widens-short"],
+)
+def test_join_width_padding_keeps_the_request_queued(monkeypatch, running, incoming):
+    scheduler = _join_scheduler(
+        monkeypatch,
+        bank=_decoding_bank(running),
+        running=running,
+        incoming=incoming,
+    )
+    request = _add(scheduler, "incoming", incoming)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.waiting) == [request]
+    assert scheduler.requests["incoming"] is request
+
+    del scheduler.running["running"]
+    scheduler.batch_generator._generation_batch.prompt_cache = []
+    assert scheduler._schedule_waiting() == ([request], [])
+
+
+def test_join_width_padding_outlasts_growth_of_the_running_row(monkeypatch):
+    scheduler = _join_scheduler(
+        monkeypatch, bank=_decoding_bank(40000), running=40000, incoming=8000
+    )
+    request = _add(scheduler, "incoming", 8000)
+    assert scheduler._schedule_waiting() == ([], [])
+
+    alone = scheduler._admission_estimate(
+        num_prompt_tokens=8000, cached_tokens=0, current=0
+    ).estimated
+    grown = scheduler._admission_limit_bytes() - alone + 1
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: grown)
+    for _ in range(3):
+        assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.waiting) == [request]
+
+    del scheduler.running["running"]
+    scheduler.batch_generator._generation_batch.prompt_cache = []
+    assert scheduler._schedule_waiting() == ([], [])
+    scheduled, rejected = scheduler._schedule_waiting()
+    assert scheduled == []
+    assert [output.error_code for output in rejected] == ["prefill_memory_exceeded"]
+
+
+def test_join_width_padding_asks_for_eviction_before_waiting(monkeypatch):
+    scheduler = _join_scheduler(
+        monkeypatch, bank=_decoding_bank(40000), running=40000, incoming=500
+    )
+    room = scheduler._memory_hard_limit_bytes
+    scheduler._memory_hard_limit_bytes = 100 * room
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 89 * room)
+    request = _add(scheduler, "incoming", 500)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    eviction = scheduler._pending_prefill_eviction_request
+    assert eviction.reason == "batch_kv_join"
+
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    assert scheduler._schedule_waiting() == ([request], [])
+
+
+def test_join_width_padding_outlasts_the_store_of_a_finished_row(monkeypatch):
+    scheduler = _join_scheduler(
+        monkeypatch, bank=_decoding_bank(40000), running=40000, incoming=500
+    )
+    request = _add(scheduler, "incoming", 500)
+    assert scheduler._schedule_waiting() == ([], [])
+
+    del scheduler.running["running"]
+    scheduler._pending_async_removes.append((1, "running", MagicMock()))
+    held = scheduler._admission_limit_bytes()
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: held)
+    for _ in range(3):
+        assert scheduler._schedule_waiting() == ([], [])
+
+    scheduler._pending_async_removes.clear()
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    assert scheduler._schedule_waiting() == ([request], [])
+
+
+@pytest.mark.parametrize("decoding", [True, False], ids=["decoding", "inserted"])
+def test_join_of_unpadded_rows_is_not_charged(monkeypatch, decoding):
+    rows = DeepseekV41Cache.merge([DeepseekV41Cache(1)])
+    scheduler = _join_scheduler(monkeypatch, bank=rows, running=40000, incoming=500)
+    scheduler.model.make_cache = lambda: [DeepseekV41Cache(1)]
+    if not decoding:
+        scheduler.batch_generator._generation_batch.prompt_cache = []
+
+    assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
+
+
+def test_join_width_padding_uses_a_spare_row(monkeypatch):
+    bank = _decoding_bank(40000, 40000)
+    bank.filter(mx.array([0]))
+    scheduler = _join_scheduler(monkeypatch, bank=bank, running=40000, incoming=500)
+
+    assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
+
+
+def test_join_width_padding_caps_profile_sliding_layers(monkeypatch):
+    profile = _DeepSeekV4PrefillMemoryProfile(
+        local_layers=32,
+        ratio4_layers=0,
+        ratio128_layers=0,
+        num_attention_heads=8,
+        head_dim=192,
+        sliding_window=128,
+        index_n_heads=1,
+        index_head_dim=64,
+        index_topk=64,
+        dtype_size=2,
+    )
+    scheduler = _join_scheduler(
+        monkeypatch,
+        bank=_decoding_bank(40000),
+        running=40000,
+        incoming=500,
+        profile=profile,
+    )
+    scheduler.batch_generator._generation_batch.prompt_cache = []
+
+    assert scheduler._preflight_memory_check(_add(scheduler, "incoming", 500)) is None
+
+
+def test_join_width_waits_for_an_unallocated_packed_prefill(monkeypatch):
+    scheduler = _make_scheduler()
+    scheduler.config.chunked_prefill = True
+    scheduler.config.prefill_step_size = 256
+    scheduler._decode_fairness = False
+    scheduler._prefill_memory_guard = True
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._packed_min_row_tokens = 1
+    scheduler.batch_generator = MagicMock()
+    scheduler.batch_generator._generation_batch.prompt_cache = []
+    scheduler.batch_generator._generation_batch.uids = []
+    cell_bytes = scheduler.memory_monitor.estimate_prompt_kv_bytes(1)
+    scheduler._memory_hard_limit_bytes = int(70_000 * cell_bytes)
+    monkeypatch.setattr(scheduler_mod.mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(scheduler_mod, "get_phys_footprint", lambda: 0)
+    monkeypatch.setattr(scheduler_mod, "make_prompt_cache", lambda model: [KVCache()])
+    monkeypatch.setattr(
+        scheduler, "_admission_transient_bound", lambda *args, **kwargs: 1_000 * cell_bytes
+    )
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: True)
+    first = _add(scheduler, "first", 40_000)
+    second = _add(scheduler, "second", 20_000)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [first]
+    assert list(scheduler.waiting) == [second]
+    assert scheduler._prefill_states["first"].tokens_processed == 0
+
+    scheduler.abort_request("first")
+    scheduler._process_pending_aborts()
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [second]
+    assert list(scheduler.waiting) == []
+
+
+@pytest.mark.parametrize(
+    ("allocated", "waits"),
+    [(0, True), (10_240, True), (40_192, False)],
+    ids=["cold", "partial", "fully-allocated"],
+)
+def test_join_width_prices_inflight_prefill_with_spare_rows(monkeypatch, allocated, waits):
+    bank = _decoding_bank(40_000, 40_000, 40_000, 40_000)
+    bank.filter(mx.array([0]))
+    scheduler = _join_scheduler(monkeypatch, bank=bank, running=40_000, incoming=20_000)
+    scheduler.config.chunked_prefill = True
+    scheduler.config.prefill_step_size = 256
+    scheduler._decode_fairness = False
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._packed_min_row_tokens = 1
+    cell_bytes = scheduler.memory_monitor.estimate_prompt_kv_bytes(1)
+    bank_cells = bank._keys.shape[0] * bank._keys.shape[2]
+    active_cells = bank_cells
+    scheduler._memory_hard_limit_bytes = int((bank_cells + allocated + 50_000) * cell_bytes)
+    monkeypatch.setattr(
+        scheduler_mod.mx, "get_active_memory", lambda: int(active_cells * cell_bytes)
+    )
+    monkeypatch.setattr(scheduler_mod, "make_prompt_cache", lambda model: [KVCache()])
+    monkeypatch.setattr(
+        scheduler, "_admission_transient_bound", lambda *args, **kwargs: 1_000 * cell_bytes
+    )
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: True)
+    first = _add(scheduler, "first", 40_000)
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [first]
+
+    if allocated:
+        state = scheduler._prefill_states["first"]
+        cache = state.cache[0]
+        cache.keys = cache.values = mx.zeros((1, 1, allocated, 1))
+        cache.offset = state.tokens_processed = 256
+        state.tokens_remaining = state.tokens_remaining[:, 256:]
+    active_cells += allocated
+    second = _add(scheduler, "second", 20_000)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == ([first] if waits else [first, second])
+    assert list(scheduler.waiting) == ([second] if waits else [])
+
+    if waits:
+        scheduler.abort_request("first")
+        scheduler._process_pending_aborts()
+        active_cells = bank_cells
+        assert scheduler._schedule_waiting() == ([], [])
+        assert list(scheduler.prefilling) == [second]
+        assert list(scheduler.waiting) == []
+
+
+def test_join_width_prices_first_widening_before_other_rows_join(monkeypatch):
+    bank = _decoding_bank(9000, 9000, 9000, 9000)
+    bank.filter(mx.array([0]))
+    scheduler = _join_scheduler(monkeypatch, bank=bank, running=9000, incoming=20_000)
+    scheduler.config.chunked_prefill = True
+    scheduler._decode_fairness = False
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._packed_min_row_tokens = 1
+    cell_bytes = scheduler.memory_monitor.estimate_prompt_kv_bytes(1)
+    active_cells = bank._keys.shape[0] * bank._keys.shape[2]
+    scheduler._memory_hard_limit_bytes = int((active_cells + 150_000) * cell_bytes)
+    monkeypatch.setattr(
+        scheduler_mod.mx, "get_active_memory", lambda: int(active_cells * cell_bytes)
+    )
+    monkeypatch.setattr(scheduler_mod, "make_prompt_cache", lambda model: [KVCache()])
+    monkeypatch.setattr(
+        scheduler, "_admission_transient_bound", lambda *args, **kwargs: 1_000 * cell_bytes
+    )
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: True)
+    first = _add(scheduler, "first", 40_000)
+    second = _add(scheduler, "second", 20_000)
+
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [first]
+    assert list(scheduler.waiting) == [second]
+
+    state = scheduler._prefill_states["first"]
+    kv = mx.zeros((1, 1, 39_999, 1))
+    state.cache[0].update_and_fetch(kv, kv)
+    state.tokens_remaining = state.tokens_remaining[:, :0]
+    state.tokens_processed = 39_999
+    scheduled, rejected = [], []
+    scheduler._advance_chunked_prefills(scheduled, rejected)
+    assert (scheduled, rejected) == ([first], [])
+    active_cells += 39_999
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.waiting) == [second]
+
+    bank.extend(_decoding_bank(40_000))
+    generation = scheduler.batch_generator._generation_batch
+    generation.uids.append(first.batch_uid)
+    active_cells = bank._keys.shape[0] * bank._keys.shape[2]
+    assert active_cells == 180_224
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.waiting) == [second]
+
+    scheduler.abort_request("first")
+    scheduler._process_pending_aborts()
+    bank.filter(mx.array([0]))
+    generation.uids.remove(first.batch_uid)
+    active_cells = bank._keys.shape[0] * bank._keys.shape[2]
+    assert scheduler._schedule_waiting() == ([], [])
+    assert list(scheduler.prefilling) == [second]
+    assert list(scheduler.waiting) == []

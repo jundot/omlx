@@ -914,6 +914,24 @@ class TestExceptionHandlers:
         assert response.json()["type"] == "error"
 
     @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "input_file", "file_id": "file-1"},
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": "aGVsbG8="}},
+            {"type": "input_image", "file_id": "file-1"},
+            {"type": "input_image"},
+        ],
+    )
+    def test_responses_file_part_returns_400(self, client, part):
+        text = {"type": "input_text", "text": "summarise this"}
+        response = client.post(
+            "/v1/responses",
+            json={"model": "m", "input": [{"role": "user", "content": [text, part]}]},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == "input[0].content[1]"
+
+    @pytest.mark.parametrize(
         ("exc", "status", "code"),
         [
             (srv.SchedulerQueueFullError(current_depth=32, max_depth=32), 503, None),
@@ -2108,6 +2126,7 @@ def test_responses_request_sampling_params_reach_the_engine(
         ("/v1/chat/completions", "min_p", 99),
         ("/v1/completions", "min_p", 99),
         ("/v1/completions", "repetition_penalty", -1),
+        ("/v1/completions", "temperature", -0.5),
         ("/v1/responses", "min_p", 99),
         ("/v1/responses", "xtc_probability", 1.5),
         ("/v1/responses", "presence_penalty", "abc"),
@@ -3372,3 +3391,30 @@ class TestModelsStatusSettings:
         assert no_sm["settings_sources"]["temperature"] == "global"
         assert no_sm["settings"]["min_p"] == 0.0
         assert no_sm["settings_sources"]["min_p"] == "default"
+
+
+@pytest.mark.asyncio
+async def test_download_refresh_assigns_default_when_none(tmp_path, monkeypatch):
+    models = tmp_path / "models"
+    models.mkdir()
+    settings_dir = tmp_path / "settings"
+    settings_dir.mkdir()
+    manager = ModelSettingsManager(settings_dir)
+    pool = srv.EnginePool()
+    pool.discover_models([str(models)], [])
+
+    state = ServerState()
+    state.engine_pool = pool
+    state.settings_manager = manager
+    state.default_model = None
+    monkeypatch.setattr(srv, "_server_state", state)
+
+    model = models / "model-a"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "model.safetensors").write_bytes(b"0" * 1024)
+
+    await srv._refresh_models_after_download()
+
+    assert pool.get_model_ids() == ["model-a"]
+    assert state.default_model == "model-a"

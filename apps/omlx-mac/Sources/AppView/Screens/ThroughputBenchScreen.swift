@@ -1075,6 +1075,10 @@ private struct SkippedBanner: View {
             return String(localized: "bench.throughput.upload.skipped.lora_adapter",
                           defaultValue: "Results with a LoRA adapter are not submitted because the leaderboard lists them under the base model.",
                           comment: "Skipped-upload reason when the benchmarked model had a LoRA adapter")
+        case "cluster":
+            return String(localized: "bench.throughput.upload.skipped.cluster",
+                          defaultValue: "Cluster results are not submitted because the leaderboard lists each result under a single Mac.",
+                          comment: "Skipped-upload reason when the benchmarked model ran on a cluster of Macs")
         default:
             return String(localized: "bench.throughput.upload.skipped.default",
                           defaultValue: "The server skipped uploading these results.",

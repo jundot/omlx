@@ -30,8 +30,7 @@ class _TransientHistory:
     observed_max_bytes: int = 0
     flat_overhead_bytes: int = 0
     reclaim_debt_bytes: int = 0
-    # Chunk width -> largest growth beyond the static profile at that width.
-    width_overhead_bytes: dict[int, int] = field(default_factory=dict)
+    width_growth_bytes: dict[int, int] = field(default_factory=dict)
 
 
 class PrefillTransientTracker:
@@ -130,6 +129,8 @@ class PrefillTransientTracker:
         history = self._history(gathered_core)
         if cut_short and n_tokens < history.last_n_tokens:
             return
+        widths = history.width_growth_bytes
+        widths[n_tokens] = max(widths.get(n_tokens, 0), transient_bytes)
         first_rate = history.samples == 0 or (
             history.cut_short and n_tokens > history.last_n_tokens
         )
@@ -206,7 +207,7 @@ class PrefillTransientTracker:
         if representative and delta_bytes >= 0:
             # Whatever it repaid, the chunk's growth past the static profile is
             # what a chunk this wide allocates.
-            widths = history.width_overhead_bytes
+            widths = history.width_growth_bytes
             widths[n_tokens] = max(
                 widths.get(n_tokens, 0), delta_bytes - max(0, static_bytes)
             )
@@ -249,15 +250,16 @@ class PrefillTransientTracker:
         # 140 MB at 32 tokens, 1 GB at 2048, 2.9 GB at 8192), so a chunk is
         # charged at most the largest overhead measured up to the nearest
         # width at or above its own.
-        widths = history.width_overhead_bytes
-        wider = [width for width in widths if width >= n_tokens]
-        if n_tokens > 0 and wider:
-            nearest = min(wider)
-            charge = min(
-                charge,
-                max(bytes_ for width, bytes_ in widths.items() if width <= nearest),
-            )
-        return charge
+        return min(charge, self.width_limit_for(gathered_core, n_tokens))
+
+    def width_limit_for(self, gathered_core: bool, n_tokens: int) -> float:
+        """Return the growth bound that the measured widths set for a chunk."""
+        widths = self._history(gathered_core).width_growth_bytes
+        if n_tokens <= 0 or not widths:
+            return float("inf")
+        nearest = min((w for w in widths if w >= n_tokens), default=max(widths))
+        largest = max(bytes_ for width, bytes_ in widths.items() if width <= nearest)
+        return largest * max(1.0, n_tokens / nearest)
 
     def predict(
         self,

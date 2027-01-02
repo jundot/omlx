@@ -147,14 +147,27 @@ final class ModelsScreenSortingTests: XCTestCase {
         XCTAssertEqual(ModelsReloadURLProtocol.loadTimeout, 600.0)
     }
 
+    func testFilesActionOnlyForLocalModelsWithARepo() throws {
+        let local = try makeModel("model", sourceType: "local", sourceRepoID: "org/model")
+        let cached = try makeModel("model", sourceType: "hf_cache", sourceRepoID: "org/model")
+        let flat = try makeModel("model", sourceType: "local")
+
+        XCTAssertEqual(local.localRepoID, "org/model")
+        XCTAssertNil(cached.localRepoID)
+        XCTAssertNil(flat.localRepoID)
+    }
+
     private func makeModel(
-        _ id: String, displayName: String? = nil, settings: Any? = nil
+        _ id: String, displayName: String? = nil, settings: Any? = nil,
+        sourceType: String? = nil, sourceRepoID: String? = nil
     ) throws -> ModelDTO {
         var json: [String: Any] = [
             "id": id, "loaded": false, "is_loading": false, "estimated_size": 0,
         ]
         json["display_name"] = displayName
         json["settings"] = settings
+        json["source_type"] = sourceType
+        json["source_repo_id"] = sourceRepoID
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(ModelDTO.self, from: JSONSerialization.data(withJSONObject: json))

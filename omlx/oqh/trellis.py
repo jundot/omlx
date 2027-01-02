@@ -130,14 +130,56 @@ class TrellisLinear(_Tensors):
             ):
                 return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
-        config = _config_for(self)
-        if config is not None and prefill.takes_a8(rows) and _shape_eligible(x, config):
+        if self._takes_a8(x, rows, prefill):
             y = prefill.a8(rows, self._rotated(x, flat, prefill.quantize, True))
         elif prefill.expands(rows):
             y = flat @ prefill.weight().T
         else:
             y = prefill(flat, self._rotated(x, flat, prefill.rotate))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+
+    def _takes_a8(self, x: mx.array, rows: int, prefill: gemm.DensePrefill) -> bool:
+        config = _config_for(self)
+        return (
+            config is not None and prefill.takes_a8(rows) and _shape_eligible(x, config)
+        )
+
+    def trellis_swiglu(self, x: mx.array, gate, up) -> mx.array | None:
+        """Fuse a dense bf16 SwiGLU into the down projection's input rotation."""
+        if (
+            x.dtype != mx.bfloat16
+            or type(gate) is not TrellisLinear
+            or type(up) is not TrellisLinear
+        ):
+            return None
+        rows = x.size // x.shape[-1]
+        prefill = self.kernels()[1]
+        a8 = self._takes_a8(x, rows, prefill)
+        if not a8 and (
+            rows <= QMV_MAX_ROWS or prefill.rot_in < 512 or prefill.expands(rows)
+        ):
+            return None
+        g = gate(x).reshape(rows, -1)
+        u = up(x).reshape(rows, -1)
+        if a8:
+            y = prefill.a8(rows, prefill.quantize(u, g))
+        else:
+            y = prefill(u, prefill.rotate(u, g))
+        return y.reshape(*x.shape[:-1], -1)
+
+    def trellis_norm_gate(
+        self, x: mx.array, z: mx.array, norm: nn.Module
+    ) -> mx.array | None:
+        """Fuse Qwen's per-head RMSNorm and SiLU gate into the A8 output projection."""
+        if x.dtype != mx.bfloat16 or z.dtype != x.dtype or norm.weight.dtype != x.dtype:
+            return None
+        rows = x.shape[1]
+        flat = x.reshape(1, rows, -1)
+        prefill = self.kernels()[1]
+        if not self._takes_a8(flat, rows, prefill):
+            return None
+        packed = prefill.quantize(flat[0], z.reshape(rows, -1), norm)
+        return prefill.a8(rows, packed).reshape(1, rows, -1)
 
     def nax_rows(self, x: mx.array) -> mx.array:
         """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
@@ -526,6 +568,8 @@ def _activation(experts: nn.Module) -> tuple:
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
         return ("situ", float(module.beta), float(module.linear_beta))
     if hasattr(module, "limit"):
+        if getattr(module, "clamp_after_silu", False):
+            return ("silu_post_clamp", float(module.limit))
         return ("silu",) if module.limit is None else ("silu", float(module.limit))
     raise ValueError(
         f"oQh trellis experts do not support the activation {type(module).__name__}"

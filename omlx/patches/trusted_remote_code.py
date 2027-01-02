@@ -10,6 +10,8 @@ still needs the per-model setting.
 
 import hashlib
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -39,6 +41,12 @@ TRUSTED_REMOTE_CODE = {
     "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05": (
         "Qwen/Qwen4-35B-A3B@42b50dc5/qwen4_detector.py"
     ),
+    "832bd0276d3c9bfc46d0c988553d5ceaeaa53c1fc2f51db75a5ea3c622a31a21": (
+        "Agnes-AI/Agnes-3.1-Flash@1dee682a/tokenization_agnes_moe.py"
+    ),
+    "f42b05e29a6c1ad5153113f0106a7aecdff0c29adacb59a1a1550042a5801d27": (
+        "Agnes-AI/Agnes-3.1-Flash@1dee682a/encoding_agnes_moe.py"
+    ),
     "50dde281b9913278cee68ba587398ebb500343447687f67e4ffe06df83098ec2": (
         "baidu/ERNIE-5.5-Flash-Preview@32b76b6a/tokenization_ernie.py"
     ),
@@ -53,8 +61,21 @@ TRUSTED_REMOTE_CODE = {
 _pinned_folder: ContextVar[Path | None] = ContextVar(
     "omlx_pinned_remote_code_folder", default=None
 )
+_unpinned_code_blocked: ContextVar[bool] = ContextVar(
+    "omlx_unpinned_remote_code_blocked", default=False
+)
 _get_cached_module_file = dynamic_module_utils.get_cached_module_file
 _get_imports = dynamic_module_utils.get_imports
+
+
+@contextmanager
+def remote_code_trust(trust_remote_code: bool) -> Iterator[None]:
+    """Refuse unpinned code unless trusted, even if a dependency asks for it."""
+    token = _unpinned_code_blocked.set(not trust_remote_code)
+    try:
+        yield
+    finally:
+        _unpinned_code_blocked.reset(token)
 
 
 def _is_pinned(file) -> bool:
@@ -70,6 +91,8 @@ def _pinned_loader(from_pretrained):
     def load(
         cls, pretrained_model_name_or_path, *args, trust_remote_code=None, **kwargs
     ):
+        if _unpinned_code_blocked.get():
+            trust_remote_code = False
         folder = Path(pretrained_model_name_or_path)
         if trust_remote_code or not any(
             file.is_file() and _is_pinned(file) for file in folder.rglob("*.py")
@@ -101,7 +124,7 @@ def _get_pinned_module_file(
     pretrained_model_name_or_path, module_file, *args, **kwargs
 ):
     folder = _pinned_folder.get()
-    if folder is None:
+    if folder is None and not _unpinned_code_blocked.get():
         return _get_cached_module_file(
             pretrained_model_name_or_path, module_file, *args, **kwargs
         )
@@ -114,7 +137,7 @@ def _get_pinned_module_file(
         if all(_is_pinned(file) for file in imported):
             return module
     raise ValueError(
-        f"{folder} loads {module_file} from {pretrained_model_name_or_path}, "
+        f"This model loads {module_file} from {pretrained_model_name_or_path}, "
         "which oMLX has not pinned. Enable Trust Remote Code for this model to "
         "load it."
     )

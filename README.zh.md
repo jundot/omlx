@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
+  <img src="https://img.shields.io/badge/python-3.11--3.14-green" alt="Python 3.11-3.14">
   <img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Apple Silicon">
 </p>
 
@@ -87,7 +87,7 @@ make install                # 以 editable 模式安装（含 Web UI 和原生�
 make mcp                    # 可选：添加 MCP 支持，重启 `omlx serve` 后加载
 ```
 
-需要 macOS 15.0+ (Sequoia)、Python 3.11–3.13 和 Apple Silicon（M1/M2/M3/M4/M5）。
+需要 macOS 15.0+ (Sequoia)、Python 3.11–3.14 和 Apple Silicon（M1/M2/M3/M4/M5）。
 
 > **关于原生自定义内核：** GLM-5.2、MiniMax M3 和 Qwen3.5 需要这些内核，缺少时会在没有提示的情况下回退到慢得多的通用路径——对于 GLM-5.2，启用内核后融合 DSA prefill 速度约快 30 倍（在 M3 Ultra 上实测为 845 vs ~29 tok/s），且回退路径会占用更多内存（#2137）。`make install` 会一并构建内核并检查每个内核都能加载，这需要带 Metal 工具链的完整 Xcode（`xcodebuild -downloadComponent MetalToolchain`），仅有 Command Line Tools 无法提供该工具链（`xcrun: error: unable to find utility "metal"`）。没有 Xcode 时，请使用已预编译内核的官方 DMG，或使用 `make install-no-kernels`。普通的 `pip install -e .` 也会跳过内核构建。`make kernels` 只会从头重新编译内核。Homebrew 通过 `--with-custom-kernel` 构建内核，同样需要完整 Xcode。检查安装情况：
 >

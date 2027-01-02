@@ -25,6 +25,7 @@ import mlx.nn as nn
 import numpy as np
 
 from omlx.custom_kernels.quant_matmul import fast as quant_kernels
+from omlx.prefill_helper.streaming import read_uncached
 
 logger = logging.getLogger(__name__)
 
@@ -168,8 +169,6 @@ class TensorFile:
             self._last_rearm = 0.0
             # Per tensor: weights can leave the file cache while scales stay.
             self._row_reads_until = {}
-            # Engram hashes select sparse rows throughout the table. Whole-tensor
-            # resident reads use readinto below and do not use this mapping.
             if hasattr(self._mapping, "madvise"):
                 self._mapping.madvise(mmap.MADV_RANDOM)
         except Exception:
@@ -240,7 +239,6 @@ class TensorFile:
             )
             if rows is None:
                 # Avoid faulting a whole mmap alongside its resident copy.
-                # Read directly into the destination with bounded I/O requests.
                 result = (
                     _resident_buffer(view.shape, dt)
                     if metal_backed and view.size
@@ -248,21 +246,14 @@ class TensorFile:
                 )
                 if not result.size:
                     return result, dtype
-                target = memoryview(result).cast("B")
+                target = result.reshape(-1).view(np.uint8)
                 # Resident tensors already have a full host-memory copy. Avoid
                 # retaining a second copy in the macOS unified file cache.
                 nocache = getattr(fcntl, "F_NOCACHE", None)
                 if nocache is not None:
                     fcntl.fcntl(self._file.fileno(), nocache, 1)
                 try:
-                    self._file.seek(self._start + start)
-                    offset = 0
-                    while offset < len(target):
-                        stop = min(offset + RESIDENT_READ_BYTES, len(target))
-                        count = self._file.readinto(target[offset:stop])
-                        if not count:
-                            raise ValueError(f"Truncated tensor data: {key}")
-                        offset += count
+                    read_uncached(self._file.fileno(), self._start + start, target)
                 finally:
                     if nocache is not None:
                         fcntl.fcntl(self._file.fileno(), nocache, 0)

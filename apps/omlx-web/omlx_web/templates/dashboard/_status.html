@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 {% set dashboard_blocks = [
     ('serving_stats', '_serving_stats.html'),
     ('usage_history', '_usage_history.html'),
@@ -8,7 +9,7 @@
     ('engine_versions', '_engine_versions.html'),
 ] %}
             <div x-show="mainTab === 'status'" x-cloak role="tabpanel" id="panel-status" aria-labelledby="tab-status">
-                <div class="animate-fade-in-up">
+                <div>
                     {% include "dashboard/_nax_build_banner.html" %}
                     <!-- First-run guide: only when the first model list was empty. -->
                     <template x-if="onboardingState === 'first'">
@@ -24,11 +25,11 @@
                             </div>
                             <div class="flex items-center gap-2">
                                 <button type="button" @click="openRecommendations()"
-                                        class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors">
+                                        class="btn btn--primary">
                                     {{ t('status.onboarding.first.cta') }}
                                 </button>
                                 <button type="button" @click="onboardingDismissed = true"
-                                        class="px-3 py-2 text-sm font-medium rounded-full text-neutral-600 hover:bg-neutral-100 transition-colors">
+                                        class="btn">
                                     {{ t('status.onboarding.first.dismiss') }}
                                 </button>
                             </div>
@@ -39,13 +40,13 @@
                             <div class="flex-1 min-w-[16rem]">
                                 <div class="text-sm font-semibold text-neutral-900"
                                      x-text="window.t('status.onboarding.downloading.title').replace('{name}', onboardingTask.repo_id.split('/').pop()).replace('{percent}', Math.round(onboardingTask.progress || 0))"></div>
-                                <div class="mt-2 h-1.5 rounded-full bg-white overflow-hidden">
-                                    <div class="h-full bg-neutral-500 transition-all" :style="'width: ' + (onboardingTask.progress || 0) + '%'"></div>
+                                <div class="meter mt-2">
+                                    <div class="meter__fill" :style="'width: ' + (onboardingTask.progress || 0) + '%'"></div>
                                 </div>
                                 <div class="text-xs text-neutral-600 mt-1.5">{{ t('status.onboarding.downloading.body') }}</div>
                             </div>
                             <button type="button" @click="openRecommendations()"
-                                    class="px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 bg-white text-neutral-700 hover:bg-neutral-100 transition-colors">
+                                    class="btn btn--secondary">
                                 {{ t('status.onboarding.downloading.cta') }}
                             </button>
                         </div>
@@ -64,11 +65,11 @@
                             </div>
                             <div class="flex items-center gap-2">
                                 <a href="/admin/chat"
-                                   class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors">
+                                   class="btn btn--primary">
                                     {{ t('status.onboarding.ready.cta') }}
                                 </a>
                                 <button type="button" @click="onboardingReadyDismissed = true"
-                                        class="px-3 py-2 text-sm font-medium rounded-full text-green-700 hover:bg-green-50 transition-colors">
+                                        class="btn">
                                     {{ t('status.onboarding.ready.dismiss') }}
                                 </button>
                             </div>
@@ -76,7 +77,7 @@
                     </template>
 
                     <!-- Server status header: identity, uptime and the two lifecycle actions. -->
-                    <div class="bg-white rounded-2xl border border-neutral-200 mb-6">
+                    <div class="card mb-6">
                         <div class="flex flex-wrap items-center justify-between gap-4 px-6 py-5">
                             <div class="flex items-center gap-3 min-w-0">
                                 <img x-show="activeTheme !== 'dark'" src="/admin/static/navbar-logo-light.svg" alt="" aria-hidden="true" class="w-9 h-9">
@@ -85,11 +86,11 @@
                                     <div class="flex items-center gap-2">
                                         <span class="text-lg font-semibold tracking-tight text-neutral-900">{{ t('navbar.brand') }}</span>
                                         <span x-show="restartServer.status !== 'restarting' && restartServer.status !== 'waiting'"
-                                              class="badge gap-1 bg-green-50 text-green-700 border-green-200">
+                                              class="badge bg-green-50 text-green-700 border-green-200">
                                             <span class="w-1.5 h-1.5 rounded-full bg-green-500"></span>{{ t('status.header.running') }}
                                         </span>
                                         <span x-show="restartServer.status === 'restarting' || restartServer.status === 'waiting'" x-cloak
-                                              class="badge gap-1 bg-blue-50 text-blue-700 border-blue-200">
+                                              class="badge bg-blue-50 text-blue-700 border-blue-200">
                                             <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"></span>{{ t('status.header.restarting') }}
                                         </span>
                                     </div>
@@ -103,13 +104,13 @@
                             <div class="flex flex-wrap items-center gap-2">
                                 <button type="button" @click="restartServerStart()"
                                         :disabled="restartServer.status === 'restarting' || restartServer.status === 'waiting'"
-                                        class="flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 text-neutral-700 hover:bg-neutral-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-                                    <i data-lucide="rotate-cw" class="w-4 h-4"></i>{{ t('settings.server.restart_button') }}
+                                        class="btn btn--secondary">
+                                    <i data-lucide="rotate-cw"></i>{{ t('settings.server.restart_button') }}
                                 </button>
                                 <button type="button" @click="unloadAllModels()"
                                         :disabled="!(stats.active_models?.models || []).some(m => !m.is_loading)"
-                                        class="flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 text-neutral-700 hover:bg-neutral-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-                                    <i data-lucide="power" class="w-4 h-4"></i>{{ t('status.header.unload_all') }}
+                                        class="btn btn--secondary">
+                                    <i data-lucide="power"></i>{{ t('status.header.unload_all') }}
                                 </button>
                             </div>
                         </div>
@@ -136,19 +137,19 @@
                                 </div>
                                 <button type="button"
                                     @click="resetDashboardLayout()"
-                                    class="px-3 py-1.5 text-xs font-medium rounded-full border border-neutral-200 text-neutral-600 hover:bg-neutral-50 transition-colors">
+                                    class="btn btn--sm btn--secondary">
                                     {{ t('status.layout.reset') }}
                                 </button>
                                 <button type="button"
                                     @click="cancelDashboardEdit()"
                                     :disabled="dashSaving"
-                                    class="px-3 py-1.5 text-xs font-medium rounded-full border border-neutral-200 text-neutral-600 hover:bg-neutral-50 transition-colors disabled:opacity-50">
+                                    class="btn btn--sm btn--secondary">
                                     {{ t('status.layout.cancel') }}
                                 </button>
                                 <button type="button"
                                     @click="saveDashboardLayout()"
                                     :disabled="dashSaving"
-                                    class="px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors disabled:opacity-50"
+                                    class="btn btn--sm btn--primary"
                                     x-text="dashSaving ? window.t('status.layout.saving') : window.t('status.layout.save')"></button>
                                 <span x-show="dashSaveError" x-text="dashSaveError" class="basis-full text-right text-xs text-red-600"></span>
                             </div>
@@ -158,7 +159,7 @@
                     <!-- Block tray (edit mode): blocks not on the grid -->
                     <div x-show="dashEditing" x-cloak
                         class="dash-tray mb-4 rounded-2xl border border-dashed border-neutral-300 px-4 py-3 flex flex-wrap items-center gap-2">
-                        <span class="text-xs font-bold uppercase tracking-widest text-neutral-400 mr-1">{{ t('status.layout.tray_label') }}</span>
+                        <div class="flex items-center gap-1"><span class="eyebrow mr-1">{{ t('status.layout.tray_label') }}</span>{{ ui.hint(t('status.layout.editing_hint')) }}</div>
                         {% for block_id, partial in dashboard_blocks %}
                         {# The Alpine directive stays on the wrapper: GridStack clones the pill
                            into <body> while dragging, where no x-data scope exists. #}
@@ -171,8 +172,7 @@
                             </div>
                         </div>
                         {% endfor %}
-                        <span x-show="dashTrayEmpty" class="text-xs text-neutral-400">{{ t('status.layout.tray_empty') }}</span>
-                        <span class="basis-full text-xs text-neutral-400">{{ t('status.layout.editing_hint') }}</span>
+                        <span x-show="dashTrayEmpty" class="text-xs text-neutral-500">{{ t('status.layout.tray_empty') }}</span>
                     </div>
 
                     <!-- Block grid. Items are always rendered inside this Alpine root and
@@ -192,7 +192,7 @@
                                             <button type="button" class="dash-block-remove"
                                                 @click="dashTilePickerOpen = !dashTilePickerOpen"
                                                 :class="dashTilePickerOpen ? 'dash-block-remove--active' : ''"
-                                                :title="window.t('status.layout.tiles')"
+                                                :data-tip="window.t('status.layout.tiles')"
                                                 :aria-label="window.t('status.layout.tiles')"
                                                 :aria-expanded="dashTilePickerOpen">
                                                 <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
@@ -200,24 +200,23 @@
                                             <template x-if="dashEditing && dashTilePickerOpen">
                                                 <div class="dash-tile-picker absolute right-0 top-full mt-2 w-64 z-20 bg-white rounded-xl shadow-lg border border-neutral-200 p-2">
                                                     <div class="flex items-center justify-between px-2 pt-1">
-                                                        <span class="text-xs font-semibold text-neutral-700">{{ t('status.layout.tiles') }}</span>
-                                                        <span class="text-xs text-neutral-400 tabular-nums" x-text="dashDraft.servingTiles.length + '/' + DashboardLayout.SERVING_TILE_MAX"></span>
+                                                        <div class="flex items-center gap-1"><span class="text-xs font-semibold text-neutral-900">{{ t('status.layout.tiles') }}</span>{{ ui.hint(t('status.layout.tiles_hint')) }}</div>
+                                                        <span class="text-xs text-neutral-500 tabular-nums" x-text="dashDraft.servingTiles.length + '/' + DashboardLayout.SERVING_TILE_MAX"></span>
                                                     </div>
-                                                    <p class="px-2 pb-2 text-xs leading-snug font-normal text-neutral-400">{{ t('status.layout.tiles_hint') }}</p>
                                                     <ul>
                                                         <template x-for="id in dashDraft.servingTileOrder" :key="id">
                                                             <li class="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-neutral-50"
-                                                                :class="dashTileDragId === id ? 'opacity-40' : ''"
+                                                                :class="dashTileDragId === id ? 'opacity-50' : ''"
                                                                 @dragover.prevent="dashTileDragOver(id)"
                                                                 @drop.prevent
                                                                 @dragend="dashTileDragEnd()">
                                                                 <span class="dash-tile-grip" draggable="true"
                                                                     @dragstart="dashTileDragStart(id, $event)"
-                                                                    :title="window.t('status.layout.tile_drag')"
+                                                                    :data-tip="window.t('status.layout.tile_drag')"
                                                                     :aria-label="window.t('status.layout.tile_drag')">
                                                                     <i data-lucide="grip-vertical" class="w-3.5 h-3.5"></i>
                                                                 </span>
-                                                                <label class="flex items-center gap-2 flex-1 min-w-0 text-xs font-medium text-neutral-700"
+                                                                <label class="flex items-center gap-2 flex-1 min-w-0 text-xs font-medium text-neutral-900"
                                                                     :class="dashTileLocked(id) && !dashTileChecked(id) ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'">
                                                                     <input type="checkbox" class="rounded border-neutral-300"
                                                                         :checked="dashTileChecked(id)"
@@ -234,7 +233,7 @@
                                         {% endif %}
                                         <button type="button" class="dash-block-remove"
                                             @click="dashRemoveBlock('{{ block_id }}')"
-                                            :title="window.t('status.layout.remove')"
+                                            :data-tip="window.t('status.layout.remove')"
                                             :aria-label="window.t('status.layout.remove')">
                                             <i data-lucide="x" class="w-3.5 h-3.5"></i>
                                         </button>

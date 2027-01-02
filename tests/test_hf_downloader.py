@@ -26,6 +26,7 @@ from huggingface_hub import file_download as hub_file_download
 from huggingface_hub._local_folder import write_download_metadata
 from huggingface_hub.utils import HfHubHTTPError
 
+import omlx.server  # noqa: F401
 from omlx._hf_download_worker import _download_without_xet
 from omlx.admin import hf_downloader as hf_downloader_mod
 from omlx.admin import routes as admin_routes
@@ -2772,6 +2773,33 @@ class TestSearchModels:
 
         # Small should come first when ascending
         assert result["models"][0]["repo_id"] == "org/small"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sort_kwargs", "expected"),
+        [
+            ({"sort": "smallest"}, ["org/small", "org/large", "org/unknown"]),
+            ({"sort": "largest"}, ["org/large", "org/small", "org/unknown"]),
+        ],
+        ids=["smallest", "largest"],
+    )
+    async def test_search_size_sort_places_unknown_sizes_last(
+        self, sort_kwargs, expected
+    ):
+        models = [
+            _make_mock_model("org/unknown", disk_size_bytes=None),
+            _make_mock_model("org/large", disk_size_bytes=20_000_000_000),
+            _make_mock_model("org/small", disk_size_bytes=2_000_000_000),
+        ]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = models
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.search_models(query="model", **sort_kwargs)
+
+        assert [m["repo_id"] for m in result["models"]] == expected
 
     @pytest.mark.asyncio
     async def test_search_filter_by_min_max_params(self):

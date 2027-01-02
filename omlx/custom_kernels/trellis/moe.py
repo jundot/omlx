@@ -1013,6 +1013,12 @@ def _activation(activation: tuple) -> str:
             f"const float gc = metal::min(g, {lim}), uc = metal::clamp(u, -{lim}, {lim}); "
             "return gc / (1.0f + metal::precise::exp(-gc)) * uc;"
         )
+    elif kind == "silu_post_clamp":
+        (lim,) = literals
+        body = (
+            f"return metal::min(g / (1.0f + metal::precise::exp(-g)), {lim}) "
+            f"* metal::clamp(u, -{lim}, {lim});"
+        )
     else:
         beta, linear = literals
         body = (

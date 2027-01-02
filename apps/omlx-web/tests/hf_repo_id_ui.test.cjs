@@ -156,3 +156,27 @@ test('a finished download request leaves another model\'s modal open', async () 
     await second;
     assert.equal(detailApp.hfModelDetail?.repo_id, 'org/b');
 });
+
+test('HF size sorting keeps unknown-size models last in both directions', () => {
+    const searchApp = vm.runInNewContext(source + '\n dashboard;', {
+        localStorage: {getItem: () => null}, window: {t: key => key}, console, URL,
+    })();
+    searchApp.hfSearchResults = [
+        {repo_id: 'org/unknown-a', name: 'unknown-a', size: 0},
+        {repo_id: 'org/large', name: 'large', size: 20},
+        {repo_id: 'org/small', name: 'small', size: 2},
+        {repo_id: 'org/unknown-b', name: 'unknown-b', size: 0},
+    ];
+    searchApp.hfPageSize = 100;
+
+    for (const [sort, expected] of [
+        ['smallest', ['org/small', 'org/large', 'org/unknown-a', 'org/unknown-b']],
+        ['largest', ['org/large', 'org/small', 'org/unknown-a', 'org/unknown-b']],
+    ]) {
+        searchApp.hfSearchSort = sort;
+        searchApp.syncTableSortToDropdown();
+        const actual = Array.from(
+            searchApp.getPagedModels('search'), model => model.repo_id);
+        assert.deepEqual(actual, expected, sort);
+    }
+});

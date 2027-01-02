@@ -119,7 +119,7 @@ from .api.embedding_utils import (
 from .api.grammar import (
     JSON_CONTAINER_SCHEMA,
     compile_mistral5_grammar,
-    compile_qwen4_grammar,
+    compile_prefilled_think_grammar,
     with_search_patterns,
     with_tool_call_alternative,
 )
@@ -242,11 +242,13 @@ from .engine.distributed import DistributedInferenceError
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
+from .engine.splash import SplashEngine
 from .engine.decision import DecisionEngine
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
     EnginePool,
     build_claude_tier_aliases,
+    client_disconnect_waiter,
 )
 from .exceptions import (
     DecodeMemoryExceededError,
@@ -264,6 +266,7 @@ from .exceptions import (
     SchedulerQueueFullError,
 )
 from .model_settings import (
+    QWEN4_MOE_MODEL_TYPES,
     ModelSettings,
     forced_ct_keys,
     merge_chat_template_kwargs,
@@ -1565,7 +1568,17 @@ class ClientDisconnectTrackingMiddleware:
                 )
                 signal.disconnect()
 
-        await self.app(scope, tracked_receive, tracked_send)
+        async def wait_for_disconnect():
+            while (await tracked_receive())["type"] != "http.disconnect":
+                pass
+
+        token = client_disconnect_waiter.set(
+            (asyncio.current_task(), wait_for_disconnect)
+        )
+        try:
+            await self.app(scope, tracked_receive, tracked_send)
+        finally:
+            client_disconnect_waiter.reset(token)
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
@@ -2374,7 +2387,7 @@ _SAMPLING_NUMBER_RANGES = (
     ("xtc_probability", 0.0, 1.0),
     ("xtc_threshold", 0.0, 0.5),
     ("repetition_penalty", 0.0, None),
-    ("temperature", None, None),
+    ("temperature", 0.0, None),
     ("top_p", None, None),
     ("presence_penalty", None, None),
     ("frequency_penalty", None, None),
@@ -2758,6 +2771,10 @@ def _prepare_chat_prompt_for_request(
             messages, tools, chat_template_kwargs, is_partial
         )
         return len(prepared[1]) + getattr(prepared, "image_tokens", 0), prepared
+    if type(engine) is SplashEngine and not is_partial:
+        prepared = engine.prepare_chat_prompt(messages, tools, chat_template_kwargs)
+        if prepared is not None:
+            return len(prepared[1]), prepared
     return (
         engine.count_chat_tokens(
             messages,
@@ -2770,11 +2787,7 @@ def _prepare_chat_prompt_for_request(
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
-    """Call ``prepare(engine, ...)`` in a worker thread for batched engines.
-
-    Encoding a long prompt on the event loop stalls every other stream.
-    """
-    if type(engine) in (BatchedEngine, VLMBatchedEngine):
+    if type(engine) in (BatchedEngine, VLMBatchedEngine, SplashEngine):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
 
@@ -2802,6 +2815,39 @@ def validate_context_window(
                 f"{max_ctx} maximum context length"
             ),
         )
+
+
+def _select_default_model(pool: EnginePool, *, had_models: bool) -> None:
+    available = pool.get_model_ids()
+    current = _server_state.default_model
+    settings_manager = _server_state.settings_manager
+    settings_default = (
+        settings_manager.get_default_model_id()
+        if settings_manager is not None
+        else None
+    )
+    if settings_default in available:
+        _server_state.default_model = settings_default
+        return
+    cleared = current is None and had_models
+    if cleared or current in available:
+        return
+    if settings_default and available:
+        logger.warning(
+            f"Default model '{settings_default}' not found, using first model"
+        )
+    _server_state.default_model = available[0] if available else None
+
+
+async def _refresh_models_after_download() -> None:
+    if _server_state.engine_pool and _server_state.settings_manager:
+        pool = _server_state.engine_pool
+        had_models = bool(pool.get_model_ids())
+        pinned = _server_state.settings_manager.get_pinned_model_ids()
+        pool.discover_models(pinned_models=pinned)
+        pool.apply_settings_overrides(_server_state.settings_manager)
+        _select_default_model(pool, had_models=had_models)
+        logger.info("Model pool refreshed after download completion")
 
 
 def init_server(
@@ -2914,9 +2960,6 @@ def init_server(
     # Get pinned models from settings file only (managed via admin page)
     pinned_models = _server_state.settings_manager.get_pinned_model_ids()
 
-    # Get default model from settings file only (managed via admin page)
-    settings_default = _server_state.settings_manager.get_default_model_id()
-
     # Load default sampling values from global settings
     # Per-model settings will override these via get_sampling_params()
     if global_settings and global_settings.sampling:
@@ -3020,20 +3063,7 @@ def init_server(
         )
 
     # Set default model (from settings file, fallback to first model)
-    available_models = _server_state.engine_pool.get_model_ids()
-    if available_models:
-        if settings_default:
-            if settings_default in available_models:
-                _server_state.default_model = settings_default
-            else:
-                logger.warning(
-                    f"Default model '{settings_default}' not found, using first model"
-                )
-                _server_state.default_model = available_models[0]
-        else:
-            _server_state.default_model = available_models[0]
-    else:
-        _server_state.default_model = None
+    _select_default_model(_server_state.engine_pool, had_models=False)
 
     # Reset server metrics for fresh start (with all-time persistence)
     stats_path = base_path / "stats.json"
@@ -3070,15 +3100,6 @@ def init_server(
         if global_settings is not None
         else resolve_default_base_path()
     )
-
-    async def _refresh_models_after_download():
-        if _server_state.engine_pool and _server_state.settings_manager:
-            pinned = _server_state.settings_manager.get_pinned_model_ids()
-            _server_state.engine_pool.discover_models(pinned_models=pinned)
-            _server_state.engine_pool.apply_settings_overrides(
-                _server_state.settings_manager
-            )
-            logger.info("Model pool refreshed after download completion")
 
     _server_state.hf_downloader = HFDownloader(
         model_dir=dir_list[0],  # Downloads go to primary directory
@@ -5744,6 +5765,14 @@ async def create_chat_completion(
             )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
+            elif "response_format" not in merged_ct_kwargs:
+                template_rf = _template_response_format(
+                    engine,
+                    structured_outputs=structured_outputs,
+                    response_format=response_format,
+                )
+                if template_rf is not None:
+                    merged_ct_kwargs["response_format"] = template_rf
 
         # Resolve template defaults before preparing the prompt for reuse.
         _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
@@ -6355,6 +6384,23 @@ def _json_instruction_for_request(
     return build_json_system_prompt(response_format, tools_available=bool(tools))
 
 
+def _template_response_format(
+    engine: BaseEngine,
+    *,
+    structured_outputs=None,
+    response_format=None,
+) -> dict | None:
+    if getattr(engine, "model_type", None) not in MUSE_GLIMMER_MODEL_TYPES:
+        return None
+    fmt = _build_format_element(structured_outputs, response_format)
+    if fmt is None or fmt.get("type") != "json_schema":
+        return None
+    schema = fmt.get("json_schema")
+    if not isinstance(schema, dict) or not schema:
+        return None
+    return {"type": "json_schema", "json_schema": {"schema": schema}}
+
+
 def _patch_output_format(tag_dict: dict, user_grammar: dict) -> bool:
     """Replace the output ``any_text`` slot in a builtin structural tag.
 
@@ -6453,9 +6499,9 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
-    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+    if reasoning_parser is None and engine.model_type in QWEN4_MOE_MODEL_TYPES:
         return "qwen4"
-    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+    if reasoning_parser is None and engine.model_type in ("qwen4_exp", "agnes_pro"):
         return "qwen_3_5"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
@@ -6478,6 +6524,7 @@ _TEMPLATE_GRAMMAR_PARSERS = {
         ("minimax_m3", "minimax_m3 minimax_m3_vl"),
         ("kimi", "kimi_k25"),
         ("gemma_4", "gemma4 gemma4_text gemma4_unified"),
+        ("hy_v4", "hy_v4_vl hy_v4_flash"),
     )
     for model_type in model_types.split()
 }
@@ -6538,7 +6585,7 @@ def _compile_with_structural_tag(
     if reasoning_parser == "qwen4":
         template_kwargs = dict(ct_kwargs)
         _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
-        return compile_qwen4_grammar(
+        return compile_prefilled_think_grammar(
             compiler,
             fmt,
             thinking=(
@@ -6546,6 +6593,15 @@ def _compile_with_structural_tag(
                 and template_kwargs.get("reasoning_effort") != "off"
             ),
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
+    if reasoning_parser == "hy_v4":
+        return compile_prefilled_think_grammar(
+            compiler,
+            fmt,
+            thinking=True,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            open_tag="<think:opensource>",
+            close_tag="</think:opensource>",
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
@@ -9455,6 +9511,35 @@ def _store_response_state(
     _server_state.responses_store.put(public_response["id"], record)
 
 
+def _reject_responses_file_parts(request: ResponsesRequest) -> None:
+    items = request.input if isinstance(request.input, list) else []
+    for i, item in enumerate(items):
+        content = item.content
+        if not isinstance(content, list):
+            continue
+        for j, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            field = f"input[{i}].content[{j}]"
+            if part_type in ("input_file", "file"):
+                raise InvalidRequestError(
+                    f"Invalid content part in '{field}': file parts are not "
+                    "supported by /v1/responses; send a 'file' part with inline "
+                    "file_data to /v1/chat/completions",
+                    field=field,
+                )
+            if part_type == "input_image" and not (
+                part.get("image_url") or part.get("url")
+            ):
+                raise InvalidRequestError(
+                    f"Invalid content part in '{field}': image parts must "
+                    "include a base64 data URI in 'image_url'; file references "
+                    "are not supported by /v1/responses",
+                    field=field,
+                )
+
+
 @app.post("/v1/responses")
 async def create_response(
     request: ResponsesRequest,
@@ -9468,6 +9553,8 @@ async def create_response(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
+
+    _reject_responses_file_parts(request)
 
     logger.debug(
         f"Responses API request: model={request.model}, stream={request.stream}"
@@ -9661,6 +9748,13 @@ async def create_response(
                     )
                     if json_instruction:
                         messages = _inject_json_instruction(messages, json_instruction)
+                    elif "response_format" not in merged_ct_kwargs:
+                        template_rf = _template_response_format(
+                            engine,
+                            response_format=rf,
+                        )
+                        if template_rf is not None:
+                            merged_ct_kwargs["response_format"] = template_rf
             else:
                 compiled_grammar = None
 

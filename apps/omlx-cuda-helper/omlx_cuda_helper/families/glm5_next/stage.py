@@ -78,12 +78,18 @@ class Stage(LayerwiseStage):
         self.dtype = self.layers[0].attn_norm.weight.dtype
         self._checked: set[str] = set()
 
+    def hidden_shape(self, tokens: int) -> tuple[int, ...]:
+        return (1, tokens, self.config.hc_mult, self.config.hidden)
+
+    def embed(self, tokens: np.ndarray) -> mx.array:
+        h = self.embedding(tokens[None])[:, :, None, :]
+        return mx.contiguous(mx.broadcast_to(h, self.hidden_shape(len(tokens))))
+
     def warm(self, tokens: int) -> float:
         self.check_kernels()
         boundary = None
         if self.first:
-            shape = (1, tokens, self.config.hc_mult, self.config.hidden)
-            h = mx.random.normal(shape).astype(self.dtype)
+            h = mx.random.normal(self.hidden_shape(tokens)).astype(self.dtype)
             boundary = {"h": tensors.to_host(h)}
         ids = np.arange(tokens, dtype=np.int32) % 1000
         seconds = 0.0
@@ -137,12 +143,7 @@ class Stage(LayerwiseStage):
         following: int,
         capture: dict[str, Any] | None,
     ) -> Iterator[tuple[Arrays, Arrays] | None]:
-        if boundary is None:
-            h = self.embedding(tokens[None])
-            streams = (*h.shape[:2], self.config.hc_mult, h.shape[-1])
-            h = mx.contiguous(mx.broadcast_to(h[:, :, None, :], streams))
-        else:
-            h = tensors.from_host(boundary["h"])
+        h = self.embed(tokens) if boundary is None else tensors.from_host(boundary["h"])
         length = h.shape[1]
         wanted: list[int] = []
         if capture and start + length > capture["from"]:
@@ -156,7 +157,7 @@ class Stage(LayerwiseStage):
                 # A drafter reads a layer with its streams averaged.
                 rows = h.mean(axis=2)[:, max(0, capture["from"] - start) :]
                 out[f"cap.{index}"] = rows
-            mx.eval(h, list(arrays.values()), list(out.values()))
+            mx.eval(h, arrays, out, vars(layer_state))
             state.update(arrays)
             yield
         out["h"] = h

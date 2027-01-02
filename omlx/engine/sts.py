@@ -26,6 +26,7 @@ import mlx.core as mx
 import numpy as np
 
 from ..engine_core import get_mlx_executor
+from ..patches.trusted_remote_code import remote_code_trust
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
 from .base import BaseNonStreamingEngine
@@ -132,6 +133,8 @@ def _load_lfm2(model_name: str):
 
     model = LFM2AudioModel.from_pretrained(model_name)
     processor = LFM2AudioProcessor.from_pretrained(model_name)
+    # mlx-audio: the first access to tokenizer loads it.
+    _ = processor.tokenizer
     return model, processor
 
 
@@ -266,7 +269,13 @@ class STSEngine(BaseNonStreamingEngine):
     - lfm2: multimodal speech-to-speech generation
     """
 
-    def __init__(self, model_name: str, config_model_type: str = "", **kwargs):
+    def __init__(
+        self,
+        model_name: str,
+        config_model_type: str = "",
+        trust_remote_code: bool = False,
+        **kwargs,
+    ):
         """
         Initialize the STS engine.
 
@@ -279,6 +288,7 @@ class STSEngine(BaseNonStreamingEngine):
         super().__init__()
         self._model_name = model_name
         self._model = None  # For lfm2, this is (model, processor) tuple
+        self._trust_remote_code = trust_remote_code
         self._family = _detect_sts_family(model_name, config_model_type)
         self._kwargs = kwargs
 
@@ -310,6 +320,7 @@ class STSEngine(BaseNonStreamingEngine):
 
         model_name = self._model_name
 
+        @remote_code_trust(self._trust_remote_code)
         def _load_sync():
             try:
                 return loader(model_name)

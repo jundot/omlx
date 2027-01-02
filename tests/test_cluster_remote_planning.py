@@ -4,11 +4,13 @@
 import json
 import struct
 import sys
+from dataclasses import replace
 
 import pytest
 
 from omlx import cli
 from omlx.cluster import planner, staging
+from omlx.cluster.autoconfigure import choose_parallelism
 from omlx.cluster.planner import (
     LOCAL_NODE,
     ModelLayout,
@@ -266,6 +268,25 @@ def test_a_layout_survives_the_trip_between_nodes(tmp_path):
     layout = complete_model_layout(root)
 
     assert ModelLayout.from_dict(json.loads(json.dumps(layout.to_dict()))) == layout
+
+
+@pytest.mark.parametrize("strategy", ["auto", "pipeline", "tensor"])
+def test_a_refusal_gives_the_reason_another_node_found(tmp_path, strategy):
+    root = _model(tmp_path / "m", present_layers=range(8), declared_layers=8)
+    layout = replace(
+        complete_model_layout(root),
+        supports_pipeline=False,
+        supports_tensor_parallel=False,
+        unsupported_reason="convert the checkpoint first",
+    )
+    carried = ModelLayout.from_dict(json.loads(json.dumps(layout.to_dict())))
+    nodes = [
+        NodeBudget(node_id="studio", capacity_bytes=1 << 30, rank=0),
+        NodeBudget(node_id="mbp", capacity_bytes=1 << 30, rank=1),
+    ]
+
+    with pytest.raises(PlanningError, match="convert the checkpoint first"):
+        choose_parallelism(carried, nodes, strategy=strategy)
 
 
 def test_the_plan_is_the_same_whichever_node_measured_the_model(tmp_path):

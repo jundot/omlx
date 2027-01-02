@@ -26,6 +26,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten, tree_unflatten
+from test_bailing_moe_v3_vl import _ling33_config
 from test_deepseek_v41 import _ENGRAM, load_reference_weights, tiny, tiny_ced
 from test_inkling_vlm_mtp import _inkling2_tiny
 from test_mlx_vlm_minimax_m3_compat import _tiny_text_config
@@ -39,6 +40,7 @@ from test_scheduler_chunked_prefill import (
 from omlx.cluster.transport import HostInterfaces, InterfaceAddress
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.oqh import remote_search
+from omlx.patches.bailing_moe_v3_vl import model as ling_model
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
 from omlx.patches.mlx_lm_mtp import drafter_target, prompt_priming
@@ -61,12 +63,14 @@ from omlx.prefill_helper.session import PrefillHelperSession
 from omlx.prefill_helper.worker import WINDOW, HelperServer
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.utils.model_loading import materialize_lazy_state
 
 DSV41 = adapter_for("deepseek_v41")
 GLM = adapter_for("glm5_next")
 QWEN4 = adapter_for("qwen4_exp")
 MINIMAX = adapter_for("minimax_m3_vl")
 INKLING2 = adapter_for("inkling2")
+LING = adapter_for("bailing_moe_v3_vl")
 MUSE = adapter_for("muse_glimmer")
 QWEN35 = adapter_for("qwen3_5")
 _TABLES = tempfile.TemporaryDirectory(prefix="omlx-prefill-helper-")
@@ -2773,6 +2777,11 @@ def test_only_a_model_that_gets_a_helper_has_an_adapter(tmp_path):
     config = {"model_type": "qwen3_5", "omlx_oqh": {"version": 1, "tensors": {}}}
     (tmp_path / "config.json").write_text(json.dumps(config))
     assert adapter_for_model("qwen3_5", "vlm", path) is QWEN35
+    config = _ling33_config()
+    config["text_config"]["num_hidden_layers"] = 72
+    for quantized, adapter in (({}, None), ({"quantization": {}}, LING)):
+        (tmp_path / "config.json").write_text(json.dumps(config | quantized))
+        assert adapter_for_model("bailing_moe_v3_vl", "vlm", path) is adapter
     # The other families keep their adapter on every engine.
     assert adapter_for_model("qwen4-exp", "batched", path) is QWEN4
     assert adapter_for_model("qwen4_moe", "vlm", path) is QWEN4
@@ -2851,6 +2860,99 @@ def test_inkling2_split_matches_whole_model(k, prefix):
     _split_matches(INKLING2, _inkling2, ids, [20, 10], k, prefix, _inkling2_state)
 
 
+def _ling():
+    config = _ling33_config()
+    config["text_config"].update(
+        num_hidden_layers=6,
+        layer_group_size=[1, 0, 1, 0, 1, 0],
+        num_experts=16,
+        num_experts_per_tok=3,
+        n_group=4,
+        topk_group=2,
+        num_shared_experts=1,
+        expert_swiglu_limit_list=[0] * 6,
+    )
+    mx.random.seed(7)
+    lm = ling_model.Model(ling_model.ModelArgs.from_dict(config))
+    del lm.model["visual"], lm["linear_proj"]
+    lm.apply(
+        lambda p: (
+            p + mx.random.uniform(-0.3, 0.3, p.shape)
+            if p.ndim == 1 or not mx.any(p).item()
+            else p
+        )
+    )
+    materialize_lazy_state(lm)
+    return lm
+
+
+def _ling_state(cache):
+    state = LING.prefix_state(cache, len(cache))
+    return [np.asarray(state[name]) for name in sorted(state)]
+
+
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 1)])
+def test_ling_split_matches_whole_model(k, prefix):
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 23)))
+    _split_matches(LING, _ling, ids, [9, 6, 7], k, prefix, _ling_state)
+
+
+class _DraftContext:
+    def __init__(self):
+        self.rows = []
+
+    def make_cache(self):
+        return [SimpleNamespace(keys=None)]
+
+    def append_context(self, rows, cache, start_offset=None):
+        self.rows.append((start_offset, np.asarray(rows)))
+
+
+def test_ling_split_hands_the_dspark_draft_its_layers():
+    config = _ling33_config()
+    config["text_config"].update(
+        num_hidden_layers=72, layer_group_size=([1] * 7 + [0]) * 9
+    )
+    mx.random.seed(7)
+    host = ling_model.Model(ling_model.ModelArgs.from_dict(config))
+    host._omlx_dspark_decode_enabled = True
+    host._omlx_mtp_decode_enabled = host._omlx_mtp_chain = True
+    k, drafts = LING.split_limit(72), []
+    for split in (False, True):
+        drafts.append(_DraftContext())
+        host.mtp = drafts[-1]
+        cache, helper_cache = host.make_cache(), host.make_cache()[:k]
+        for chunk in _chunks(mx.arange(3, 19)[None], [9, 7]):
+            if not split:
+                host(chunk, cache=cache)
+                continue
+            with LING.use_first(host, k):
+                boundary, state = LING.run_first(host, helper_cache, chunk, 0)
+            output = LING.run_rest(None, host, cache, chunk, k, boundary, state)
+            LING.apply_state(cache, k, state)
+            LING.finish_chunk(host, chunk, output, cache)
+    for (start, rows), (at, got) in zip(drafts[0].rows, drafts[1].rows, strict=True):
+        assert start == at
+        np.testing.assert_array_equal(rows, got)
+
+
+def test_ling_helper_loads_only_its_layers():
+    folder = _CONTRACT_DIR / "bailing_moe_v3_vl" / "model"
+    lm = LING.load_first(str(folder), 3)
+    host = _ling()
+    weights = mx.load(str(folder / "model.safetensors"))
+    host.update(tree_unflatten(list(weights.items())))
+    LING.keep_first(host, 3)
+    assert dict(tree_flatten(lm.parameters())).keys() == (
+        dict(tree_flatten(host.parameters())).keys()
+    )
+    ids = mx.array([[5, 9, 11, 3, 7]])
+    (actual, _), (expected, _) = (
+        LING.run_first(model, model.make_cache(), ids, 0) for model in (lm, host)
+    )
+    assert mx.array_equal(actual["h"], expected["h"])
+
+
 def _muse():
     apply_mlx_vlm_muse_glimmer_compat_patch()
     muse = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
@@ -2913,8 +3015,15 @@ def test_muse_split_matches_whole_model(k, sizes, prefix):
             4,
             _muse_state,
         ),
+        (
+            lambda: (_ling(), SimpleNamespace(model_type="bailing_moe_v3_vl")),
+            _ling,
+            LING,
+            3,
+            _ling_state,
+        ),
     ],
-    ids=["glm", "qwen4", "qwen35", "inkling2", "muse"],
+    ids=["glm", "qwen4", "qwen35", "inkling2", "muse", "ling"],
 )
 def test_scheduler_family_helper_prefill_matches_local(
     factory, make, adapter, k, state_of
@@ -3015,15 +3124,17 @@ def test_minimax_split_matches_whole_model(k, prefix):
         (QWEN35, _qwen35, [12, 10, 5, 1, 5, 1]),
         (MINIMAX, _minimax, [96, 94, 9, 1, 5, 1]),
         (MUSE, _muse, [12, 10, 5, 1, 5, 1]),
+        (LING, _ling, [12, 10, 5, 1, 5, 1]),
     ],
-    ids=["glm", "qwen4", "qwen35", "minimax", "muse"],
+    ids=["glm", "qwen4", "qwen35", "minimax", "muse", "ling"],
 )
 def test_layers_read_from_disk_match_loaded_ones(
     adapter, make, sizes, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(streaming, "_MIN_TENSOR_BYTES", 1)
     host, loaded, streaming_lm = make(), make(), make()
-    weights = {f"language_model.{n}": v for n, v in tree_flatten(host.parameters())}
+    root = "" if adapter is LING else "language_model."
+    weights = {f"{root}{n}": v for n, v in tree_flatten(host.parameters())}
     mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
     count = len(host.model.layers) - 1
     for lm in (loaded, streaming_lm):
@@ -3138,6 +3249,7 @@ _CONTRACT_CASES = {
     "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model."),
     "inkling2": (INKLING2, _inkling2_contract, 7, ""),
     "muse_glimmer": (MUSE, _muse, 5, "language_model."),
+    "bailing_moe_v3_vl": (LING, _ling, 4, ""),
 }
 
 

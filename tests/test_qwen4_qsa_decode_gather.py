@@ -1140,13 +1140,21 @@ def test_selected_blocks_match_a_stable_sort(monkeypatch, blocks, part):
         assert np.array_equal(selected[row], np.sort(order[-TOPK:]))
 
 
+@pytest.mark.parametrize("token_major", [False, True])
 @pytest.mark.parametrize("prompt", [False, True])
-def test_blocks_attended_in_place_match_float32_attention(monkeypatch, prompt):
+def test_blocks_attended_in_place_match_float32_attention(
+    monkeypatch, prompt, token_major
+):
     monkeypatch.setattr(fragments, "get_apple_gpu_generation", lambda: 14)
     past, rows, width = 2998, 6, 3010
     queries = mx.random.normal((1, 16, rows, 256)).astype(mx.bfloat16)
     keys = mx.random.normal((1, 2, width, 256)).astype(mx.bfloat16)
     values = (mx.random.normal((1, 2, width, 256)) * 4e4).astype(mx.bfloat16)
+    if token_major:
+        keys, values = (
+            mx.contiguous(part.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+            for part in (keys, values)
+        )
     picks = np.stack(
         [np.sort(np.random.default_rng(i).permutation(749)[:TOPK]) for i in range(rows)]
     )

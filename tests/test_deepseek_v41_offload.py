@@ -21,6 +21,7 @@ from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.residency import deepseek_v41_residency_estimate
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding, EngramPrefetch
+from omlx.prefill_helper import streaming
 
 
 def table(tmp_path):
@@ -825,30 +826,19 @@ def test_resident_reads_are_bounded_and_preserve_bytes(
     disk = table(tmp_path)
     reader = disk._weights
     expected, dtype = reader.read("w", np.arange(16))
-    source = reader._file
+    original = streaming.os.preadv
     requests = []
 
-    class TrackedFile:
-        def fileno(self):
-            return source.fileno()
+    def preadv(fd, buffers, offset):
+        requests.append(len(buffers[0]))
+        return original(fd, [buffers[0][:7]] if short_read else buffers, offset)
 
-        def seek(self, offset):
-            return source.seek(offset)
-
-        def readinto(self, buffer):
-            requests.append(len(buffer))
-            return source.readinto(buffer[:7] if short_read else buffer)
-
-        def close(self):
-            source.close()
-
-    reader._file = TrackedFile()
-    monkeypatch.setattr(storage, "RESIDENT_READ_BYTES", 31)
+    monkeypatch.setattr(streaming.os, "preadv", preadv)
     try:
         actual, actual_dtype = reader.read("w")
         assert actual_dtype == dtype
         np.testing.assert_array_equal(actual, expected)
-        assert len(requests) > 1 and max(requests) <= 31
+        assert max(requests) <= actual.nbytes + 2 * storage.PAGE_SIZE
         assert actual.flags.owndata
     finally:
         disk.close()
@@ -858,14 +848,14 @@ def test_resident_reads_are_bounded_and_preserve_bytes(
 def test_resident_read_rejects_unexpected_eof(tmp_path, monkeypatch, failed_key):
     disk = table(tmp_path)
     reader = disk._weights
-    source = reader._file
-    original = source.readinto
+    original = storage.read_uncached
     fail_at = reader._start + reader.header[failed_key]["data_offsets"][0]
 
-    def readinto(buffer):
-        return 0 if source.tell() >= fail_at else original(buffer)
+    def read_uncached(fd, offset, target):
+        end = 1 << 40 if offset >= fail_at else 0
+        original(fd, offset + end, target)
 
-    monkeypatch.setattr(source, "readinto", readinto)
+    monkeypatch.setattr(storage, "read_uncached", read_uncached)
     toggles = []
     original_fcntl = storage.fcntl.fcntl
 
@@ -875,7 +865,7 @@ def test_resident_read_rejects_unexpected_eof(tmp_path, monkeypatch, failed_key)
 
     monkeypatch.setattr(storage.fcntl, "fcntl", tracked_fcntl)
     try:
-        with pytest.raises(ValueError, match="Truncated tensor data"):
+        with pytest.raises(OSError, match="short read"):
             disk.make_resident()
         assert disk._resident is None
         if hasattr(storage.fcntl, "F_NOCACHE"):
@@ -996,6 +986,23 @@ def test_shard_reader_preserves_packed_bytes_after_close(tmp_path, monkeypatch):
         assert actual[name].dtype == value.dtype
         assert actual[name].shape == value.shape
         assert mx.array_equal(actual[name], value).item()
+
+
+def test_shard_load_stays_out_of_the_file_cache(tmp_path):
+    path = tmp_path / "shard.safetensors"
+    values = {name: mx.arange(1 << 20) for name in ("a", "b")}
+    mx.save_safetensors(str(path), values)
+    with path.open("rb+") as file:
+        os.fsync(file.fileno())
+        streaming._drop_cached(file.fileno())
+
+    loaded = loading._load_shard(path)
+
+    pages = np.memmap(path, np.uint8, "r")
+    cached = np.zeros(-(-len(pages) // storage.PAGE_SIZE), np.uint8)
+    assert not storage._MINCORE(pages.ctypes.data, len(pages), cached.ctypes.data)
+    assert not (cached & 1).any()
+    assert all(mx.array_equal(loaded[k], v).item() for k, v in values.items())
 
 
 def test_shard_reader_closes_on_invalid_checkpoint(tmp_path, monkeypatch):

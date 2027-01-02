@@ -5,9 +5,12 @@ import json
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from fastapi import HTTPException
+from test_ernie5_5 import _release_values, _write_release
 
+from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 
@@ -32,6 +35,9 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
         raw.update(text, n_routed_experts=16)
     elif kind == "bailing_hybrid":
         raw.update(text, first_k_dense_replace=1)
+    elif kind == "bailing_moe_v3_vl":
+        raw["text_config"] = dict(text, first_k_dense_replace=1)
+        raw["vision_config"] = {"hidden_size": 64}
     elif kind == "glm5_next":
         # VLM text tower with the per-layer sparse selection
         raw["text_config"] = dict(
@@ -45,9 +51,18 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
     (path / "config.json").write_text(json.dumps(raw))
     tensors = {}
     for layer in range(2):
-        if kind in ("glm_moe_dsa", "glm5_next", "bailing_hybrid") and layer == 0:
+        if (
+            kind
+            in (
+                "glm_moe_dsa",
+                "glm5_next",
+                "bailing_hybrid",
+                "bailing_moe_v3_vl",
+            )
+            and layer == 0
+        ):
             continue  # dense layer: no experts to cover
-        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid"):
+        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid", "bailing_moe_v3_vl"):
             prefix = f"model.layers.{layer}.mlp.switch_mlp"
         elif kind == "gemma4":
             prefix = f"language_model.model.layers.{layer}.experts.switch_glu"
@@ -84,6 +99,7 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
         ("deepseek_v4", False),
         ("glm5_next", False),
         ("bailing_hybrid", False),
+        ("bailing_moe_v3_vl", False),
     ],
 )
 def test_supported_layouts_use_headers_only(tmp_path, monkeypatch, kind, per_expert):
@@ -122,8 +138,9 @@ def test_inkling2_nvfp4_and_affine_experts(tmp_path):
     assert moe_offload_compatibility(tmp_path)[0] is False
 
 
-def test_bailing_hybrid_rejects_per_expert_layout(tmp_path):
-    _checkpoint(tmp_path, "bailing_hybrid", per_expert=True)
+@pytest.mark.parametrize("kind", ["bailing_hybrid", "bailing_moe_v3_vl"])
+def test_bailing_rejects_per_expert_layout(tmp_path, kind):
+    _checkpoint(tmp_path, kind, per_expert=True)
     ok, reason = moe_offload_compatibility(tmp_path)
     assert ok is False
     assert "gate_proj.weight" in reason
@@ -497,3 +514,22 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, kind, flat):
     assert "switch_mlp.gate_proj.weight" in reason
     full = checkpoint.stat().st_size
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full
+
+
+def test_ernie_release_layouts_gate_by_expert_dtype(tmp_path, monkeypatch):
+    release = _write_release(
+        tmp_path / "fp4",
+        _release_values(np.random.default_rng(0), experts=16),
+        fp4_experts=True,
+        experts=16,
+    )
+    monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
+    assert moe_offload_compatibility(release) == (True, "")
+    savings = 2 * 8 * 3 * (64 * 32 + 64 * 2)
+    assert estimate_offload_admission_bytes(release, 10**9, 0.25) == 10**9 - savings
+    path = release / "config.json"
+    raw = json.loads(path.read_text())
+    del raw["quantization_config"]["expert_dtype"]
+    path.write_text(json.dumps(raw))
+    ok, reason = moe_offload_compatibility(release)
+    assert ok is False and "FP8 release" in reason

@@ -65,6 +65,15 @@ def _read(fd: int, offset: int, target: np.ndarray) -> list[Future]:
     return futures
 
 
+def read_uncached(fd: int, offset: int, target: np.ndarray) -> None:
+    """Fill the bytes ``target`` from ``fd``, which has F_NOCACHE set."""
+    # macOS: F_NOCACHE keeps only the first MiB of an unaligned read out of the cache.
+    pieces = _read(fd, offset, target)
+    wait(pieces)
+    for piece in pieces:
+        piece.result()
+
+
 def _read_piece(fd: int, offset: int, target: np.ndarray) -> None:
     # macOS: preadv into a Metal buffer stalls the GPU work running beside it.
     staging = getattr(_LOCAL, "staging", None)
@@ -74,8 +83,9 @@ def _read_piece(fd: int, offset: int, target: np.ndarray) -> None:
     start = offset // _PAGE * _PAGE
     skip = offset - start
     needed, got = skip + len(target), 0
+    whole = -(-needed // _PAGE) * _PAGE
     while got < needed:
-        count = os.preadv(fd, [staging[got:]], start + got)
+        count = os.preadv(fd, [staging[got:whole]], start + got)
         if not count:
             raise OSError(f"short read of {len(target)} bytes at {offset}")
         got += count

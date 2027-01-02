@@ -120,7 +120,7 @@ final class QuantizationScreenVM {
     }
 
     private static let ngramTableModelTypes: Set<String> = [
-        "deepseek_v41", "qwen4_exp", "qwen4_moe",
+        "deepseek_v41", "qwen4_exp", "qwen4_moe", "agnes_pro", "agnes_moe",
     ]
 
     /// Estimate strip — memory pill. Mirrors `oqEstimatedMemory` in JS:

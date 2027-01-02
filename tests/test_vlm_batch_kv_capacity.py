@@ -534,3 +534,20 @@ def test_qwen4_qsa_batch_decode_appends_in_place():
         keys, _ = batch.update_and_fetch(x, x / 4)
         assert keys.shape[2] == 600 + 4 * (step + 1)
         assert batch.keys.shape[2] == capacity
+
+
+@pytest.mark.parametrize(
+    ("lengths", "joining"),
+    [([5000], 100), ([100], 5000), ([300, 5000], 100)],
+    ids=["short-joins-long", "long-joins-short", "third-row"],
+)
+def test_join_growth_cells_match_the_bank_extend_allocates(lengths, joining):
+    bank = make(lm_cache, lengths)
+    before = bank._keys.shape[0] * bank._keys.shape[2]
+    cells = capacity.join_growth_cells(
+        [bank], lengths, joining, banked_cells=sum(lengths), pending_rows=[]
+    )
+
+    bank.extend(make(lm_cache, [joining]))
+
+    assert cells == bank._keys.shape[0] * bank._keys.shape[2] - before - joining

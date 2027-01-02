@@ -4732,6 +4732,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 groups[-1][1].append((part_k, part_v))
                             else:
                                 groups.append(("tq", [(part_k, part_v)], params))
+                        head_dims = self._tq_head_dims(all_block_meta_states, layer_idx)
 
                         # Homogeneous TQ chain (single quantized run, no dense
                         # blocks): keep it quantized end-to-end like the
@@ -4758,7 +4759,7 @@ class BlockAwarePrefixCache(CacheManager):
                             tq.keys = cat_ks
                             tq.values = cat_vs
                             tq.offset = _state_length(cat_ks)
-                            _rebuild_codecs(tq, cat_ks, cat_vs)
+                            _rebuild_codecs(tq, cat_ks, cat_vs, head_dims)
                             reconstructed_caches.append(tq)
                             continue
 
@@ -4774,7 +4775,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 continue
                             tq_bits, tq_seed = group[2]
                             dq = self._dequantize_tq_run(
-                                group[1], tq_bits, tq_seed, layer_idx
+                                group[1], tq_bits, tq_seed, layer_idx, head_dims
                             )
                             if dq is None:
                                 return None
@@ -5286,12 +5287,22 @@ class BlockAwarePrefixCache(CacheManager):
             return float(expected_bits), int(DEFAULT_TURBOQUANT_SEED)
         return None
 
+    @staticmethod
+    def _tq_head_dims(
+        all_block_meta_states: list[Any], layer_idx: int
+    ) -> tuple[int, int] | None:
+        for metas in all_block_meta_states:
+            if metas and layer_idx < len(metas) and len(metas[layer_idx]) == 7:
+                return int(metas[layer_idx][5]), int(metas[layer_idx][6])
+        return None
+
     def _dequantize_tq_run(
         self,
         run_states: list[tuple[Any, Any]],
         bits: float,
         seed: int,
         layer_idx: int,
+        head_dims: tuple[int, int] | None,
     ) -> tuple[Any, Any] | None:
         """Dequantize a run of consecutive TurboQuant block slices to dense KV.
 
@@ -5314,7 +5325,7 @@ class BlockAwarePrefixCache(CacheManager):
             cat_ks = _concat_state_token_axis([ks for ks, _ in run_states])
             cat_vs = _concat_state_token_axis([vs for _, vs in run_states])
             tq = TurboQuantKVCache(bits=bits, seed=seed)
-            _rebuild_codecs(tq, cat_ks, cat_vs)
+            _rebuild_codecs(tq, cat_ks, cat_vs, head_dims)
             return tq.dequantize(cat_ks, cat_vs)
         except Exception as e:
             logger.error(

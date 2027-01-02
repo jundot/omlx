@@ -17,12 +17,22 @@ from omlx.model_settings import (
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
+    glimmer_int8_attention_on,
     lora_adapter_conflict,
     merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
 )
+
+
+def test_glimmer_attention_follows_a8_on_the_local_bf16_path():
+    assert not glimmer_int8_attention_on(ModelSettings())
+    saved = ModelSettings(a8_prefill_enabled=True).to_dict()
+    assert glimmer_int8_attention_on(saved)
+    assert not glimmer_int8_attention_on(dict(saved, activation_fp16_enabled=True))
+    assert not glimmer_int8_attention_on(dict(saved, turboquant_kv_enabled=True))
+    assert not glimmer_int8_attention_on(dict(saved, prefill_helper_node_id="helper"))
 
 
 class TestModelSettings:
@@ -685,6 +695,24 @@ class TestModelSettingsManager:
             assert loaded.forced_ct_kwargs == ["enable_thinking"]
             assert loaded.chat_template_kwargs == {"enable_thinking": False}
 
+    def test_get_settings_does_not_share_mutable_fields(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "test-model",
+            ModelSettings(
+                chat_template_kwargs={"nested": {"flag": True}},
+                forced_ct_kwargs=["enable_thinking"],
+            ),
+        )
+
+        returned = manager.get_settings("test-model")
+        returned.chat_template_kwargs["nested"]["flag"] = False
+        returned.forced_ct_kwargs.append("other")
+
+        stored = manager.get_settings("test-model")
+        assert stored.chat_template_kwargs == {"nested": {"flag": True}}
+        assert stored.forced_ct_kwargs == ["enable_thinking"]
+
     def test_model_alias_persist(self):
         """Test model_alias survives save/load cycle."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1258,3 +1286,67 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+UNLOADABLE = {"max_concurrent_requests": 0, "temperature": 0.7}
+
+
+def _write_models(base_path, models, version=SETTINGS_VERSION):
+    (base_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    return ModelSettingsManager(base_path)
+
+
+def _saved_models(base_path):
+    return json.loads((base_path / "model_settings.json").read_text())["models"]
+
+
+@pytest.mark.parametrize(
+    ("version", "ui_values"),
+    [
+        (SETTINGS_VERSION, {}),
+        (2, {"mtp_adaptive_max_depth": 3, "dflash_block_size": 8}),
+    ],
+)
+def test_save_preserves_records_that_failed_to_load(tmp_path, version, ui_values):
+    manager = _write_models(tmp_path, {"b": {**UNLOADABLE, **ui_values}}, version)
+    manager.set_settings("a", ModelSettings(temperature=0.9))
+    saved = _saved_models(tmp_path)
+    assert saved["a"]["temperature"] == 0.9
+    assert saved["b"] == UNLOADABLE
+
+
+def test_delete_settings_removes_a_record_that_failed_to_load(tmp_path):
+    manager = _write_models(tmp_path, {"b": UNLOADABLE})
+    assert manager.delete_settings("b")
+    manager.set_settings("a", ModelSettings())
+    assert set(_saved_models(tmp_path)) == {"a"}
+
+
+def test_failed_save_keeps_the_record_that_failed_to_load(tmp_path, monkeypatch):
+    record = {**UNLOADABLE, "is_default": True}
+    manager = _write_models(tmp_path, {"b": record})
+
+    def fail_write(data):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_write_settings_file", fail_write)
+        for model_id in ("a", "b"):
+            with pytest.raises(OSError, match="disk full"):
+                manager.set_settings(model_id, ModelSettings(is_default=True))
+    manager.set_settings("a", ModelSettings())
+    assert _saved_models(tmp_path)["b"] == record
+
+
+def test_reassigned_default_and_alias_survive_the_record_loading_again(tmp_path):
+    record = {**UNLOADABLE, "is_default": True, "model_alias": "x"}
+    manager = _write_models(tmp_path, {"b": record})
+    manager.set_settings("a", ModelSettings(is_default=True, model_alias="x"))
+    repaired = _saved_models(tmp_path)
+    repaired["b"]["max_concurrent_requests"] = 1
+    manager = _write_models(tmp_path, repaired)
+    assert not manager.get_settings("b").is_default
+    assert manager.get_default_model_id() == "a"
+    assert manager.get_model_id_for_alias("x") == "a"

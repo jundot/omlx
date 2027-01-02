@@ -38,68 +38,59 @@ MOE_SUM = """
 # The COUNT highest scores of a row, those above the cut first and then the ones
 # equal to it, each in ascending window order, like ``model.top_windows``.
 TOP_WINDOWS = """
-  constexpr int NT = 256;
+  constexpr int NT = 256, BITS = 8 * sizeof(T);
   const int tid = threadIdx.x;
   const long row = blockIdx.x, np = scores_shape[1];
-  const unsigned short* s = reinterpret_cast<const unsigned short*>(scores) + row * np;
+  const unsigned short* s16 = reinterpret_cast<const unsigned short*>(scores) + row * np;
+  const unsigned int* s32 = reinterpret_cast<const unsigned int*>(scores) + row * np;
   __shared__ unsigned int hist[256];
-  __shared__ unsigned int cut[3];
+  __shared__ unsigned int cut[2];
   __shared__ unsigned int above[NT], equal[NT];
-  auto key = [](unsigned short b) -> unsigned int {
-    return (b & 0x8000) ? (unsigned int)((~b) & 0xffff) : (unsigned int)(b | 0x8000);
+  auto key = [&](long i) -> unsigned int {
+    const unsigned int b = BITS == 16 ? s16[i] : s32[i], sign = 1u << (BITS - 1);
+    return (b & sign) ? b ^ (sign | (sign - 1)) : b | sign;
   };
-  hist[tid] = 0;
-  __syncthreads();
-  for (long i = tid; i < np; i += NT) atomicAdd(&hist[key(s[i]) >> 8], 1u);
-  __syncthreads();
-  if (tid == 0) {
-    unsigned int more = 0, high = 0;
-    for (int h = 255; h >= 0; --h) {
-      if (more + hist[h] >= COUNT) { high = h; break; }
-      more += hist[h];
+  if (tid == 0) cut[0] = cut[1] = 0;
+  for (int shift = BITS - 8; shift >= 0; shift -= 8) {
+    hist[tid] = 0;
+    __syncthreads();
+    const unsigned int prefix = cut[0];
+    for (long i = tid; i < np; i += NT) {
+      const unsigned int k = key(i) >> shift;
+      if ((k >> 8) == prefix) atomicAdd(&hist[k & 0xff], 1u);
     }
-    cut[0] = high;
-    cut[2] = more;
-  }
-  __syncthreads();
-  const unsigned int high = cut[0];
-  hist[tid] = 0;
-  __syncthreads();
-  for (long i = tid; i < np; i += NT) {
-    const unsigned int k = key(s[i]);
-    if ((k >> 8) == high) atomicAdd(&hist[k & 0xff], 1u);
-  }
-  __syncthreads();
-  if (tid == 0) {
-    unsigned int more = cut[2], low = 0;
-    for (int l = 255; l >= 0; --l) {
-      if (more + hist[l] >= COUNT) { low = l; break; }
-      more += hist[l];
+    __syncthreads();
+    if (tid == 0) {
+      unsigned int more = cut[1], digit = 0;
+      for (int b = 255; b >= 0; --b) {
+        if (more + hist[b] >= COUNT) { digit = b; break; }
+        more += hist[b];
+      }
+      cut[0] = (prefix << 8) | digit;
+      cut[1] = more;
     }
-    cut[1] = (high << 8) | low;
-    cut[2] = more;
+    __syncthreads();
   }
-  __syncthreads();
-  const unsigned int edge = cut[1];
+  const unsigned int edge = cut[0];
   // A thread owns a contiguous run of windows, so slots follow their order.
   const long seg = (np + NT - 1) / NT, a = tid * seg, b = a + seg < np ? a + seg : np;
   unsigned int na = 0, ne = 0;
   for (long i = a; i < b; ++i) {
-    const unsigned int k = key(s[i]);
+    const unsigned int k = key(i);
     na += k > edge;
     ne += k == edge;
   }
   above[tid] = na;
   equal[tid] = ne;
   __syncthreads();
-  unsigned int pa = 0, pe = cut[2];
+  unsigned int pa = 0, pe = cut[1];
   for (int t = 0; t < tid; ++t) {
     pa += above[t];
     pe += equal[t];
   }
   int* o = out + row * COUNT;
   for (long i = a; i < b; ++i) {
-    const unsigned int k = key(s[i]);
+    const unsigned int k = key(i);
     if (k > edge) o[pa++] = (int)i;
     else if (k == edge && pe < COUNT) o[pe++] = (int)i;
   }
@@ -148,7 +139,7 @@ __device__ __forceinline__ void glm_split(float x, float y, uint32_t& high, uint
 # Latent attention of one query row over its selected keys. The weights enter
 # as a bf16 pair plus its rounding error, so the float32 sums round once.
 SPARSE_ATTENTION = """
-  constexpr int D = 512, T = 32, NT = 256, TILES = (W + T - 1) / T;
+  constexpr int V = 512, T = 32, NT = 256, TILES = (W + T - 1) / T, D8 = D / 8;
   extern __shared__ __align__(16) unsigned char smem[];
   __nv_bfloat16* keys = reinterpret_cast<__nv_bfloat16*>(smem);
   float* part = reinterpret_cast<float*>(smem + T * D * 2);
@@ -157,7 +148,7 @@ SPARSE_ATTENTION = """
   const int hi = warp >> 1, dh = warp & 1, g = lane >> 2, q2 = (lane & 3) * 2;
   const long R = q_shape[1], r = blockIdx.x;
   for (int i = tid; i < TILES * T; i += NT) stok[i] = i < W ? tok[r * W + i] : -1;
-  const __nv_bfloat16* q0 = q + ((long)(hi * 16 + g) * R + r) * D + dh * 256 + q2;
+  const __nv_bfloat16* q0 = q + ((long)(hi * 16 + g) * R + r) * D + dh * (D / 2) + q2;
   const __nv_bfloat16* q1 = q0 + 8 * R * D;
   const float sc = scale[0];
   const float none = -INFINITY;
@@ -168,8 +159,8 @@ SPARSE_ATTENTION = """
   __syncthreads();
   for (int t = 0; t < TILES; ++t) {
     #pragma unroll
-    for (int i = 0; i < T * 64 / NT; ++i) {
-      const int idx = tid + i * NT, row = idx >> 6, c = idx & 63;
+    for (int i = 0; i < T * D8 / NT; ++i) {
+      const int idx = tid + i * NT, row = idx / D8, c = idx % D8;
       const int at = stok[t * T + row];
       glm_cp16(keys + row * D + ((c ^ (row & 7)) << 3), kv + (long)(at < 0 ? 0 : at) * D + c * 8, at >= 0);
     }
@@ -181,7 +172,7 @@ SPARSE_ATTENTION = """
     #pragma unroll
     for (int j = 0; j < 4; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
     #pragma unroll
-    for (int kq = 0; kq < 16; ++kq) {
+    for (int kq = 0; kq < D / 32; ++kq) {
       const uint32_t a[4] = {
           *reinterpret_cast<const uint32_t*>(q0 + kq * 16), *reinterpret_cast<const uint32_t*>(q1 + kq * 16),
           *reinterpret_cast<const uint32_t*>(q0 + kq * 16 + 8), *reinterpret_cast<const uint32_t*>(q1 + kq * 16 + 8)};
@@ -189,7 +180,7 @@ SPARSE_ATTENTION = """
       for (int side = 0; side < 2; ++side) {
         uint32_t b[4];
         const int row = side * 16 + (lane >> 4) * 8 + (lane & 7);
-        const int c = dh * 32 + kq * 2 + ((lane >> 3) & 1);
+        const int c = dh * (D8 / 2) + kq * 2 + ((lane >> 3) & 1);
         glm_ldm4(b, keys + row * D + ((c ^ (row & 7)) << 3));
         glm_mma_rn(s[2 * side], a, b[0], b[1]);
         glm_mma_rn(s[2 * side + 1], a, b[2], b[3]);
@@ -265,8 +256,8 @@ SPARSE_ATTENTION = """
     __syncthreads();
   }
   const float i0 = sum[0] > 0.f ? 1.f / sum[0] : 0.f, i1 = sum[1] > 0.f ? 1.f / sum[1] : 0.f;
-  __nv_bfloat16* y0 = out + ((long)(hi * 16 + g) * R + r) * D + dh * 256 + q2;
-  __nv_bfloat16* y1 = y0 + 8 * R * D;
+  __nv_bfloat16* y0 = out + ((long)(hi * 16 + g) * R + r) * V + dh * 256 + q2;
+  __nv_bfloat16* y1 = y0 + 8 * R * V;
   #pragma unroll
   for (int i = 0; i < 32; ++i) {
     *reinterpret_cast<__nv_bfloat162*>(y0 + i * 8) = __floats2bfloat162_rn(o[i][0] * i0, o[i][1] * i0);

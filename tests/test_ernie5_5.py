@@ -655,8 +655,8 @@ _TINY = dict(
 )
 
 
-def _release_values(rng, width=64):
-    hidden, vocab, experts = 128, 64, 8
+def _release_values(rng, width=64, experts=8):
+    hidden, vocab = 128, 64
     values = {}
 
     def add(name, kind, shape, std=None, fill=None):
@@ -794,7 +794,7 @@ def _fp8_blocks(values):
     return np.array(mx.to_fp8(mx.array(values / full))), scale
 
 
-def _write_release(path, values, fp4_experts, width=64):
+def _write_release(path, values, fp4_experts, width=64, experts=8):
     arrays = {}
     for name, (kind, value) in values.items():
         if kind == "expert" and fp4_experts:
@@ -841,6 +841,7 @@ def _write_release(path, values, fp4_experts, width=64):
         **_TINY,
         "moe_intermediate_size": width,
         "moe_latent_size": width,
+        "n_routed_experts": experts,
         "model_type": "ernie5_5_moe",
         "eos_token_id": 2,
         "dspark_block_size": 7,
@@ -918,6 +919,10 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
             for lm in (reference.language_model, built.language_model)
         ]
         assert mx.array_equal(*drafts).item()
+        assert moe_offload_compatibility(output) == (True, "")
+        streamed, _ = loading.load(output, processor=False, lazy=True)
+        assert apply_moe_expert_offload(streamed, output, 0.5) == 2
+        assert _rel(*(_logits(m, tokens[:1])[0] for m in (streamed, built))) < 0.01
         tensors = _output_tensors(output)
         expected = dict(tree_flatten(reference.parameters()))
         expert_bytes = 0
@@ -950,6 +955,24 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
             tensors[draft + ".weight"][0], first.view(mx.uint32)
         ).item()
     assert 0 < kl[6] < kl[3] < kl[2.5] < 0.5, kl
+
+
+def test_release_fp4_experts_stream_with_offload(tmp_path):
+    values = _release_values(np.random.default_rng(3), width=512, experts=16)
+    fp4 = _write_release(
+        tmp_path / "fp4", values, fp4_experts=True, width=512, experts=16
+    )
+    expert_bytes = 2 * 16 * 3 * (512 * 256 + 512 * 16)
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    streamed, _ = loading.load(fp4, processor=False, lazy=True)
+    assert apply_moe_expert_offload(streamed, fp4, 0.25) == 2
+    assert mx.get_peak_memory() - before < expert_bytes
+
+    reference, _ = loading.load(fp4, processor=False)
+    tokens = mx.array(np.random.default_rng(1).integers(3, 64, (1, 48)))
+    for row in (tokens[:, :1], tokens):
+        assert _rel(_logits(streamed, row)[0], _logits(reference, row)[0]) < 1e-4
 
 
 @pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")

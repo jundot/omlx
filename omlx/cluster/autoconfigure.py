@@ -182,8 +182,11 @@ def choose_parallelism(
         ):
             raise PlanningError(
                 "pipeline parallelism is not possible for this model: "
-                "the architecture does not implement the MLX-LM pipeline "
-                "forward path"
+                + (
+                    model.unsupported_reason
+                    or "the architecture does not implement the MLX-LM pipeline "
+                    "forward path"
+                )
             )
         candidates = (1,)
     elif strategy == "tensor":
@@ -195,7 +198,8 @@ def choose_parallelism(
                 f"tensor parallelism is not possible for this model on "
                 f"{len(nodes)} nodes: "
                 + (
-                    "the architecture does not implement sharding in MLX-LM"
+                    model.unsupported_reason
+                    or "the architecture does not implement sharding in MLX-LM"
                     if not model.supports_tensor_parallel
                     else f"no split divides {len(nodes)} nodes across every "
                     "architecture-specific attention/Mamba head group "

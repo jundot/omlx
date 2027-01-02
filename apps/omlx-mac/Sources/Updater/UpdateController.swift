@@ -60,6 +60,7 @@ enum UpdateChannel: String, Codable, CaseIterable, Identifiable, Sendable {
 
 struct AvailableUpdate: Equatable, Identifiable, Sendable {
     let version: String
+    let size: Int64?
     let sizeText: String?
     let notes: String
     let htmlURL: URL
@@ -331,6 +332,7 @@ final class UpdateController {
             }
             let info = AvailableUpdate(
                 version: release.version,
+                size: release.dmgSize,
                 sizeText: release.dmgSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) },
                 notes: release.notes,
                 htmlURL: release.htmlURL,
@@ -403,6 +405,7 @@ final class UpdateController {
         let updater = AppUpdater(
             dmgURL: dmgURL,
             version: info.version,
+            expectedSize: info.size,
             allowsMeteredNetwork: autoInstall,
             onProgress: { [weak self] progress in
                 guard let self, generation == self.downloadGeneration else { return }

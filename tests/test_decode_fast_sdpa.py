@@ -39,9 +39,12 @@ def test_matches_mx_fast(dtype, B, H, Hkv, qL, kL, D, V):
     if causal:
         mask = mx.triu(mx.full((qL, kL), float("-inf")), k=kL - qL + 1)
         mask = mask.astype(dtype)
-        ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
     else:
-        ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
+        mask = None
+    # mlx: at D >= 192 the vector SDPA kernel asks for more threads than M1/M2 allow
+    ref = mx.fast.scaled_dot_product_attention(
+        q, k, v, scale=scale, mask=mask, stream=mx.cpu
+    )
     mx.eval(out, ref)
     tol = 1e-5 if dtype == mx.float32 else 5e-3
     assert mx.allclose(out, ref, atol=tol, rtol=tol).item()

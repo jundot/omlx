@@ -702,9 +702,14 @@ def _folder_name(model: GgufModel) -> str:
     return f"{model.model_id}-{digest.hexdigest()[:12]}"
 
 
+def parts_size(model: GgufModel) -> int:
+    """Bytes of the language model, without a projector."""
+    return sum(part.stat().st_size for part in model.parts)
+
+
 def model_size(model: GgufModel) -> int:
     """Bytes of the parts and the projector an engine loads beside them."""
-    size = sum(part.stat().st_size for part in model.parts)
+    size = parts_size(model)
     if model.projectors:
         size += model.projectors[0].stat().st_size
     return size
