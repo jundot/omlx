@@ -17,6 +17,7 @@ struct StatusScreen: View {
     @State private var showingClearStatsConfirm = false
     @State private var showingClearSsdCacheConfirm = false
     @State private var showingClearHotCacheConfirm = false
+    @State private var hotCacheModelToClear: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -116,7 +117,10 @@ struct StatusScreen: View {
             RuntimeCacheSection(
                 cache: vm.stats?.runtimeCache,
                 onClearSsdTap: { showingClearSsdCacheConfirm = true },
-                onClearHotTap: { showingClearHotCacheConfirm = true }
+                onClearHotTap: { modelID in
+                    hotCacheModelToClear = modelID
+                    showingClearHotCacheConfirm = true
+                }
             )
 
             SectionHeader(String(localized: "status.updates.title",
@@ -171,9 +175,13 @@ struct StatusScreen: View {
                    role: .cancel) {}
         }
         .confirmationDialog(
-            String(localized: "status.confirm.clear_hot",
-                   defaultValue: "Clear the in-memory KV cache for all loaded models? Subsequent requests will re-fault from SSD or recompute.",
-                   comment: "Confirmation dialog title for clearing the hot (memory) KV cache"),
+            hotCacheModelToClear.map { modelID in
+                String(localized: "status.confirm.clear_hot_model",
+                       defaultValue: "Clear the in-memory KV cache for \(modelID)? Subsequent requests will re-fault from SSD or recompute.",
+                       comment: "Confirmation dialog title for clearing one model's hot (memory) KV cache; placeholder is the model")
+            } ?? String(localized: "status.confirm.clear_hot",
+                        defaultValue: "Clear the in-memory KV cache for all loaded models? Subsequent requests will re-fault from SSD or recompute.",
+                        comment: "Confirmation dialog title for clearing the hot (memory) KV cache"),
             isPresented: $showingClearHotCacheConfirm,
             titleVisibility: .visible
         ) {
@@ -181,13 +189,55 @@ struct StatusScreen: View {
                           defaultValue: "Clear",
                           comment: "Destructive clear button inside stats clear confirmation dialogs"),
                    role: .destructive) {
-                Task { await vm.clearHotCache() }
+                Task { await vm.clearHotCache(modelID: hotCacheModelToClear) }
             }
             Button(String(localized: "common.cancel",
                           defaultValue: "Cancel",
                           comment: "Common cancel button label"),
                    role: .cancel) {}
         }
+    }
+}
+
+/// One model's own hot cache, shown when the hot cache mode is per model.
+private struct ModelHotCacheRow: View {
+    let model: StatsDTO.ModelCacheDTO
+    let onClear: () -> Void
+
+    static let clearLabel = String(localized: "status.runtime_cache.clear_hot",
+                                   defaultValue: "Clear Memory Cache",
+                                   comment: "Destructive button to clear the in-memory KV cache")
+
+    var body: some View {
+        let used = model.hotCacheSizeBytes ?? 0
+        let limit = model.hotCacheMaxBytes ?? 0
+        Row(label: model.id, sublabel: detailText) {
+            HStack(spacing: 10) {
+                ProgressBar(progress: limit > 0 ? Double(used) / Double(limit) : 0)
+                    .frame(width: 80)
+                Text("\(formatByteCount(used)) / \(formatByteCount(limit))")
+                    .font(.omlxMono(DesignTokens.FontSize.callout))
+                    .frame(minWidth: 160, alignment: .trailing)
+                Button(action: onClear) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.omlx(.plain, size: .small))
+                .help(Self.clearLabel)
+                .disabled((model.hotCacheEntries ?? 0) == 0)
+            }
+        }
+    }
+
+    private var detailText: String {
+        let counts = String(localized: "status.runtime_cache.entries_evictions",
+                            defaultValue: "Entries: \(model.hotCacheEntries ?? 0) · Evictions: \(model.hotCacheEvictions ?? 0)",
+                            comment: "Counts under a model's hot cache row; placeholders are the entries and the evictions")
+        guard model.state == "kept" else { return counts }
+        let kept = String(localized: "status.runtime_cache.kept",
+                          defaultValue: "Kept (unloaded)",
+                          comment: "Marks a model that is unloaded and whose hot cache stays in memory")
+        return "\(kept) · \(counts)"
     }
 }
 
@@ -200,7 +250,7 @@ struct StatusScreen: View {
 private struct RuntimeCacheSection: View {
     let cache: StatsDTO.RuntimeCacheDTO?
     let onClearSsdTap: () -> Void
-    let onClearHotTap: () -> Void
+    let onClearHotTap: (String?) -> Void
 
     @Environment(\.omlxTheme) private var theme
 
@@ -227,6 +277,9 @@ private struct RuntimeCacheSection: View {
                     Text(memoryEntriesText)
                         .font(.omlxMono(DesignTokens.FontSize.callout))
                 }
+            }
+            ForEach(cache?.modelHotCaches ?? []) { model in
+                ModelHotCacheRow(model: model) { onClearHotTap(model.id) }
             }
             Row(label: String(localized: "status.runtime_cache.files",
                               defaultValue: "Cache Files",
@@ -262,10 +315,7 @@ private struct RuntimeCacheSection: View {
                 HStack(spacing: 8) {
                     Spacer()
                     if hotTierEnabled {
-                        Button(String(localized: "status.runtime_cache.clear_hot",
-                                      defaultValue: "Clear Memory Cache",
-                                      comment: "Destructive button to clear the in-memory KV cache"),
-                               action: onClearHotTap)
+                        Button(ModelHotCacheRow.clearLabel, action: { onClearHotTap(nil) })
                             .buttonStyle(.omlx(.destructive, size: .small))
                             .disabled((cache?.hotCacheEntries ?? 0) == 0)
                     }

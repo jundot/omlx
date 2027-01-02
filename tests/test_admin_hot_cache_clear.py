@@ -28,6 +28,7 @@ def _pool(models, entries=None):
     pool = MagicMock(spec=[])
     pool.get_status = MagicMock(return_value={"models": models})
     pool._entries = entries or {}
+    pool.drop_kept_cache = MagicMock(return_value=None)
     return pool
 
 
@@ -230,3 +231,68 @@ class TestClearReclaimBranches:
         env.synchronize.assert_any_call("stream-a")
         env.synchronize.assert_any_call("stream-b")
         env.get_mlx_executor.assert_not_called()
+
+
+class TestClearOneModel:
+    """``model_id`` clears one loaded model and leaves the others' prefixes."""
+
+    def test_clears_only_the_named_model(self):
+        with _reclaim_env() as env:
+            clear_a = MagicMock(return_value=3)
+            clear_b = MagicMock(return_value=9)
+            orphan_clear = MagicMock(return_value=5)
+            pool = _pool(
+                models=[{"id": "a", "loaded": True}, {"id": "b", "loaded": True}],
+                entries={
+                    "a": _loaded_entry(clear_a, env._executor, stream="stream-a"),
+                    "b": _loaded_entry(clear_b, env._executor, stream="stream-b"),
+                },
+            )
+            pool._scheduler_config = SimpleNamespace(
+                hot_cache_budget=SimpleNamespace(clear_all_owners=orphan_clear)
+            )
+            with patch.object(admin_routes, "_get_engine_pool", return_value=pool):
+                result = asyncio.run(
+                    admin_routes.clear_hot_cache(model_id="a", is_admin=True)
+                )
+
+        assert result["total_cleared"] == 3
+        clear_b.assert_not_called()
+        orphan_clear.assert_not_called()
+        env.synchronize.assert_any_call("stream-a")
+        assert "stream-b" not in [
+            c.args[0] for c in env.synchronize.call_args_list if c.args
+        ]
+
+    def test_unknown_model_is_404_and_clears_nothing(self):
+        from fastapi import HTTPException
+
+        clear_a = MagicMock(return_value=3)
+        with _reclaim_env() as env:
+            pool = _pool(
+                models=[{"id": "a", "loaded": True}],
+                entries={"a": _loaded_entry(clear_a, env._executor)},
+            )
+            with patch.object(
+                admin_routes, "_get_engine_pool", return_value=pool
+            ), pytest.raises(HTTPException) as err:
+                asyncio.run(admin_routes.clear_hot_cache(model_id="b", is_admin=True))
+
+        assert err.value.status_code == 404
+        clear_a.assert_not_called()
+        env.clear_cache.assert_not_called()
+
+    def test_drops_the_kept_cache_of_an_unloaded_model(self):
+        pool = _pool(models=[])
+        pool.drop_kept_cache = MagicMock(return_value=4)
+        with _reclaim_env() as env, patch.object(
+            admin_routes, "_get_engine_pool", return_value=pool
+        ):
+            result = asyncio.run(
+                admin_routes.clear_hot_cache(model_id="a", is_admin=True)
+            )
+
+        pool.drop_kept_cache.assert_called_once_with("a")
+        assert result["total_cleared"] == 4
+        assert result["bytes_reclaimed"] == 600
+        assert env.clear_cache.called

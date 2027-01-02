@@ -113,12 +113,12 @@ final class StatusScreenVM {
         }
     }
 
-    /// Drop the in-memory (hot) KV cache for all loaded models. Subsequent
-    /// requests re-fault from SSD or recompute.
-    func clearHotCache() async {
+    /// Drop the in-memory (hot) KV cache of one model, or of all models.
+    /// Subsequent requests re-fault from SSD or recompute.
+    func clearHotCache(modelID: String? = nil) async {
         guard let client else { return }
         do {
-            _ = try await client.clearHotCache()
+            _ = try await client.clearHotCache(modelID: modelID)
             await tick()
         } catch {
             self.lastError = error.omlxDescription

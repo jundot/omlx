@@ -133,6 +133,9 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Memory residency of an embedding model's audio tower; explicit per model.
         "embedding_audio_enabled",
         "embedding_audio_max_seconds",
+        # Share of this Mac's memory; explicit per model.
+        "hot_cache_max_size",
+        "keep_hot_cache_on_unload",
     }
 )
 

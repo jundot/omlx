@@ -3478,6 +3478,7 @@ class TestSplashRuntimeCache:
             base_path=tmp_path,
             cache=SimpleNamespace(
                 ssd_cache_max_size="auto",
+                hot_cache_mode="shared",
                 get_ssd_cache_dir=lambda base_path: tmp_path / "ssd_cache",
                 is_ssd_cache_dir_unavailable=lambda: False,
                 get_ssd_cache_max_size_bytes=lambda base_path: 0,
@@ -3524,6 +3525,7 @@ class TestSplashRuntimeCache:
                     {"id": "splash-model", "loaded": True},
                 ]
             },
+            kept_cache_managers=dict,
         )
 
         with patch.object(admin_routes, "_get_engine_pool", return_value=pool):

@@ -14,7 +14,7 @@ from PIL import Image
 import omlx.process_memory_enforcer as pme
 import omlx.utils.image as images
 import omlx.utils.psutil_compat as psutil_compat
-from omlx.cache.paged_ssd_cache import SharedHotCacheBudget
+from omlx.cache.paged_ssd_cache import ModelHotCacheBudgets, SharedHotCacheBudget
 from omlx.decode_activity import get_decode_activity
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.tts import TTSEngine
@@ -2018,6 +2018,22 @@ class TestMemoryLimitPropagation:
 
         assert scheduler._memory_hot_cache_reserved_bytes == 0
         assert scheduler._memory_hard_limit_bytes == 30 * 1024**3
+
+    def test_model_budgets_reserve_their_total_plus_slack(self, mock_engine_pool):
+        gb = 1024**3
+        budgets = ModelHotCacheBudgets(6 * gb)
+        mock_engine_pool._scheduler_config = SimpleNamespace(
+            hot_cache_budget=budgets, hot_cache_max_size=6 * gb
+        )
+        enforcer = _make_enforcer(mock_engine_pool, ceiling=30 * gb)
+        assert enforcer._hot_cache_reserved_bytes() == 0
+
+        for model_id, held in (("loaded", 2 * gb), ("kept", gb)):
+            budgets.attach(model_id, 6 * gb).put(object(), b"block", held)
+        budgets.detach("kept")
+
+        assert enforcer._hot_cache_used_bytes() == 3 * gb
+        assert enforcer._hot_cache_reserved_bytes() == int(3.5 * gb)
 
     def test_propagate_scheduler_limit_clamps_to_one_byte(self, mock_engine_pool):
         budget = SimpleNamespace(total_bytes=80 * 1024**3, max_bytes=80 * 1024**3)

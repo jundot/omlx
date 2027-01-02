@@ -19,6 +19,7 @@ def _pool(clear):
         return_value={"models": [{"id": "cluster-model", "loaded": True}]}
     )
     pool._entries = {"cluster-model": entry}
+    pool.kept_cache_managers = dict
     return pool
 
 
@@ -71,6 +72,7 @@ async def test_ssd_clear_removes_unloaded_local_cluster_roots(tmp_path):
     pool = SimpleNamespace(
         get_status=lambda: {"models": []},
         _entries={},
+        kept_cache_managers=dict,
     )
     settings = SimpleNamespace(
         base_path=tmp_path,

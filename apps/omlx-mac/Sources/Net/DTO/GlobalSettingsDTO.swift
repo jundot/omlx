@@ -90,6 +90,8 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let cacheCompression: Bool?
         let hotCacheOnly: Bool?
         let hotCacheMaxSize: String?
+        /// "shared" (default) or "per_model".
+        var hotCacheMode: String? = nil
         let initialCacheBlocks: Int?
     }
 
@@ -483,6 +485,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var cacheCompression: Bool? = nil
     var hotCacheOnly: Bool? = nil
     var hotCacheMaxSize: String? = nil
+    var hotCacheMode: String? = nil
     var ssdCacheDir: String? = nil
     var ssdCacheMaxSize: String? = nil
     /// Starting cache block count. Requires server restart to take effect.

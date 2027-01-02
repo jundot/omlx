@@ -595,10 +595,25 @@
                                                 class="switch"></button>
                                     </div>
                                 </div>
+                                <!-- Hot cache mode -->
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div class="flex-1 min-w-0">
+                                        <div class="flex items-center gap-1"><label class="text-sm text-neutral-900">{{ t('settings.resource.hot_cache_mode') }}</label>{{ ui.hint(t('settings.resource.hot_cache_mode_hint')) }}</div>
+                                    </div>
+                                    <div class="segmented segmented--sm flex-shrink-0">
+                                        <button type="button" @click="globalSettings.cache.hot_cache_mode = 'shared'"
+                                                :class="globalSettings.cache.hot_cache_mode === 'shared' ? 'segmented__item--active' : ''"
+                                                class="segmented__item">{{ t('settings.resource.hot_cache_mode_shared') }}</button>
+                                        <button type="button" @click="globalSettings.cache.hot_cache_mode = 'per_model'"
+                                                :class="globalSettings.cache.hot_cache_mode === 'per_model' ? 'segmented__item--active' : ''"
+                                                class="segmented__item">{{ t('settings.resource.hot_cache_mode_per_model') }}</button>
+                                    </div>
+                                </div>
                                 <!-- Memory Limit (In-Memory Hot Cache) -->
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div>
-                                        <label class="text-sm text-neutral-900">{{ t('settings.resource.hot_cache_limit') }}</label>
+                                        <label class="text-sm text-neutral-900"
+                                               x-text="window.t(globalSettings.cache.hot_cache_mode === 'per_model' ? 'settings.resource.hot_cache_default_limit' : 'settings.resource.hot_cache_limit')"></label>
                                         <p class="text-xs text-neutral-500 mt-0.5">
                                             {{ t('settings.resource.hot_cache_description') }}
                                             <br>
@@ -1977,6 +1992,8 @@
                                         <!-- Size -->
                                         <div class="hidden sm:block w-60 text-center flex-shrink-0">
                                             <span class="text-sm text-neutral-600" x-text="modelSizeLabel(model)"></span>
+                                            <p x-show="model.kept_hot_cache_bytes > 0" x-cloak class="text-xs text-neutral-500"
+                                               x-text="window.t('settings.models.table.kept_hot_cache').replace('{size}', formatSizeBytes(model.kept_hot_cache_bytes))"></p>
                                         </div>
 
                                         {{ ui.model_status('model') }}

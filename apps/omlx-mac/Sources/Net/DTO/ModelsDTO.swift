@@ -25,6 +25,8 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     let estimatedSizeFormatted: String?
     let actualSize: Int64?
     let actualSizeFormatted: String?
+    /// Hot cache an unloaded model still holds.
+    var keptHotCacheBytes: Int64? = nil
     let pinned: Bool?
     let isDefault: Bool?
     let isFavorite: Bool?
@@ -155,6 +157,8 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     var gpuPowerLimitW: Int? = nil
     let reasoningParser: String?
     let ttlSeconds: Int?
+    var hotCacheMaxSize: String? = nil
+    var keepHotCacheOnUnload: Bool? = nil
     var maxConcurrentRequests: Int? = nil
     let isPinned: Bool?
     let isDefault: Bool?
@@ -248,6 +252,8 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var presencePenalty: Double? = nil
     var repetitionPenalty: Double? = nil
     var ttlSeconds: Int? = nil
+    var hotCacheMaxSize: String?? = nil // .some(nil) sends JSON null (global limit).
+    var keepHotCacheOnUnload: Bool? = nil
     var maxConcurrentRequests: Int?? = nil
     var enableThinking: Bool?? = nil // nil omits the key. .some(nil) sends JSON null.
     var qwen4PleSsdOffload: Bool? = nil

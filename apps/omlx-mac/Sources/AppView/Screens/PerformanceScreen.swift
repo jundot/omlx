@@ -375,9 +375,36 @@ private struct CacheSection: View {
                     .disabled(!vm.cacheEnabled)
             }
             Row(
-                label: String(localized: "performance.cache.hot_size",
-                              defaultValue: "Hot Cache Size",
-                              comment: "Row label for the hot cache size field"),
+                label: String(localized: "performance.cache.hot_mode",
+                              defaultValue: "Hot Cache Mode",
+                              comment: "Row label for the hot cache mode picker"),
+                sublabel: String(localized: "performance.cache.hot_mode.sub",
+                                 defaultValue: "Per Model gives each model its own hot cache, so one model cannot evict another's. Changing this unloads all models.",
+                                 comment: "Sublabel for the hot cache mode picker")
+            ) {
+                Segmented(
+                    selection: $vm.hotCacheMode,
+                    options: [
+                        ("shared",
+                         String(localized: "performance.cache.hot_mode.shared",
+                                defaultValue: "Shared",
+                                comment: "Hot cache mode option: all models use one hot cache")),
+                        ("per_model",
+                         String(localized: "performance.cache.hot_mode.per_model",
+                                defaultValue: "Per Model",
+                                comment: "Hot cache mode option: each model has its own hot cache")),
+                    ]
+                )
+                .disabled(!vm.cacheEnabled)
+            }
+            Row(
+                label: vm.hotCacheMode == "per_model"
+                    ? String(localized: "performance.cache.hot_size.per_model",
+                             defaultValue: "Default Per-Model Hot Cache Size",
+                             comment: "Row label for the hot cache size field when each model has its own hot cache")
+                    : String(localized: "performance.cache.hot_size",
+                             defaultValue: "Hot Cache Size",
+                             comment: "Row label for the hot cache size field"),
                 sublabel: String(localized: "performance.cache.hot_size.sub",
                                  defaultValue: "RAM ceiling for hot cache. \"0\" disables, sizes like \"8GB\" are accepted.",
                                  comment: "Sublabel describing accepted hot cache size values")

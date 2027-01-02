@@ -1,3 +1,4 @@
+import json
 import re
 import shutil
 import subprocess
@@ -108,3 +109,89 @@ assert.equal(state.mainTab, 'status');
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
+
+HOT_CACHE_I18N_KEYS = {
+    "modal.model_settings.hot_cache_max_gb",
+    "modal.model_settings.hot_cache_max_gb_hint",
+    "modal.model_settings.keep_hot_cache_on_unload",
+    "modal.model_settings.keep_hot_cache_on_unload_hint",
+    "settings.models.table.kept_hot_cache",
+    "settings.resource.hot_cache_default_limit",
+    "settings.resource.hot_cache_mode",
+    "settings.resource.hot_cache_mode_hint",
+    "settings.resource.hot_cache_mode_per_model",
+    "settings.resource.hot_cache_mode_shared",
+    "status.runtime_cache.entries_evictions",
+    "status.runtime_cache.kept_badge",
+}
+
+
+def test_hot_cache_i18n_keys_exist_in_every_locale():
+    for locale_path in sorted((ROOT / "omlx_web/i18n").glob("*.json")):
+        missing_keys = HOT_CACHE_I18N_KEYS - json.loads(locale_path.read_text()).keys()
+        assert not missing_keys, f"{locale_path.name} is missing {sorted(missing_keys)}"
+
+
+def test_per_model_hot_cache_settings_rows_and_clear():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for dashboard behavior tests")
+    script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
+(async () => {
+    const requests = [];
+    const context = {
+        localStorage: {getItem: () => null},
+        THEME_STORAGE_KEY: 'theme', ENHANCED_READABILITY_KEY: 'readability',
+        window: {t: key => key}, navigator: {language: 'en'}, document: {},
+        console,
+        fetch: async (url, init) => { requests.push([url, init]); return {ok: true, json: async () => ({})}; },
+    };
+    const state = vm.runInNewContext(source + '\n dashboard;', context)();
+    state.loadStats = async () => {};
+    state.loadModels = async () => {};
+
+    state.modelSettings = state.buildModelSettingsState(
+        {id: 'm'}, {hot_cache_max_size: '1536MB', keep_hot_cache_on_unload: true});
+    const payload = () => state.buildModelSettingsPayload(state.modelSettings);
+    assert.equal(payload().hot_cache_max_size, '1536MB');
+    assert.equal(payload().keep_hot_cache_on_unload, true);
+    assert.equal(state.hotCacheSizeToGB('1536MB'), 1.5);
+    assert.equal(state.hotCacheSizeToGB(null), null);
+    state.updateModelHotCacheFromInput('0.5');
+    assert.equal(payload().hot_cache_max_size, '0.5GB');
+    state.updateModelHotCacheFromInput('');
+    assert.equal(payload().hot_cache_max_size, null);
+
+    const models = [
+        {id: 'a', state: 'loaded', hot_cache_max_bytes: 100, hot_cache_size_bytes: 25},
+        {id: 'off', state: 'loaded', hot_cache_max_bytes: 0, hot_cache_size_bytes: 0},
+        {id: 'b', state: 'kept', hot_cache_max_bytes: 0, hot_cache_size_bytes: 10},
+    ];
+    state.stats = {runtime_cache: {mode: 'shared', models}};
+    assert.equal(state.modelHotCacheRows.length, 0);
+    state.stats.runtime_cache.mode = 'per_model';
+    assert.equal(state.modelHotCacheRows.map(m => m.id).join(), 'a,b');
+    assert.equal(state.hotCachePercentOf(models[0]), 25);
+    assert.equal(state.hotCachePercentOf(models[2]), 0);
+
+    requests.length = 0;
+    await state.clearHotCache('org/a b');
+    await state.clearHotCache();
+    assert.equal(requests.map(r => r[0]).join(),
+        '/admin/api/hot-cache/clear?model_id=org%2Fa%20b,/admin/api/hot-cache/clear');
+
+    state.globalSettings.model.model_dirs = ['/models'];
+    state.globalSettings.cache.hot_cache_mode = 'per_model';
+    requests.length = 0;
+    await state.saveGlobalSettings();
+    assert.equal(JSON.parse(requests[0][1].body).hot_cache_mode, 'per_model');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        [node, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

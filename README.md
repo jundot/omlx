@@ -196,6 +196,8 @@ Block-based KV cache management inspired by vLLM, with prefix sharing and Copy-o
 - **Hot tier (RAM)**: Frequently accessed blocks stay in memory for fast access.
 - **Cold tier (SSD)**: When the hot cache fills up, blocks are offloaded to SSD in safetensors format. On the next request with a matching prefix, they're restored from disk instead of recomputed from scratch - even after a server restart.
 
+By default all models share one hot cache. With **Hot Cache Mode** set to **Per Model**, each model has its own hot cache and limit, so one model cannot evict another's cached prefixes. A model can also keep its hot cache after it unloads, so its next load starts warm.
+
 While the cache is enabled, decision models (Clef, OpenJev) also reuse the system prompt, images and state that `/v1/systemone` requests repeat with other questions, kept in memory per model up to 1 GB.
 
 Optional [Affine4](docs/affine4.md) and [Affine8](docs/affine8.md) KV compression add signed 4-bit and 8-bit cache formats with Metal TensorOps decode attention and a portable fallback. Select either under **Model settings → Memory Saving → KV cache compression**.
@@ -411,6 +413,9 @@ omlx serve --model-dir ~/models --paged-ssd-cache-dir ~/.omlx/cache
 
 # Set in-memory hot cache size
 omlx serve --model-dir ~/models --hot-cache-max-size 20%
+
+# Give each model its own hot cache of that size
+omlx serve --model-dir ~/models --hot-cache-max-size 8GB --hot-cache-mode per_model
 
 # Adjust max concurrent requests (default: 8)
 omlx serve --model-dir ~/models --max-concurrent-requests 16

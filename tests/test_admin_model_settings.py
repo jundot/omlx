@@ -16,6 +16,7 @@ import omlx.server  # noqa: F401 - ensure server module is imported first
 from omlx.admin import routes as admin_routes
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.model_settings import ModelSettings, ModelSettingsManager
+from omlx.scheduler import SchedulerConfig
 
 
 def _failed_pool() -> tuple[EnginePool, EngineEntry]:
@@ -333,6 +334,50 @@ async def test_embedding_prompts_save_without_reload():
     assert settings.embedding_document_prompt is None
     assert result["requires_reload"] is False
     pool._unload_engine.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hot_cache_settings_apply_to_the_loaded_model_without_a_reload(tmp_path):
+    pool = EnginePool(
+        SchedulerConfig(
+            hot_cache_mode="per_model",
+            hot_cache_max_size=1000,
+            paged_ssd_cache_dir=str(tmp_path),
+        )
+    )
+    _, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    pool._entries[entry.model_id] = entry
+    pool._unload_engine = AsyncMock()
+    budget = pool._scheduler_config.hot_cache_budget.attach(entry.model_id, 1000)
+    settings = ModelSettings(keep_hot_cache_on_unload=True)
+    kept = MagicMock()
+    pool._kept_ssd_caches[entry.model_id] = ((), kept)
+
+    result = await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            hot_cache_max_size="2KB", keep_hot_cache_on_unload=False
+        ),
+    )
+
+    assert result["settings"]["hot_cache_max_size"] == "2KB"
+    assert result["requires_reload"] is False
+    assert budget.max_bytes == 2048
+    kept.close.assert_called_once_with()
+
+    await _update_settings(
+        pool, settings, admin_routes.ModelSettingsRequest(hot_cache_max_size=None)
+    )
+    assert settings.hot_cache_max_size is None
+    assert budget.max_bytes == 1000
+
+
+@pytest.mark.parametrize("value", ["auto", "-1GB", "lots"])
+def test_model_hot_cache_limit_must_be_a_size(value):
+    with pytest.raises(ValueError):
+        admin_routes.ModelSettingsRequest(hot_cache_max_size=value)
 
 
 def test_embedding_audio_length_must_be_positive():

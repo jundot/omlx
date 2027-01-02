@@ -3,6 +3,7 @@
 
 import asyncio
 import concurrent.futures
+import copy
 import json
 import logging
 import shutil
@@ -16,7 +17,9 @@ import pytest
 from fastapi import HTTPException
 
 import omlx.engine_pool as engine_pool_module
+from omlx.admin import routes as admin_routes
 from omlx.admin.benchmark import BenchmarkRequest, BenchmarkRun, run_benchmark
+from omlx.cache.paged_ssd_cache import PagedSSDCacheManager, SharedHotCacheBudget
 from omlx.engine.batched import BatchedEngine
 from omlx.engine_core import AsyncEngineCore
 from omlx.engine_pool import (
@@ -41,7 +44,12 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     Qwen4ExpResidencyEstimate,
 )
 from omlx.scheduler import PrefillEvictionRequest, SchedulerConfig
-from omlx.server import ClientDisconnectTrackingMiddleware, _load_or_wait
+from omlx.server import (
+    ClientDisconnectTrackingMiddleware,
+    _load_or_wait,
+    _server_state,
+)
+from omlx.settings import GlobalSettings
 from tests.test_cluster_engine_pool import _deployment
 
 
@@ -6648,6 +6656,289 @@ async def test_loading_a_variant_clears_its_profile_failure(small_mock_model_dir
         await pool.get_engine("model-a")
         await pool._unload_engine("model-a")
         assert await pool.get_engine("model-a", runtime_settings=profile) is engines[2]
+
+
+class _FakeCacheEngine:
+    """Engine whose scheduler owns a real cache manager built like Scheduler's."""
+
+    def __init__(self, config, blocks):
+        self.config = copy.copy(config)
+        self.key = ("m", "cache", True, 256, 2)
+        self.manager = None
+        self.blocks = blocks
+
+    async def start(self):
+        self.manager = self.config.paged_ssd_cache_taker(self.key)
+        if self.manager is None:
+            self.manager = PagedSSDCacheManager(
+                cache_dir=None,
+                max_size_bytes=1024,
+                hot_cache_only=True,
+                hot_cache_budget=self.config.manager_hot_cache_budget,
+            )
+            for i in range(self.blocks):
+                self.manager._hot_cache_put(
+                    b"%d" % i, {"tensors_raw": {"k": (bytes(100), "U8", [100])}}
+                )
+
+    async def stop(self):
+        if not self.config.paged_ssd_cache_keeper(self.manager, self.key):
+            self.manager.close()
+
+    def has_active_requests(self):
+        return False
+
+
+@pytest.fixture
+def per_model_pool(small_mock_model_dir, tmp_path):
+    """A per_model pool whose engines each cache four 100-byte blocks."""
+    pool = _make_pool(
+        scheduler_config=SchedulerConfig(
+            hot_cache_mode="per_model",
+            hot_cache_max_size=1000,
+            paged_ssd_cache_dir=str(tmp_path / "cache"),
+        )
+    )
+    pool.discover_models(str(small_mock_model_dir))
+    pool._settings_manager = ModelSettingsManager(tmp_path / "settings")
+    with (
+        patch(
+            "omlx.engine_pool.BatchedEngine",
+            side_effect=lambda **kw: _FakeCacheEngine(kw["scheduler_config"], 4),
+        ),
+        patch.object(pool, "_validate_llm_engine_ready"),
+    ):
+        yield pool
+
+
+class TestPerModelHotCache:
+    async def test_each_model_loads_with_its_own_limit(self, per_model_pool):
+        pool = per_model_pool
+        pool._settings_manager.set_settings(
+            "model-b", ModelSettings(hot_cache_max_size="250B")
+        )
+        a = await pool.get_engine("model-a")
+        b = await pool.get_engine("model-b")
+
+        assert a.manager.get_stats().hot_cache_max_bytes == 1000
+        assert a.manager.get_stats().hot_cache_size_bytes == 400
+        assert b.manager.get_stats().hot_cache_max_bytes == 250
+        assert b.manager.get_stats().hot_cache_size_bytes == 200
+        budgets = pool._scheduler_config.hot_cache_budget
+        assert (budgets.total_bytes, budgets.max_bytes) == (600, 1250)
+        # What a moe_offload_fit of model-b reserves for hot caches.
+        settings = ModelSettings(hot_cache_max_size="700B")
+        assert pool._hot_cache_limit_with("model-b", settings) == 1700
+
+        pool.apply_model_hot_cache_limit(
+            "model-a", ModelSettings(hot_cache_max_size="100B")
+        )
+        assert a.manager.get_stats().hot_cache_size_bytes == 100
+        assert b.manager.get_stats().hot_cache_size_bytes == 200
+
+    async def test_unload_drops_the_cache_by_default(self, per_model_pool):
+        pool = per_model_pool
+        await pool.get_engine("model-a")
+        await pool._unload_engine("model-a")
+
+        budgets = pool._scheduler_config.hot_cache_budget
+        assert pool.kept_cache_managers() == {}
+        assert (budgets.total_bytes, budgets.max_bytes) == (0, 0)
+
+    async def test_setting_keeps_the_cache_for_the_next_load(self, per_model_pool):
+        pool = per_model_pool
+        pool._settings_manager.set_settings(
+            "model-a", ModelSettings(keep_hot_cache_on_unload=True)
+        )
+        manager = (await pool.get_engine("model-a")).manager
+        await pool._unload_engine("model-a")
+
+        budgets = pool._scheduler_config.hot_cache_budget
+        assert pool.kept_cache_managers() == {"model-a": manager}
+        assert (budgets.total_bytes, budgets.max_bytes) == (400, 400)
+        kept = {m["id"]: m["kept_hot_cache_bytes"] for m in pool.get_status()["models"]}
+        assert kept == {"model-a": 400, "model-b": 0}
+
+        assert (await pool.get_engine("model-a")).manager is manager
+        assert pool.kept_cache_managers() == {}
+        assert manager.get_stats().hot_cache_size_bytes == 400
+        assert (budgets.total_bytes, budgets.max_bytes) == (400, 1000)
+
+    async def test_mode_switch_leaves_nothing_on_the_old_budget(
+        self, per_model_pool, tmp_path
+    ):
+        pool = per_model_pool
+        pool._settings_manager.set_settings(
+            "model-a", ModelSettings(keep_hot_cache_on_unload=True)
+        )
+        await pool.get_engine("model-a")
+        await pool._unload_engine("model-a")
+        await pool.get_engine("model-b")
+        old = pool._scheduler_config.hot_cache_budget
+        assert old.total_bytes == 800
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.cache.hot_cache_max_size = "1000B"
+        settings.cache.hot_cache_mode = "shared"
+
+        with patch.object(_server_state, "engine_pool", pool):
+            await admin_routes._apply_cache_settings_runtime(None, settings)
+
+        assert old.total_bytes == 0
+        assert pool.kept_cache_managers() == {}
+        assert pool.get_loaded_model_ids() == []
+        engine = await pool.get_engine("model-a")
+        shared = pool._scheduler_config.hot_cache_budget
+        assert isinstance(shared, SharedHotCacheBudget)
+        assert engine.manager._hot_cache_budget is shared
+        assert (shared.total_bytes, shared.max_bytes) == (400, 1000)
+        assert old.total_bytes == 0
+
+    async def test_replaced_model_files_drop_the_kept_cache(
+        self, per_model_pool, small_mock_model_dir
+    ):
+        pool = per_model_pool
+        pool._settings_manager.set_settings(
+            "model-a", ModelSettings(keep_hot_cache_on_unload=True)
+        )
+        manager = (await pool.get_engine("model-a")).manager
+        await pool._unload_engine("model-a")
+        weights = small_mock_model_dir / "model-a" / "model.safetensors"
+        weights.write_bytes(b"1" * 2048)
+
+        assert (await pool.get_engine("model-a")).manager is not manager
+        assert manager.get_stats().hot_cache_size_bytes == 0
+
+    async def test_deleted_model_drops_its_kept_cache(
+        self, per_model_pool, small_mock_model_dir
+    ):
+        pool = per_model_pool
+        pool._settings_manager.set_settings(
+            "model-a", ModelSettings(keep_hot_cache_on_unload=True)
+        )
+        await pool.get_engine("model-a")
+        await pool._unload_engine("model-a")
+        shutil.rmtree(small_mock_model_dir / "model-a")
+        pool.discover_models()
+
+        assert pool.kept_cache_managers() == {}
+        assert pool._scheduler_config.hot_cache_budget.total_bytes == 0
+
+    @pytest.mark.parametrize("ceiling, kept", [(2700, ["model-a"]), (2300, [])])
+    async def test_load_drops_a_kept_cache_only_when_it_does_not_fit(
+        self, per_model_pool, ceiling, kept
+    ):
+        pool = per_model_pool
+        pool._settings_manager.set_settings(
+            "model-a", ModelSettings(keep_hot_cache_on_unload=True)
+        )
+        await pool.get_engine("model-a")
+        await pool._unload_engine("model-a")
+        pool._get_final_ceiling = lambda: ceiling
+        budgets = pool._scheduler_config.hot_cache_budget
+        size = pool._entry_resident_size(pool.get_entry("model-b"))
+        assert 2000 < size < 2300
+
+        with (
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch(
+                "omlx.engine_pool._settled_phys_footprint",
+                side_effect=lambda: budgets.total_bytes,
+            ),
+        ):
+            await pool.get_engine("model-b")
+
+        assert list(pool.kept_cache_managers()) == kept
+
+
+class TestKeepCacheOnUnload:
+    """unload(keep_cache=True) keeps the paged SSD cache for the next load."""
+
+    KEY = ("/cache", True, 2048, 32)
+
+    @staticmethod
+    def _entry(model_id: str) -> EngineEntry:
+        engine = MagicMock()
+        engine.has_active_requests.return_value = False
+        engine.stop = AsyncMock()
+        engine.scheduler = None
+        engine._engine = None
+        return EngineEntry(
+            model_id=model_id,
+            model_path=f"/models/{model_id}",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024,
+            engine=engine,
+        )
+
+    async def _unload(self, pool, model_id, manager, **kwargs):
+        """Unload while the scheduler's shutdown offers its manager to the pool."""
+        taken = []
+
+        async def stop_engine(mid):
+            taken.append(pool._keep_ssd_cache(mid, (), manager, self.KEY))
+            pool._entries[mid].keep_cache_on_unload = None
+
+        pool._unload_engine = AsyncMock(side_effect=stop_engine)
+        assert await pool.request_unload(model_id, **kwargs) is True
+        return taken
+
+    async def test_keep_cache_hands_the_manager_back_on_load(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+
+        taken = await self._unload(pool, "m", manager, keep_cache=True)
+
+        assert taken == [True]
+        assert pool.kept_cache_managers() == {"m": manager}
+        assert pool._take_kept_ssd_cache("m", (), self.KEY) is manager
+        assert pool.kept_cache_managers() == {}
+        manager.close.assert_not_called()
+
+    async def test_plain_unload_does_not_keep_the_cache(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+
+        taken = await self._unload(pool, "m", MagicMock())
+
+        assert taken == [False]
+        assert pool.kept_cache_managers() == {}
+
+    async def test_changed_cache_layout_drops_the_kept_cache(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+        await self._unload(pool, "m", manager, keep_cache=True)
+
+        other_key = ("/cache", True, 256, 32)
+        assert pool._take_kept_ssd_cache("m", (), other_key) is None
+        manager.close.assert_called_once_with()
+        assert pool.kept_cache_managers() == {}
+
+    async def test_drop_kept_cache_clears_and_closes(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+        manager.clear_hot_cache.return_value = 4
+        await self._unload(pool, "m", manager, keep_cache=True)
+
+        assert pool.drop_kept_cache("m") == 4
+        manager.close.assert_called_once_with()
+        assert pool.drop_kept_cache("m") is None
+
+    async def test_shutdown_closes_kept_caches(self):
+        pool = _make_pool(ceiling=0)
+        pool._entries = {"m": self._entry("m")}
+        manager = MagicMock()
+        await self._unload(pool, "m", manager, keep_cache=True)
+        pool._entries["m"].engine = None
+
+        with patch("omlx.engine_pool.shutdown_mlx_executor"):
+            await pool.shutdown()
+
+        manager.close.assert_called_once_with()
+        assert pool.kept_cache_managers() == {}
 
 
 class TestBenchmarkHold:

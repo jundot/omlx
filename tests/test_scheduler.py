@@ -2927,6 +2927,70 @@ class TestSchedulerReset:
         store.shutdown.assert_called_once_with()
         assert scheduler._boundary_snapshot_store is None
 
+    def test_shutdown_hands_the_ssd_cache_to_a_keeper_that_takes_it(
+        self, mock_model, mock_tokenizer
+    ):
+        kept = []
+        config = SchedulerConfig(
+            model_name="m",
+            paged_ssd_cache_keeper=lambda mgr, key: kept.append((mgr, key)) or True,
+        )
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        manager = MagicMock()
+        scheduler.paged_ssd_cache_manager = manager
+        scheduler._paged_ssd_cache_key = ("dir", True, 256, 2)
+
+        scheduler.shutdown()
+
+        assert kept == [(manager, ("dir", True, 256, 2))]
+        manager.close.assert_not_called()
+        assert scheduler.paged_ssd_cache_manager is None
+
+    def test_reload_reattaches_the_kept_ssd_cache_with_the_same_key(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        kept = {}
+
+        def keeper(manager, key):
+            kept[key] = manager
+            return True
+
+        def taker(key):
+            return kept.pop(key, None)
+
+        def config():
+            return SchedulerConfig(
+                model_name="m",
+                paged_ssd_cache_dir=str(tmp_path),
+                paged_ssd_cache_keeper=keeper,
+                paged_ssd_cache_taker=taker,
+            )
+
+        first = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config())
+        manager = first.paged_ssd_cache_manager
+        first.shutdown()
+        second = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config())
+        try:
+            assert manager is not None
+            assert second.paged_ssd_cache_manager is manager
+            assert kept == {}
+        finally:
+            second.config.paged_ssd_cache_keeper = None
+            second.shutdown()
+
+    def test_shutdown_closes_the_ssd_cache_a_keeper_declines(
+        self, mock_model, mock_tokenizer
+    ):
+        config = SchedulerConfig(paged_ssd_cache_keeper=lambda *args: False)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        manager = MagicMock()
+        scheduler.paged_ssd_cache_manager = manager
+
+        scheduler.shutdown()
+
+        manager.close.assert_called_once_with()
+        assert scheduler.paged_ssd_cache_manager is None
+
     def test_deep_reset_closes_boundary_snapshot_store(
         self, mock_model, mock_tokenizer
     ):

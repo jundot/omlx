@@ -2382,7 +2382,19 @@ class SchedulerConfig:
     paged_ssd_cache_max_size: int = 100 * 1024 * 1024 * 1024  # 100GB default
     paged_ssd_cache_auto_size: bool = False
     hot_cache_max_size: int = 0  # In-memory hot cache size in bytes (0 = disabled)
-    hot_cache_budget: Any | None = None  # Shared process-wide hot cache budget
+    # Hot cache accounting of the whole process: the budget all models share, or
+    # in per_model mode the group of every model's own budget.
+    hot_cache_budget: Any | None = None
+    hot_cache_mode: str = "shared"
+    # The model's own budget in per_model mode.
+    hot_cache_model_budget: Any | None = None
+    # Unload with keep_cache: shutdown offers the model's paged SSD cache
+    # manager to this callback, (manager, key) -> bool, and closes it only when
+    # the callback does not take it.
+    paged_ssd_cache_keeper: Any | None = None
+    # Reload: (key) -> a manager kept at an earlier unload with the same key
+    # (model name, cache dir, hot_cache_only, block size, layers), or None.
+    paged_ssd_cache_taker: Any | None = None
     # Store top-level ArraysCache recurrent state as SSD sidecars while the
     # ordinary block retains only KV/sliceable payloads.
     gdn_ssd_split_enabled: bool = False
@@ -2396,6 +2408,20 @@ class SchedulerConfig:
     # GC/cleanup settings (memory optimization)
     gc_cleanup_interval: int = 0  # Steps between gc.collect() calls (0=disabled)
     mlx_cache_cleanup_interval: int = 512  # Steps between mx.clear_cache() calls
+
+    @property
+    def manager_hot_cache_budget(self) -> Any | None:
+        """The budget this model's cache managers put their entries in."""
+        if self.hot_cache_model_budget is not None:
+            return self.hot_cache_model_budget
+        return self.hot_cache_budget
+
+    @property
+    def hot_cache_limit_bytes(self) -> int:
+        """Hot cache limit that applies to this model (0 = disabled)."""
+        if self.hot_cache_model_budget is not None:
+            return self.hot_cache_model_budget.max_bytes
+        return self.hot_cache_max_size
 
 
 @dataclass
@@ -6808,7 +6834,7 @@ class Scheduler:
             return False
         if getattr(config, "hot_cache_only", False):
             return False
-        if int(getattr(config, "hot_cache_max_size", 0) or 0) <= 0:
+        if config.hot_cache_limit_bytes <= 0:
             return False
         if getattr(self, "paged_ssd_cache_manager", None) is None:
             return False
@@ -11965,7 +11991,7 @@ class Scheduler:
                 PagedSSDCacheManager.warm_files,
                 files,
                 self._ssd_prefetch_stop,
-                not self.config.hot_cache_max_size,
+                not self.config.hot_cache_limit_bytes,
             ),
             started_s=time.monotonic(),
             blocks=len(files),
@@ -12736,11 +12762,11 @@ class Scheduler:
                     cache_dir=Path(self.config.paged_ssd_cache_dir),
                     max_size_bytes=self.config.paged_ssd_cache_max_size,
                     auto_size=self.config.paged_ssd_cache_auto_size,
-                    hot_cache_max_bytes=self.config.hot_cache_max_size,
+                    hot_cache_max_bytes=self.config.hot_cache_limit_bytes,
                     hot_cache_only=self.config.hot_cache_only,
                     compression=self.config.cache_compression,
                     hot_cache_write_through=self.config.hot_cache_write_through,
-                    hot_cache_budget=self.config.hot_cache_budget,
+                    hot_cache_budget=self.config.manager_hot_cache_budget,
                     expected_model_name=name,
                     expected_num_layers=len(draft_cache_list),
                     expected_block_size=self.config.paged_cache_block_size,
@@ -17939,7 +17965,13 @@ class Scheduler:
         self._draft_prefix_cache = None
         self._specprefill_draft_model = None
         if self.paged_ssd_cache_manager is not None:
-            if teardown is not None:
+            keeper = self.config.paged_ssd_cache_keeper
+            if keeper is not None and keeper(
+                self.paged_ssd_cache_manager,
+                getattr(self, "_paged_ssd_cache_key", None),
+            ):
+                logger.info("Kept the paged SSD cache for %s", self.config.model_name)
+            elif teardown is not None:
                 teardown.set_phase(
                     "primary_ssd", self.paged_ssd_cache_manager.persistence_progress
                 )
@@ -18507,24 +18539,45 @@ class Scheduler:
             else:
                 expected_kv_bytes_per_token = 200_000  # PagedSSDCacheManager default
 
-            # Initialize paged SSD cache manager for SSD storage
-            self.paged_ssd_cache_manager = PagedSSDCacheManager(
-                cache_dir=cache_dir,
-                max_size_bytes=self.config.paged_ssd_cache_max_size,
-                auto_size=self.config.paged_ssd_cache_auto_size,
-                hot_cache_max_bytes=self.config.hot_cache_max_size,
-                hot_cache_only=self.config.hot_cache_only,
-                compression=self.config.cache_compression,
-                hot_cache_write_through=self.config.hot_cache_write_through,
-                hot_cache_budget=self.config.hot_cache_budget,
-                gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
-                expected_model_name=self.config.model_name or "",
-                expected_num_layers=expected_num_layers,
-                expected_block_size=self.config.paged_cache_block_size,
-                expected_block_size_tokens=self.config.paged_cache_block_size,
-                expected_kv_bytes_per_token=expected_kv_bytes_per_token,
-                gdn_sidecar_state_dtype=self.config.gdn_sidecar_state_dtype,
+            # Reuse a manager kept by an unload with keep_cache, so its hot
+            # cache is still there after the reload.
+            # A kept manager is reused only by a scheduler with the same cache
+            # layout; its layer signature check then drops incompatible blocks.
+            self._paged_ssd_cache_key = (
+                self.config.model_name,
+                str(cache_dir),
+                bool(self.config.hot_cache_only),
+                self.config.paged_cache_block_size,
+                expected_num_layers,
             )
+            kept = None
+            taker = self.config.paged_ssd_cache_taker
+            if taker is not None:
+                kept = taker(self._paged_ssd_cache_key)
+            if kept is not None:
+                self.paged_ssd_cache_manager = kept
+                logger.info(
+                    "Reattached the kept paged SSD cache for %s",
+                    self.config.model_name,
+                )
+            else:
+                self.paged_ssd_cache_manager = PagedSSDCacheManager(
+                    cache_dir=cache_dir,
+                    max_size_bytes=self.config.paged_ssd_cache_max_size,
+                    auto_size=self.config.paged_ssd_cache_auto_size,
+                    hot_cache_max_bytes=self.config.hot_cache_limit_bytes,
+                    hot_cache_only=self.config.hot_cache_only,
+                    compression=self.config.cache_compression,
+                    hot_cache_write_through=self.config.hot_cache_write_through,
+                    hot_cache_budget=self.config.manager_hot_cache_budget,
+                    gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
+                    expected_model_name=self.config.model_name or "",
+                    expected_num_layers=expected_num_layers,
+                    expected_block_size=self.config.paged_cache_block_size,
+                    expected_block_size_tokens=self.config.paged_cache_block_size,
+                    expected_kv_bytes_per_token=expected_kv_bytes_per_token,
+                    gdn_sidecar_state_dtype=self.config.gdn_sidecar_state_dtype,
+                )
 
             # Connect paged SSD cache manager to PagedCacheManager
             if self.paged_cache_manager is not None:
@@ -18578,7 +18631,7 @@ class Scheduler:
             if self.config.hot_cache_only:
                 logger.info(
                     f"hot-cache-only mode enabled: "
-                    f"hot_cache_max={self._format_bytes(self.config.hot_cache_max_size)}, "
+                    f"hot_cache_max={self._format_bytes(self.config.hot_cache_limit_bytes)}, "
                     f"block_size={self.config.paged_cache_block_size} tokens"
                 )
             else:

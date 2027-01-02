@@ -597,6 +597,7 @@ async def test_admin_cache_stats_and_ssd_clear_reach_the_transformers_cache(
     pool = SimpleNamespace(
         _entries={"llm": SimpleNamespace(engine=engine)},
         get_status=lambda: {"models": [{"id": "llm", "loaded": True}]},
+        kept_cache_managers=dict,
     )
     monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
     monkeypatch.setattr(

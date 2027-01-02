@@ -1857,6 +1857,29 @@ private struct MemorySavingSection: View {
 
     var body: some View {
         ListGroup {
+            if vm.hotCacheIsPerModel {
+                Row(label: String(localized: "settings.memory.hot_cache_limit.label",
+                                  defaultValue: "Hot Cache Size",
+                                  comment: "Row label for the per-model hot cache limit field"),
+                    sublabel: String(localized: "settings.memory.hot_cache_limit.sub",
+                                     defaultValue: "Memory for this model's cached prefixes. Empty = the global default, 0 = off.",
+                                     comment: "Sublabel for the per-model hot cache limit field")) {
+                    TextInput(text: $vm.hotCacheMaxGb,
+                              placeholder: vm.defaultHotCacheMaxGb,
+                              mono: true, suffix: "GB", width: .controlCompact)
+                        .onSubmit { Task { await vm.save(.hotCacheMaxGb, client: client) } }
+                }
+                Row(label: String(localized: "settings.memory.keep_hot_cache.label",
+                                  defaultValue: "Keep Hot Cache When Unloaded",
+                                  comment: "Row label for the toggle that keeps a model's hot cache after it unloads"),
+                    sublabel: String(localized: "settings.memory.keep_hot_cache.sub",
+                                     defaultValue: "Keeps cached prefixes in memory after an unload, so the next load starts warm. They are freed when memory runs low.",
+                                     comment: "Sublabel for the keep hot cache toggle")) {
+                    RowSwitch(isOn: vm.bind($vm.keepHotCacheOnUnload, save: {
+                        Task { await vm.save(.keepHotCacheOnUnload, client: client) }
+                    }))
+                }
+            }
             // Per-model residency choice: saves on commit and never enters
             // a profile.
             if vm.ssdNgramOffloadSupported {

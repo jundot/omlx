@@ -1463,6 +1463,7 @@ async def test_offline_ssd_sidecar_usage_and_clear(tmp_path, monkeypatch, includ
         base_path=tmp_path,
         cache=SimpleNamespace(
             ssd_cache_max_size="1GB",
+            hot_cache_mode="shared",
             get_ssd_cache_dir=lambda _: cache_dir,
             is_ssd_cache_dir_unavailable=lambda: False,
             get_ssd_cache_max_size_bytes=lambda _: 10**9,
@@ -1472,7 +1473,11 @@ async def test_offline_ssd_sidecar_usage_and_clear(tmp_path, monkeypatch, includ
     monkeypatch.setattr(
         admin_routes,
         "_get_engine_pool",
-        lambda: SimpleNamespace(get_status=lambda: {"models": []}, _entries={}),
+        lambda: SimpleNamespace(
+            get_status=lambda: {"models": []},
+            _entries={},
+            kept_cache_managers=dict,
+        ),
     )
     monkeypatch.setattr(
         admin_routes, "_clear_cold_remote_cluster_cache_roots", lambda _: (0, 0)

@@ -20,6 +20,7 @@ import contextlib
 import ctypes
 import errno
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -1820,6 +1821,10 @@ class _HotCacheBudgetEntry:
     size_bytes: int
     parent_hash: bytes | None = None
     rooted: bool = True
+    last_used: int = 0
+
+
+_HOT_CACHE_USE_CLOCK = itertools.count(1)
 
 
 class SharedHotCacheBudget:
@@ -1849,6 +1854,18 @@ class SharedHotCacheBudget:
         with self._lock:
             return max(0, self.max_bytes - self._total_bytes)
 
+    def set_max_bytes(self, max_bytes: int) -> None:
+        """Change the limit and evict down to it."""
+        with self._lock:
+            self.max_bytes = max(0, int(max_bytes))
+        self.shrink_to(self.max_bytes)
+
+    def next_eviction_use(self, protected_hashes: set[bytes]) -> int | None:
+        """Last use of the entry ``shrink_to`` evicts next, None when it has none."""
+        with self._lock:
+            key = self._oldest(protected_hashes)
+            return None if key is None else self._entries[key].last_used
+
     def touch(self, owner: Any, block_hash: bytes) -> None:
         """Mark an entry as recently used in the global LRU order."""
         with self._lock:
@@ -1863,6 +1880,7 @@ class SharedHotCacheBudget:
             )
             # Evict a block with a missing ancestor first.
             self._entries.move_to_end(key, last=entry.rooted)
+            entry.last_used = next(_HOT_CACHE_USE_CLOCK) if entry.rooted else 0
 
     def _pop(self, key: tuple[int, bytes]) -> _HotCacheBudgetEntry | None:
         entry = self._entries.pop(key, None)
@@ -2004,6 +2022,113 @@ class SharedHotCacheBudget:
                 victims.append((victim.owner, victim.block_hash))
 
         return victims
+
+
+class ModelHotCacheBudgets:
+    """One hot cache budget per model, with the process-wide view of all of them.
+
+    A model's cache manager only puts entries in its own budget, so another
+    model's entries can never evict them. The memory guard reads and shrinks
+    all budgets through the same calls it uses on ``SharedHotCacheBudget``.
+    """
+
+    def __init__(self, default_max_bytes: int):
+        self.default_max_bytes = max(0, int(default_max_bytes))
+        # A detached budget stays here so entries it still holds stay counted.
+        # Detaching moves it to the end, so detached ones are oldest first.
+        self._budgets: OrderedDict[str, SharedHotCacheBudget] = OrderedDict()
+        self._attached: set[str] = set()
+        self._lock = threading.RLock()
+
+    def attach(self, model_id: str, max_bytes: int) -> SharedHotCacheBudget:
+        """Return the budget of a model that is loading, set to ``max_bytes``."""
+        with self._lock:
+            budget = self._budgets.setdefault(model_id, SharedHotCacheBudget(0))
+            self._attached.add(model_id)
+        budget.set_max_bytes(max_bytes)
+        return budget
+
+    def detach(self, model_id: str) -> None:
+        """Mark a model unloaded: only the bytes it still holds count."""
+        with self._lock:
+            if model_id in self._attached:
+                self._attached.discard(model_id)
+                self._budgets.move_to_end(model_id)
+
+    def set_model_max_bytes(self, model_id: str, max_bytes: int) -> None:
+        """Apply a changed limit to a model that has a budget."""
+        with self._lock:
+            budget = self._budgets.get(model_id)
+        if budget is not None:
+            budget.set_max_bytes(max_bytes)
+
+    def _split(self) -> tuple[list[SharedHotCacheBudget], list[SharedHotCacheBudget]]:
+        with self._lock:
+            attached = [b for m, b in self._budgets.items() if m in self._attached]
+            detached = [b for m, b in self._budgets.items() if m not in self._attached]
+        return attached, detached
+
+    @property
+    def max_bytes(self) -> int:
+        return self.max_bytes_without(None)
+
+    def max_bytes_without(self, model_id: str | None) -> int:
+        """Limits of loaded models plus bytes unloaded ones hold, except one model."""
+        with self._lock:
+            return sum(
+                budget.max_bytes if mid in self._attached else budget.total_bytes
+                for mid, budget in self._budgets.items()
+                if mid != model_id
+            )
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return sum(budget.total_bytes for budget in self._budgets.values())
+
+    def releasable_bytes(self, protected_hashes: set[bytes]) -> int:
+        """Bytes ``shrink_to`` can free while keeping ``protected_hashes``."""
+        with self._lock:
+            budgets = list(self._budgets.values())
+        return sum(budget.releasable_bytes(protected_hashes) for budget in budgets)
+
+    def shrink_to(
+        self,
+        target_bytes: int,
+        protected_hashes: set[bytes] | None = None,
+    ) -> int:
+        """Shrink all budgets together to ``target_bytes`` and return freed bytes.
+
+        Unloaded models give up their entries first, the oldest unload first.
+        Loaded models follow in least recently used order across all of them.
+        """
+        target_bytes = max(0, int(target_bytes))
+        protected_hashes = protected_hashes or set()
+        attached, detached = self._split()
+        freed = 0
+        for budget in detached:
+            excess = self.total_bytes - target_bytes
+            if excess <= 0:
+                return freed
+            freed += budget.shrink_to(budget.total_bytes - excess, protected_hashes)
+        while self.total_bytes > target_bytes:
+            uses = [
+                (use, index)
+                for index, budget in enumerate(attached)
+                if budget.total_bytes > 0
+                and (use := budget.next_eviction_use(protected_hashes)) is not None
+            ]
+            if not uses:
+                break
+            budget = attached[min(uses)[1]]
+            freed += budget.shrink_to(budget.total_bytes - 1, protected_hashes)
+        return freed
+
+    def clear_all_owners(self) -> int:
+        """Clear the hot cache of every manager any budget still references."""
+        with self._lock:
+            budgets = list(self._budgets.values())
+        return sum(budget.clear_all_owners() for budget in budgets)
 
 
 class _SSDDirectory:
@@ -2219,7 +2344,6 @@ class PagedSSDCacheManager(CacheManager):
             if hot_cache_budget is not None
             else hot_cache_max_bytes
         )
-        self._hot_cache_enabled = self._hot_cache_max_bytes > 0
         self._hot_cache_write_through = bool(hot_cache_write_through)
         self._compression = compression
         self._hot_cache: OrderedDict[bytes, dict] = OrderedDict()
@@ -2285,7 +2409,9 @@ class PagedSSDCacheManager(CacheManager):
 
         hot_info = ""
         if self._hot_cache_enabled:
-            hot_info = f", hot_cache={format_bytes(hot_cache_max_bytes)}"
+            hot_info = (
+                f", hot_cache={format_bytes(self._effective_hot_cache_max_bytes())}"
+            )
         # Log initialization with disk space info
         disk_info = ""
         if self._cache_dir:
@@ -2327,6 +2453,10 @@ class PagedSSDCacheManager(CacheManager):
         if "tensors_raw" in entry:
             return sum(len(raw) for raw, _, _ in entry["tensors_raw"].values())
         return 0
+
+    @property
+    def _hot_cache_enabled(self) -> bool:
+        return self._effective_hot_cache_max_bytes() > 0
 
     def _effective_hot_cache_max_bytes(self) -> int:
         if self._hot_cache_budget is not None:
@@ -6138,7 +6268,7 @@ class PagedSSDCacheManager(CacheManager):
         # Flush hot cache entries to SSD before shutdown.
         # Dirty blocks wait for queue space first; sustained saturation falls
         # back to an inline write on this thread.
-        if self._hot_cache_enabled and not self._hot_cache_only:
+        if not self._hot_cache_only:
             with self._hot_cache_lock:
                 entries_to_flush = list(self._hot_cache.items())
             flushed = 0

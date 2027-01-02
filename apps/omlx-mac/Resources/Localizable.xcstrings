@@ -21702,6 +21702,42 @@
         }
       }
     },
+    "models.library.kept_hot_cache" : {
+      "comment" : "Tag on an unloaded library model whose hot cache stays in memory; placeholder is its size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Hot-Cache behalten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ hot cache kept"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ di cache hot conservati"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранено горячего кэша: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保留 %@ 热缓存"
+          }
+        }
+      }
+    },
     "models.library.hf_cache.badge" : {
       "comment" : "Badge on a library model found in the shared Hugging Face cache",
       "extractionState" : "manual",
@@ -22806,6 +22842,186 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "跳过 SSD 溢出。适用于 RAM 充足的高速机器。"
+          }
+        }
+      }
+    },
+    "performance.cache.hot_mode" : {
+      "comment" : "Row label for the hot cache mode picker",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hot-Cache-Modus"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hot Cache Mode"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modalità cache hot"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Режим горячего кэша"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "热缓存模式"
+          }
+        }
+      }
+    },
+    "performance.cache.hot_mode.per_model" : {
+      "comment" : "Hot cache mode option: each model has its own hot cache",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pro Modell"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Per Model"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Per modello"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для каждой модели"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按模型"
+          }
+        }
+      }
+    },
+    "performance.cache.hot_mode.shared" : {
+      "comment" : "Hot cache mode option: all models use one hot cache",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gemeinsam"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Condivisa"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Общий"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享"
+          }
+        }
+      }
+    },
+    "performance.cache.hot_mode.sub" : {
+      "comment" : "Sublabel for the hot cache mode picker",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„Pro Modell“ gibt jedem Modell einen eigenen Hot-Cache, sodass kein Modell den eines anderen verdrängt. Eine Änderung entlädt alle Modelle."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Per Model gives each model its own hot cache, so one model cannot evict another's. Changing this unloads all models."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "\"Per modello\" assegna a ogni modello la propria cache hot, quindi un modello non può rimuovere quella di un altro. La modifica scarica tutti i modelli."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отдельный кэш для каждой модели. При изменении все модели выгружаются."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“按模型”为每个模型提供各自的热缓存，因此不会淘汰其他模型的缓存。更改后会卸载所有模型。"
+          }
+        }
+      }
+    },
+    "performance.cache.hot_size.per_model" : {
+      "comment" : "Row label for the hot cache size field when each model has its own hot cache",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standardgröße des Hot-Cache pro Modell"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default Per-Model Hot Cache Size"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dimensione predefinita della cache hot per modello"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Размер горячего кэша на модель по умолчанию"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每个模型的默认热缓存大小"
           }
         }
       }
@@ -44195,6 +44411,186 @@
         }
       }
     },
+    "settings.memory.hot_cache_limit.label" : {
+      "comment" : "Row label for the per-model hot cache limit field",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hot-Cache-Größe"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hot Cache Size"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dimensione cache hot"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Размер горячего кэша"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "热缓存大小"
+          }
+        }
+      }
+    },
+    "settings.memory.hot_cache_limit.sub" : {
+      "comment" : "Sublabel for the per-model hot cache limit field",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arbeitsspeicher für die gecachten Präfixe dieses Modells. Leer = globaler Standard, 0 = aus."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memory for this model's cached prefixes. Empty = the global default, 0 = off."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memoria per i prefissi in cache di questo modello. Vuoto = valore globale predefinito, 0 = disattivata."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Память для кэшированных префиксов этой модели. Пусто = глобальное значение по умолчанию, 0 = выключено."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于此模型已缓存前缀的内存。留空 = 全局默认值，0 = 关闭。"
+          }
+        }
+      }
+    },
+    "settings.memory.hot_cache_limit.error" : {
+      "comment" : "Error when the per-model hot cache limit is not a valid number",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Hot-Cache-Größe muss 0 GB oder mehr betragen oder leer sein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hot Cache Size must be 0 or more GB, or empty."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La dimensione della cache hot deve essere pari o superiore a 0 GB, oppure vuota."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Размер горячего кэша должен быть не меньше 0 ГБ или пустым."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "热缓存大小必须为 0 GB 或更大，或留空。"
+          }
+        }
+      }
+    },
+    "settings.memory.keep_hot_cache.label" : {
+      "comment" : "Row label for the toggle that keeps a model's hot cache after it unloads",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hot-Cache nach dem Entladen behalten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Hot Cache When Unloaded"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conserva la cache hot dopo lo scaricamento"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранять горячий кэш после выгрузки"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "卸载后保留热缓存"
+          }
+        }
+      }
+    },
+    "settings.memory.keep_hot_cache.sub" : {
+      "comment" : "Sublabel for the keep hot cache toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Behält gecachte Präfixe nach dem Entladen im Arbeitsspeicher, sodass das nächste Laden mit gefülltem Cache beginnt. Bei Speicherdruck werden sie freigegeben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keeps cached prefixes in memory after an unload, so the next load starts warm. They are freed when memory runs low."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantiene in memoria i prefissi in cache dopo lo scaricamento, così il caricamento successivo parte con la cache pronta. In caso di memoria insufficiente vengono liberati."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Оставляет кэшированные префиксы в памяти после выгрузки, чтобы следующая загрузка началась с готовым кэшем. При нехватке памяти они освобождаются."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "卸载后仍在内存中保留已缓存的前缀，下次加载即可直接使用。内存紧张时会释放。"
+          }
+        }
+      }
+    },
     "settings.memory.moe_offload.label" : {
       "comment" : "Row label for the MoE expert offload toggle",
       "extractionState" : "manual",
@@ -48350,6 +48746,42 @@
         }
       }
     },
+    "status.confirm.clear_hot_model" : {
+      "comment" : "Confirmation dialog title for clearing one model's hot (memory) KV cache; placeholder is the model",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arbeitsspeicher-KV-Cache für %@ leeren? Nachfolgende Anfragen greifen wieder auf die SSD zu oder berechnen neu."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear the in-memory KV cache for %@? Subsequent requests will re-fault from SSD or recompute."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Svuotare la cache KV in memoria per %@? Le richieste successive ricaricheranno i dati dall'SSD o li ricalcoleranno."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Очистить KV-кэш в памяти для %@? Следующие запросы снова загрузят данные с SSD или пересчитают кэш."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除 %@ 的内存 KV 缓存？后续请求将从 SSD 重新加载或重新计算。"
+          }
+        }
+      }
+    },
     "status.confirm.clear_hot" : {
       "comment" : "Confirmation dialog title for clearing the hot (memory) KV cache",
       "extractionState" : "extracted_with_value",
@@ -49180,6 +49612,78 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "服务器启动时此目录不可用，因此 SSD 缓存已关闭。请重新连接驱动器后重启服务器。"
+          }
+        }
+      }
+    },
+    "status.runtime_cache.kept" : {
+      "comment" : "Marks a model that is unloaded and whose hot cache stays in memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Behalten (entladen)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kept (unloaded)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conservata (scaricato)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранён (выгружена)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保留（已卸载）"
+          }
+        }
+      }
+    },
+    "status.runtime_cache.entries_evictions" : {
+      "comment" : "Counts under a model's hot cache row; placeholders are the entries and the evictions",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einträge: %1$lld · Verdrängungen: %2$lld"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entries: %1$lld · Evictions: %2$lld"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voci: %1$lld · Rimozioni: %2$lld"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Записи: %1$lld · Вытеснения: %2$lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "条目：%1$lld · 淘汰：%2$lld"
           }
         }
       }

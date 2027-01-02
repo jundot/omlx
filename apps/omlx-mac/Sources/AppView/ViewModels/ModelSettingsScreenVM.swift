@@ -44,6 +44,7 @@ final class ModelSettingsScreenVM {
         case thinkingBudgetEnabled, thinkingBudgetTokens
         case limitToolResults, toolResultLimitTokens
         case limitGpuPower, gpuPowerLimitWatts
+        case hotCacheMaxGb, keepHotCacheOnUnload
         case maxConcurrentRequests
         case forceSampling, isPinned, isFavorite
         case trustRemoteCode, externalEngine
@@ -218,6 +219,11 @@ final class ModelSettingsScreenVM {
     var repetitionPenalty: String = ""
     var presencePenalty: String = ""
     var ttlSeconds: String = ""
+    /// Empty = the global limit, 0 = off.
+    var hotCacheMaxGb: String = ""
+    var keepHotCacheOnUnload: Bool = false
+    private(set) var defaultHotCacheMaxGb: String = ""
+    private(set) var hotCacheIsPerModel: Bool = false
     var maxConcurrentRequests: String = ""
     private(set) var defaultMaxConcurrentRequests: String = ""
 
@@ -562,6 +568,17 @@ final class ModelSettingsScreenVM {
                comment: "Error shown when the MoE resident expert percent is outside 5-95")
     }
 
+    /// Server size strings ("8GB", "512MB") as the GB text the field edits.
+    static func hotCacheGigabytes(_ size: String?) -> String {
+        guard let size = size?.trimmingCharacters(in: .whitespaces).uppercased(), !size.isEmpty else { return "" }
+        let gigabytesPerUnit: [(String, Double)] = [("TB", 1024), ("GB", 1), ("MB", 1.0 / 1024)]
+        for (unit, factor) in gigabytesPerUnit where size.hasSuffix(unit) {
+            guard let value = Double(size.dropLast(unit.count)) else { return "" }
+            return formatPct(value * factor)
+        }
+        return size
+    }
+
     var loopcdSupported: Bool { model?.configModelType == "inkling2_loop" }
 
     var embeddingAudioSupported: Bool { model?.embeddingAudioSupported == true }
@@ -581,6 +598,8 @@ final class ModelSettingsScreenVM {
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
             return true
         case .limitToolResults, .toolResultLimitTokens:
+            return true
+        case .hotCacheMaxGb, .keepHotCacheOnUnload:
             return true
         case .limitGpuPower, .gpuPowerLimitWatts, .maxConcurrentRequests:
             return false
@@ -743,6 +762,8 @@ final class ModelSettingsScreenVM {
                 self.repetitionPenalty = s?.repetitionPenalty.map { String($0) } ?? ""
                 self.presencePenalty = s?.presencePenalty.map { String($0) } ?? ""
                 self.ttlSeconds = s?.ttlSeconds.map(String.init) ?? ""
+                self.hotCacheMaxGb = Self.hotCacheGigabytes(s?.hotCacheMaxSize)
+                self.keepHotCacheOnUnload = s?.keepHotCacheOnUnload ?? false
                 self.maxConcurrentRequests = s?.maxConcurrentRequests.map(String.init) ?? ""
                 self.enableThinking = s?.enableThinking ?? true
                 self.qwen4PleSsdOffloadForced =
@@ -854,6 +875,8 @@ final class ModelSettingsScreenVM {
             self.profiles = profiles
             self.templates = templates
             self.serverDefaultSampling = globalSettings.sampling
+            self.hotCacheIsPerModel = globalSettings.cache?.hotCacheMode == "per_model"
+            self.defaultHotCacheMaxGb = Self.hotCacheGigabytes(globalSettings.cache?.hotCacheMaxSize)
             self.defaultMaxConcurrentRequests = globalSettings.scheduler.map { String($0.maxConcurrentRequests) } ?? ""
             self.loraAdapters = adapters
             // Resolve display scope from the source_template of the active
@@ -979,6 +1002,19 @@ final class ModelSettingsScreenVM {
         case .gpuPowerLimitWatts:
             guard limitGpuPower, let n = validGpuPowerLimitWatts else { return }
             patch.gpuPowerLimitW = n
+        case .hotCacheMaxGb:
+            let text = hotCacheMaxGb.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty {
+                patch.hotCacheMaxSize = .some(nil)
+            } else if let gigabytes = Double(text), gigabytes >= 0, gigabytes.isFinite {
+                patch.hotCacheMaxSize = "\(text)GB"
+            } else {
+                lastError = String(localized: "settings.memory.hot_cache_limit.error",
+                                   defaultValue: "Hot Cache Size must be 0 or more GB, or empty.",
+                                   comment: "Error when the per-model hot cache limit is not a valid number")
+                return
+            }
+        case .keepHotCacheOnUnload:    patch.keepHotCacheOnUnload = keepHotCacheOnUnload
         case .forceSampling:           patch.forceSampling = forceSampling
         case .isPinned:                patch.isPinned = isPinned
         case .isFavorite:              patch.isFavorite = isFavorite
@@ -1739,6 +1775,11 @@ final class ModelSettingsScreenVM {
                                     comment: "Row label for the toggle that loads a vision model without its vision encoder"))
             }
             guard effectiveExternalEngine.isEmpty else { break }
+            if hotCacheIsPerModel && keepHotCacheOnUnload {
+                items.append(String(localized: "settings.memory.keep_hot_cache.label",
+                                    defaultValue: "Keep Hot Cache When Unloaded",
+                                    comment: "Row label for the toggle that keeps a model's hot cache after it unloads"))
+            }
             if ssdNgramOffloadSupported && ssdNgramOffload {
                 items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
                                     defaultValue: "SSD N-gram Offload",

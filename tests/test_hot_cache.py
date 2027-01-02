@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from omlx.cache.paged_ssd_cache import (
+    ModelHotCacheBudgets,
     PagedSSDBlockMetadata,
     PagedSSDCacheManager,
     SharedHotCacheBudget,
@@ -801,6 +802,92 @@ class TestHotCacheByteAccounting:
         finally:
             mgr_a.close()
             mgr_b.close()
+
+    @pytest.mark.parametrize("flood_blocks", [1, 4, 64])
+    def test_model_budgets_isolate_models(self, tmp_path, flood_blocks):
+        """However many blocks one model writes, another model's block stays."""
+        _, size = self._make_raw_entry(tmp_path, b"model_budget_probe")
+        budgets = ModelHotCacheBudgets(size * 2)
+        managers = {
+            name: PagedSSDCacheManager(
+                cache_dir=tmp_path / name,
+                max_size_bytes=100 * 1024**2,
+                hot_cache_only=True,
+                hot_cache_budget=budgets.attach(name, limit),
+            )
+            for name, limit in (("small", size), ("large", size * 2))
+        }
+        try:
+            entry, _ = self._make_raw_entry(tmp_path, b"kept_prefix")
+            managers["small"]._hot_cache_put(b"kept_prefix", entry)
+            for i in range(flood_blocks):
+                block = b"flood_%d" % i
+                entry, _ = self._make_raw_entry(tmp_path, block)
+                managers["large"]._hot_cache_put(block, entry)
+
+            assert managers["small"]._hot_cache_get(b"kept_prefix") is not None
+            large = min(flood_blocks, 2) * size
+            assert managers["large"].get_stats().hot_cache_size_bytes == large
+            assert budgets.total_bytes == size + large
+            assert budgets.max_bytes == size * 3
+        finally:
+            for manager in managers.values():
+                manager.close()
+
+    def test_model_budget_limit_changes_live(self, tmp_path):
+        _, size = self._make_raw_entry(tmp_path, b"live_limit_probe")
+        budgets = ModelHotCacheBudgets(size * 3)
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "live_limit",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_only=True,
+            hot_cache_budget=budgets.attach("m", size * 3),
+        )
+        try:
+            for block in (b"live_0", b"live_1", b"live_2"):
+                entry, _ = self._make_raw_entry(tmp_path, block)
+                manager._hot_cache_put(block, entry)
+
+            budgets.set_model_max_bytes("m", size)
+            assert manager._hot_cache_get(b"live_2") is not None
+            assert manager.get_stats().hot_cache_size_bytes == size
+            assert manager.get_stats().hot_cache_max_bytes == size
+
+            budgets.set_model_max_bytes("m", 0)
+            assert budgets.total_bytes == 0
+            assert manager._hot_cache_enabled is False
+        finally:
+            manager.close()
+
+    def test_model_budgets_shrink_unloaded_models_then_lru(self):
+        removed = []
+
+        class _Owner:
+            def _hot_cache_remove(self, block_hash, update_budget=True):
+                removed.append(block_hash)
+                return {}
+
+            def _handle_hot_cache_eviction(self, block_hash, entry):
+                pass
+
+        budgets, owner = ModelHotCacheBudgets(10), _Owner()
+        a, b, first, second = (budgets.attach(m, 10) for m in ("a", "b", "f", "s"))
+        a.put(owner, b"a_old", 1)
+        b.put(owner, b"b_old", 1)
+        b.put(owner, b"b_held", 1)
+        a.put(owner, b"a_new", 1)
+        second.put(owner, b"second", 1)
+        first.put(owner, b"first", 1)
+        budgets.detach("f")
+        budgets.detach("s")
+        assert budgets.max_bytes == 22
+        assert budgets.releasable_bytes({b"b_held"}) == 5
+
+        assert budgets.shrink_to(5, {b"b_held"}) == 1
+        assert removed == [b"first"]
+        assert budgets.shrink_to(0, {b"b_held"}) == 4
+        assert removed == [b"first", b"second", b"a_old", b"b_old", b"a_new"]
+        assert budgets.total_bytes == 1
 
     def test_local_hot_cache_shrink_respects_protected_hashes(self, tmp_path):
         _, entry_size = self._make_raw_entry(tmp_path, b"local_shrink_probe")

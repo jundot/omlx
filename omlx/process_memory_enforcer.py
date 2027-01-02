@@ -1161,7 +1161,7 @@ class ProcessMemoryEnforcer:
             return None
         max_bytes = self._nonnegative_byte_attr(budget, "max_bytes")
         total_bytes = self._nonnegative_byte_attr(budget, "total_bytes")
-        if max_bytes is None or max_bytes <= 0 or total_bytes is None:
+        if max_bytes is None or total_bytes is None:
             return None
         return budget
 
@@ -1288,9 +1288,12 @@ class ProcessMemoryEnforcer:
         # Dirty blocks stay in RAM until the SSD writer has written them.
         deadline = time.monotonic() + _HOT_CACHE_WRITE_WAIT_S
         seen_managers: set[int] = set()
-        for entry in self._engine_pool._entries.values():
-            scheduler = self._resolve_scheduler(entry)
-            manager = getattr(scheduler, "paged_ssd_cache_manager", None)
+        managers = [
+            getattr(self._resolve_scheduler(entry), "paged_ssd_cache_manager", None)
+            for entry in self._engine_pool._entries.values()
+        ]
+        managers.extend(self._engine_pool.kept_cache_managers().values())
+        for manager in managers:
             wait = getattr(manager, "wait_for_pending_writes", None)
             if callable(wait) and id(manager) not in seen_managers:
                 seen_managers.add(id(manager))

@@ -899,6 +899,7 @@ class TestApplyCacheSettingsRuntimeGdn:
         gs.cache.initial_cache_blocks = 1024
 
         pool = MagicMock()
+        pool._lock = asyncio.Lock()
         pool._scheduler_config = SchedulerConfig()
         pool.get_loaded_model_ids.return_value = []
 
@@ -1363,6 +1364,7 @@ def test_cache_settings_roundtrip_preserves_engines(tmp_path, cache_size):
     gs.save = MagicMock()
     gs.cache.ssd_cache_max_size = cache_size
     pool = MagicMock()
+    pool._lock = asyncio.Lock()
     pool._scheduler_config = SchedulerConfig()
     pool.get_loaded_model_ids.return_value = ["loaded-model"]
     pool._unload_engine = AsyncMock()
@@ -1445,6 +1447,7 @@ def test_unavailable_ssd_cache_dir_stays_off_on_save(tmp_path):
     apply_cache.assert_not_awaited()
 
     pool = MagicMock()
+    pool._lock = asyncio.Lock()
     pool._scheduler_config = SchedulerConfig(paged_ssd_cache_dir="/tmp/cache")
     pool.get_loaded_model_ids.return_value = []
     with patch.object(_server_state, "engine_pool", pool):

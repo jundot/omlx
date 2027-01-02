@@ -54,7 +54,7 @@ async def test_active_model_unload_returns_accepted_until_quiescent():
         "message": "Aborting active requests before unloading model-a",
     }
     pool.request_unload.assert_awaited_once_with(
-        "model-a", reason="manual admin unload"
+        "model-a", reason="manual admin unload", keep_cache=None
     )
 
 
@@ -114,8 +114,28 @@ async def test_public_unload_of_active_model_aborts_requests_first():
         "model_id": "model-a",
         "message": "Aborting active requests before unloading model-a",
     }
-    pool.request_unload.assert_awaited_once_with("model-a", reason="manual unload")
+    pool.request_unload.assert_awaited_once_with(
+        "model-a", reason="manual unload", keep_cache=None
+    )
     pool._unload_engine.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_public_unload_passes_keep_cache_to_the_pool():
+    entry = MagicMock()
+    entry.engine = object()
+    entry.is_loading = False
+    pool = MagicMock()
+    pool.get_entry.return_value = entry
+    pool.request_unload = AsyncMock(return_value=True)
+
+    with patch.object(server._server_state, "engine_pool", pool):
+        response = await server.unload_model("model-a", keep_cache=True, _=True)
+
+    assert response == {"status": "ok", "model_id": "model-a"}
+    pool.request_unload.assert_awaited_once_with(
+        "model-a", reason="manual unload", keep_cache=True
+    )
 
 
 @pytest.mark.asyncio

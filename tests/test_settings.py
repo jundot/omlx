@@ -672,6 +672,7 @@ class TestCacheSettings:
             "ssd_cache_dir": "/cache",
             "ssd_cache_max_size": "50GB",
             "hot_cache_max_size": "0",
+            "hot_cache_mode": "shared",
             "hot_cache_write_through": False,
             "ane_compile_cache": False,
             "initial_cache_blocks": 256,
@@ -1942,6 +1943,17 @@ class TestGlobalSettings:
         settings.cache.ssd_cache_max_size = "not-a-size"
         errors = settings.validate()
         assert any("ssd_cache_max_size" in e.lower() for e in errors)
+
+    def test_hot_cache_mode_reaches_the_scheduler_and_is_validated(self):
+        settings = GlobalSettings()
+        settings.cache = CacheSettings.from_dict({"hot_cache_mode": "per_model"})
+        assert settings.cache.to_dict()["hot_cache_mode"] == "per_model"
+        assert settings.to_scheduler_config().hot_cache_mode == "per_model"
+
+        settings.cache.hot_cache_mode = "both"
+        assert settings.validate() == [
+            "Invalid hot_cache_mode: 'both' (must be one of shared, per_model)"
+        ]
 
     def test_validate_hot_cache_size(self):
         """Hot cache accepts explicit sizes only; auto is SSD-cache-only."""

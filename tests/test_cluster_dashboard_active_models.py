@@ -428,6 +428,7 @@ def _global_settings(tmp_path):
         base_path=tmp_path,
         cache=SimpleNamespace(
             ssd_cache_max_size="auto",
+            hot_cache_mode="shared",
             get_ssd_cache_dir=lambda base_path: cache_dir,
             is_ssd_cache_dir_unavailable=lambda: False,
             get_ssd_cache_max_size_bytes=lambda base_path: 0,
@@ -442,6 +443,9 @@ class _CachePool:
             get_live_metrics=lambda: live,
         )
         self._entries = {"cluster-model": SimpleNamespace(engine=engine)}
+
+    def kept_cache_managers(self):
+        return {}
 
     def get_status(self):
         return {

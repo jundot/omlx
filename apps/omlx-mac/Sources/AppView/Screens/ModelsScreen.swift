@@ -525,6 +525,12 @@ private struct LibraryRow: View {
             tags.append((type.1, nil))
         }
         tags.append((model.estimatedSizeFormatted ?? formatBytes(model.estimatedSize), nil))
+        if let kept = model.keptHotCacheBytes, kept > 0 {
+            tags.append((String(localized: "models.library.kept_hot_cache",
+                                defaultValue: "\(formatBytes(kept)) hot cache kept",
+                                comment: "Tag on an unloaded library model whose hot cache stays in memory; placeholder is its size"),
+                         nil))
+        }
         if model.isInHFCache {
             tags.append((String(localized: "models.library.hf_cache.badge",
                                 defaultValue: "HF cache",

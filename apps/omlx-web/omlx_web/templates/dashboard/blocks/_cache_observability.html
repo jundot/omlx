@@ -123,6 +123,45 @@
             </div>
         </div>
 
+        <!-- Hot cache per model (per_model mode only) -->
+        <div x-show="modelHotCacheRows.length > 0" x-cloak
+             class="border border-neutral-200 rounded-lg text-xs sm:grid sm:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto]">
+            <template x-for="m in modelHotCacheRows" :key="m.id">
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 border-b border-neutral-200 last:border-b-0 sm:grid sm:grid-cols-subgrid sm:col-span-full">
+                    <div class="flex items-center gap-1.5 min-w-0 flex-1 order-first sm:order-none">
+                        <span class="font-medium text-neutral-900 truncate" :title="m.id" x-text="m.id"></span>
+                        <span x-show="m.state === 'kept'" class="badge bg-amber-50 text-amber-700 border-amber-200 shrink-0">{{ t('status.runtime_cache.kept_badge') }}</span>
+                    </div>
+                    <div class="meter h-2 w-full sm:w-20 shrink-0">
+                        <div class="meter__fill bg-amber-400"
+                             :style="'width: ' + hotCachePercentOf(m) + '%'"></div>
+                    </div>
+                    <span class="font-medium text-neutral-500 tabular-nums sm:text-right"
+                          x-text="formatSizeBytes(m.hot_cache_size_bytes) + ' / ' + formatSizeBytes(m.hot_cache_max_bytes)"></span>
+                    <span class="text-neutral-500 tabular-nums sm:text-right"
+                          x-text="window.t('status.runtime_cache.entries_evictions').replace('{entries}', formatNumber(m.hot_cache_entries)).replace('{evictions}', formatNumber(m.hot_cache_evictions))"></span>
+                    <button :class="confirmClearHotCacheModel === m.id && 'hidden sm:block sm:invisible'"
+                            x-show="m.hot_cache_entries > 0"
+                            @click="confirmClearHotCacheModel = m.id"
+                            class="icon-btn icon-btn--sm icon-btn--danger order-first sm:order-none"
+                            data-tip="{{ t('status.runtime_cache.clear_memory_tooltip') }}" aria-label="{{ t('status.runtime_cache.clear_memory_tooltip') }}">
+                        <i data-lucide="trash-2"></i>
+                    </button>
+                    <div x-show="confirmClearHotCacheModel === m.id" class="flex items-center justify-end gap-1.5 w-full sm:col-span-full">
+                        <span class="text-red-600">{{ t('status.runtime_cache.clear_memory_confirm') }}</span>
+                        <button @click="clearHotCache(m.id)"
+                                class="btn btn--sm btn--danger">
+                            {{ t('status.clear_yes') }}
+                        </button>
+                        <button @click="confirmClearHotCacheModel = null"
+                                class="btn btn--sm">
+                            {{ t('status.clear_cancel') }}
+                        </button>
+                    </div>
+                </div>
+            </template>
+        </div>
+
         <div x-show="stats.runtime_cache?.models && stats.runtime_cache.models.length > 0" x-cloak
              class="overflow-x-auto border border-neutral-200 rounded-lg">
             <table class="min-w-full text-xs">
@@ -139,7 +178,7 @@
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-neutral-200 text-neutral-900">
-                    <template x-for="m in stats.runtime_cache.models" :key="m.id">
+                    <template x-for="m in stats.runtime_cache.models.filter(m => m.state !== 'kept')" :key="m.id">
                         <tr>
                             <td class="px-3 py-2 font-medium">
                                 <span x-text="m.id"></span>

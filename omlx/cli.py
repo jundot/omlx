@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from ._version import __version__
+from .settings import VALID_HOT_CACHE_MODES
 from .torch_runtime import latest_transformers, torch_runtime
 
 
@@ -74,6 +75,7 @@ def _has_cli_overrides(args) -> bool:
         "paged_ssd_cache_dir",
         "paged_ssd_cache_max_size",
         "hot_cache_max_size",
+        "hot_cache_mode",
         "hot_cache_write_through",
         "initial_cache_blocks",
         "mcp_config",
@@ -542,7 +544,12 @@ def serve_command(args):
             )
             if scheduler_config.hot_cache_max_size > 0:
                 hot_display = f"{scheduler_config.hot_cache_max_size / (1024**3):.1f}GB"
-                print(f"Hot cache: {hot_display} (in-memory)")
+                scope = (
+                    "per model"
+                    if scheduler_config.hot_cache_mode == "per_model"
+                    else "in-memory"
+                )
+                print(f"Hot cache: {hot_display} ({scope})")
         else:
             print("Mode: Multi-model serving (continuous batching, no cache)")
             if settings.cache.is_ssd_cache_dir_unavailable():
@@ -1465,6 +1472,13 @@ Example directory structure:
         type=str,
         default=None,
         help="Maximum in-memory hot cache size (e.g., '8GB', '4GB'). Default: 0 (disabled)",
+    )
+    serve_parser.add_argument(
+        "--hot-cache-mode",
+        choices=VALID_HOT_CACHE_MODES,
+        default=None,
+        help="'shared' gives all models one hot cache. 'per_model' gives each "
+        "model its own, by default of --hot-cache-max-size. Default: shared",
     )
     serve_parser.add_argument(
         "--hot-cache-write-through",

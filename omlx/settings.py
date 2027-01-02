@@ -439,6 +439,10 @@ class SchedulerSettings:
         )
 
 
+HotCacheMode = Literal["shared", "per_model"]
+VALID_HOT_CACHE_MODES = get_args(HotCacheMode)
+
+
 @dataclass
 class CacheSettings:
     """Cache configuration settings."""
@@ -449,6 +453,9 @@ class CacheSettings:
     ssd_cache_dir: str | None = None  # None means ~/.omlx/cache
     ssd_cache_max_size: str = "auto"  # "auto" reserves half of available cache space
     hot_cache_max_size: str = "0"  # "0" = disabled, e.g. "8GB"
+    # "shared": all models share one hot cache of hot_cache_max_size.
+    # "per_model": each model has its own limit, by default hot_cache_max_size.
+    hot_cache_mode: str = "shared"
     # When True (and the hot cache is enabled), every saved block is kept in
     # RAM AND persisted to SSD immediately — RAM-speed resume for recent
     # sessions without losing SSD durability for old ones.
@@ -565,6 +572,7 @@ class CacheSettings:
             "ssd_cache_dir": self.ssd_cache_dir,
             "ssd_cache_max_size": self.ssd_cache_max_size,
             "hot_cache_max_size": self.hot_cache_max_size,
+            "hot_cache_mode": self.hot_cache_mode,
             "hot_cache_write_through": self.hot_cache_write_through,
             "ane_compile_cache": self.ane_compile_cache,
             "initial_cache_blocks": self.initial_cache_blocks,
@@ -614,6 +622,7 @@ class CacheSettings:
             ssd_cache_dir=data.get("ssd_cache_dir"),
             ssd_cache_max_size=data.get("ssd_cache_max_size", "auto"),
             hot_cache_max_size=hot_cache_max_size,
+            hot_cache_mode=data.get("hot_cache_mode", "shared"),
             hot_cache_write_through=bool(
                 data.get("hot_cache_write_through", False)
             ),
@@ -1631,6 +1640,8 @@ class GlobalSettings:
 
         if hasattr(args, "hot_cache_max_size") and args.hot_cache_max_size is not None:
             self.cache.hot_cache_max_size = args.hot_cache_max_size
+        if getattr(args, "hot_cache_mode", None) is not None:
+            self.cache.hot_cache_mode = args.hot_cache_mode
         if getattr(args, "hot_cache_write_through", None) is not None:
             self.cache.hot_cache_write_through = bool(args.hot_cache_write_through)
         if (
@@ -2063,6 +2074,12 @@ class GlobalSettings:
             else:
                 errors.append(f"Invalid hot_cache_max_size: {e}")
 
+        if self.cache.hot_cache_mode not in VALID_HOT_CACHE_MODES:
+            errors.append(
+                f"Invalid hot_cache_mode: {self.cache.hot_cache_mode!r} "
+                f"(must be one of {', '.join(VALID_HOT_CACHE_MODES)})"
+            )
+
         if self.cache.initial_cache_blocks <= 0:
             errors.append(
                 f"Invalid initial_cache_blocks: "
@@ -2208,6 +2225,7 @@ class GlobalSettings:
             ),
             paged_ssd_cache_auto_size=self.cache.ssd_cache_max_size.lower() == "auto",
             hot_cache_max_size=self.cache.get_hot_cache_max_size_bytes(),
+            hot_cache_mode=self.cache.hot_cache_mode,
             hot_cache_write_through=self.cache.hot_cache_write_through,
             gdn_ssd_split_enabled=self.cache.get_gdn_ssd_split_enabled(),
             gdn_ssd_pending_max_bytes=parse_size(

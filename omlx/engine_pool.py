@@ -18,15 +18,17 @@ import copy
 import gc
 import json
 import logging
+import threading
 import time
 import traceback
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
@@ -37,6 +39,12 @@ import mlx.core as mx
 from mlx_lm.utils import maybe_set_recommended_wired_limit
 
 from . import gguf
+from .cache.paged_ssd_cache import (
+    ModelHotCacheBudgets,
+    SharedHotCacheBudget,
+    weights_revision,
+)
+from .config import parse_size
 from .engine import BaseEngine, BatchedEngine
 from .engine.decision import DecisionEngine
 from .engine.embedding import EmbeddingEngine
@@ -135,7 +143,7 @@ from .utils.model_loading import (
     dflash_draft_for,
     lightning_mtp_supported,
 )
-from .utils.proc_memory import get_phys_footprint
+from .utils.proc_memory import get_phys_footprint, release_free_malloc_memory
 
 logger = logging.getLogger(__name__)
 
@@ -456,6 +464,8 @@ class EngineEntry:
     abort_requested: bool = False  # Set under hard pressure for leased requests
     pending_unload_reason: str | None = None  # Unload as soon as leases/activity drain
     pending_unload_allow_pinned: bool = False  # Explicit unload may override pinning
+    # Whether the next unload keeps the paged SSD cache. None = per-model setting.
+    keep_cache_on_unload: bool | None = None
     # Requested load-time variant. This deliberately tracks the settings that
     # produced the engine, even when an optional accelerator fails soft and the
     # engine falls back, so identical requests keep reusing that fallback.
@@ -510,6 +520,11 @@ class EnginePool:
         # LoRA adapter folders found in the model roots, by adapter id.
         self._lora_adapters: dict[str, str] = {}
         self._scheduler_config = scheduler_config or SchedulerConfig()
+        # Paged SSD cache managers kept at unload, by model id, oldest unload
+        # first, with the cache key they were built for. Their hot cache stays
+        # in its budget, so it is still counted and evicted.
+        self._kept_ssd_caches: dict[str, tuple[Any, Any]] = {}
+        self._kept_ssd_caches_lock = threading.Lock()
         self._process_memory_enforcer: object | None = None  # Set by server
         self._get_final_ceiling: object | None = None  # Set by server
         self._get_admission_ceiling: object | None = None  # Set by server
@@ -929,7 +944,7 @@ class EnginePool:
             return result
         # Prompts are admitted under min(headroom, hard watermark).
         ratio = min(headroom, getattr(enforcer, "_hard_threshold", headroom))
-        hot_cache = int(getattr(self._scheduler_config, "hot_cache_max_size", 0) or 0)
+        hot_cache = self._hot_cache_limit_with(entry.model_id, settings)
         others = self._current_model_memory
         if entry.engine is not None:
             others -= self._entry_resident_size(entry)
@@ -1229,19 +1244,63 @@ class EnginePool:
         return self._current_model_memory
 
     def configure_hot_cache_budget(self) -> None:
-        """Ensure loaded schedulers share one process-wide hot cache budget."""
+        """Set up the hot cache budget for the configured mode and limit.
+
+        Shared mode has one budget for all models. In per_model mode each model
+        gets its own when it loads, and the global limit is the default for a
+        model without one. Call with no model loaded when the mode changes:
+        a loaded model's cache stays on the budget it was built with.
+        """
         hot_max = int(getattr(self._scheduler_config, "hot_cache_max_size", 0) or 0)
+        if self._scheduler_config.hot_cache_mode == "per_model":
+            self._scheduler_config.hot_cache_budget = (
+                ModelHotCacheBudgets(hot_max)
+                if self._scheduler_config.paged_ssd_cache_dir
+                else None
+            )
+            return
         if hot_max <= 0:
             self._scheduler_config.hot_cache_budget = None
             return
 
         current = getattr(self._scheduler_config, "hot_cache_budget", None)
-        if current is not None and getattr(current, "max_bytes", None) == hot_max:
+        if isinstance(current, SharedHotCacheBudget) and current.max_bytes == hot_max:
             return
 
-        from .cache.paged_ssd_cache import SharedHotCacheBudget
-
         self._scheduler_config.hot_cache_budget = SharedHotCacheBudget(hot_max)
+
+    @property
+    def _model_hot_cache_budgets(self) -> ModelHotCacheBudgets | None:
+        budget = self._scheduler_config.hot_cache_budget
+        return budget if isinstance(budget, ModelHotCacheBudgets) else None
+
+    @staticmethod
+    def _model_hot_cache_limit(
+        budgets: ModelHotCacheBudgets, settings: ModelSettings | None
+    ) -> int:
+        limit = settings.hot_cache_max_size if settings is not None else None
+        return budgets.default_max_bytes if limit is None else parse_size(limit)
+
+    def _hot_cache_limit_with(
+        self, model_id: str, settings: ModelSettings | None
+    ) -> int:
+        """Hot cache limit of the process with ``model_id`` loaded."""
+        budgets = self._model_hot_cache_budgets
+        if budgets is None:
+            return self._scheduler_config.hot_cache_max_size
+        return budgets.max_bytes_without(model_id) + self._model_hot_cache_limit(
+            budgets, settings
+        )
+
+    def apply_model_hot_cache_limit(
+        self, model_id: str, settings: ModelSettings
+    ) -> None:
+        """Apply a changed per-model limit to a loaded model without a reload."""
+        budgets = self._model_hot_cache_budgets
+        if budgets is not None:
+            budgets.set_model_max_bytes(
+                model_id, self._model_hot_cache_limit(budgets, settings)
+            )
 
     def _current_ceiling(self) -> int:
         """Resolve the current memory ceiling via the enforcer callback.
@@ -1856,6 +1915,7 @@ class EnginePool:
         ]
         for mid in stale:
             del self._entries[mid]
+        self.close_kept_caches(self.kept_cache_managers().keys() - self._entries.keys())
         if gguf_root is not None:
             # Loaded models keep their folder until they unload.
             in_use = [
@@ -2976,8 +3036,14 @@ class EnginePool:
         *,
         reason: str = "manual unload",
         abort_active: bool = True,
+        keep_cache: bool | None = None,
     ) -> bool:
         """Unload now when idle, otherwise abort and unload after quiescence.
+
+        With ``keep_cache`` the model's paged SSD cache manager outlives the
+        engine and is reattached when the model loads again, so its hot cache
+        survives the unload. Drop it with ``drop_kept_cache``. None follows the
+        model's ``keep_hot_cache_on_unload`` setting, as every other unload does.
 
         Returns True when the engine was unloaded before this call returned and
         False when teardown was queued. New acquisitions are rejected while the
@@ -2993,6 +3059,7 @@ class EnginePool:
                     model_id,
                     f"Model '{model_id}' is still loading and cannot be unloaded yet",
                 )
+            entry.keep_cache_on_unload = keep_cache
             if self._entry_is_quiescent(entry):
                 await self._unload_engine(model_id)
                 return True
@@ -3440,6 +3507,13 @@ class EnginePool:
                         if await self._release_kept_turn_caches(model_id) or dropped:
                             continue
                     victim = self._find_lru_victim()
+                    if await self._release_kept_cache_for_load(
+                        model_id,
+                        projected - evict_target,
+                        last_resort=victim is None,
+                    ):
+                        evicted_any = True
+                        continue
                     if victim is not None:
                         logger.info(
                             f"Evicting '{victim}' to fit '{model_id}' "
@@ -3985,6 +4059,11 @@ class EnginePool:
                 evicted_any = True
                 evicted_count += 1
 
+    def _detach_model_hot_cache(self, model_id: str) -> None:
+        budgets = self._model_hot_cache_budgets
+        if budgets is not None:
+            budgets.detach(model_id)
+
     def _hot_cache_bytes(self) -> int:
         budget = getattr(self._scheduler_config, "hot_cache_budget", None)
         if budget is None:
@@ -4422,12 +4501,14 @@ class EnginePool:
 
         # Clear engine reference before settle barrier
         entry.engine = None
+        self._detach_model_hot_cache(model_id)
         entry.last_access = 0.0
         entry.actual_size = None
         entry.drafter_error = None
         entry.abort_requested = False
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
+        entry.keep_cache_on_unload = None
         entry.runtime_settings_signature = None
         entry.runtime_estimated_size = None
         entry.runtime_settle_size = None
@@ -4780,6 +4861,13 @@ class EnginePool:
             # right values when it builds `SchedulerConfig` internally.
             self._scheduler_config.model_name = model_id
             self._scheduler_config.model_path = entry.model_path
+            weights = await asyncio.to_thread(weights_revision, entry.model_path)
+            self._scheduler_config.paged_ssd_cache_keeper = partial(
+                self._keep_ssd_cache, model_id, weights
+            )
+            self._scheduler_config.paged_ssd_cache_taker = partial(
+                self._take_kept_ssd_cache, model_id, weights
+            )
 
             # Native MTP forces LM-only dispatch even for VLM models. Vision
             # encoder weights are ignored because the patched mtp_forward only
@@ -4803,6 +4891,17 @@ class EnginePool:
             deployment = deployment if effective_type in _CLUSTER_ENGINE_TYPES else None
             scheduler_config = copy.copy(self._scheduler_config)
             _set_concurrency_limits(scheduler_config, self._concurrency_limit(model_id))
+            budgets = self._model_hot_cache_budgets
+            scheduler_config.hot_cache_model_budget = (
+                budgets.attach(
+                    model_id, self._model_hot_cache_limit(budgets, model_settings)
+                )
+                if budgets is not None
+                and engine is None
+                and deployment is None
+                and effective_type in ("batched", "vlm")
+                else None
+            )
             # Decision models never decode, so speculative decoding settings
             # saved for the same checkpoint do not apply.
             if (
@@ -5267,6 +5366,7 @@ class EnginePool:
             # strand the weights until a process restart (#2307).
             if self._entries.get(model_id) is not entry:
                 entry_detached = True
+                self._detach_model_hot_cache(model_id)
                 logger.warning(
                     f"Registry entry for '{model_id}' changed during load; "
                     f"releasing the freshly loaded engine "
@@ -5381,6 +5481,7 @@ class EnginePool:
             if not load_completed:
                 entry.runtime_estimated_size = None
                 entry.runtime_settle_size = None
+                self._detach_model_hot_cache(model_id)
             self._wake_process_memory_enforcer()
 
     async def preload_pinned_models(self) -> None:
@@ -5424,9 +5525,102 @@ class EnginePool:
                         await self._unload_engine(model_id)
                     except Exception as e:
                         logger.error(f"Error unloading {model_id} during shutdown: {e}")
+        await asyncio.to_thread(self.close_kept_caches)
 
         shutdown_mlx_executor()
         logger.info("Engine pool shutdown complete")
+
+    def _keeps_cache_on_unload(self, model_id: str) -> bool:
+        entry = self._entries.get(model_id)
+        if entry is None:
+            return False
+        if entry.keep_cache_on_unload is not None:
+            return entry.keep_cache_on_unload
+        return (
+            self._model_hot_cache_budgets is not None
+            and self._settings_manager is not None
+            and self._settings_manager.get_settings(model_id).keep_hot_cache_on_unload
+        )
+
+    def _keep_ssd_cache(
+        self, model_id: str, weights: str | None, manager: Any, key: Any
+    ) -> bool:
+        """Scheduler shutdown hook: take the manager when the unload keeps it."""
+        if key is None or not self._keeps_cache_on_unload(model_id):
+            return False
+        with self._kept_ssd_caches_lock:
+            previous = self._kept_ssd_caches.pop(model_id, None)
+            self._kept_ssd_caches[model_id] = ((weights, key), manager)
+        if previous is not None:
+            previous[1].close()
+        return True
+
+    def _take_kept_ssd_cache(
+        self, model_id: str, weights: str | None, key: Any
+    ) -> Any | None:
+        """Scheduler init hook: hand back a kept manager with the same cache key."""
+        with self._kept_ssd_caches_lock:
+            kept = self._kept_ssd_caches.pop(model_id, None)
+        if kept is None:
+            return None
+        kept_key, manager = kept
+        if kept_key != (weights, key):
+            logger.info(
+                "Dropping the kept cache for %s: its files or cache layout changed",
+                model_id,
+            )
+            manager.close()
+            return None
+        return manager
+
+    def kept_cache_managers(self) -> dict[str, Any]:
+        """Cache managers of unloaded models by model id, oldest unload first."""
+        with self._kept_ssd_caches_lock:
+            return {mid: manager for mid, (_, manager) in self._kept_ssd_caches.items()}
+
+    def close_kept_caches(self, model_ids: Collection[str] | None = None) -> None:
+        """Close kept caches, all by default. Unsaved blocks go to the SSD first."""
+        with self._kept_ssd_caches_lock:
+            closing = [
+                self._kept_ssd_caches.pop(mid)[1]
+                for mid in list(self._kept_ssd_caches)
+                if model_ids is None or mid in model_ids
+            ]
+        for manager in closing:
+            manager.close()
+
+    async def _release_kept_cache_for_load(
+        self, model_id: str, shortfall: int, *, last_resort: bool
+    ) -> bool:
+        """Close the oldest kept cache of another model to make room for a load.
+
+        Weights are slow to reload and caches are light, so while an idle model
+        can still be evicted this only acts when kept caches alone cover
+        ``shortfall``.
+        """
+        held = {
+            mid: manager.get_stats().hot_cache_size_bytes
+            for mid, manager in self.kept_cache_managers().items()
+            if mid != model_id
+        }
+        oldest = next((mid for mid, size in held.items() if size > 0), None)
+        if oldest is None or not (last_resort or sum(held.values()) >= shortfall):
+            return False
+        logger.info("Dropping the kept cache of '%s' to load '%s'", oldest, model_id)
+        await asyncio.to_thread(self.close_kept_caches, {oldest})
+        await asyncio.to_thread(release_free_malloc_memory)
+        return True
+
+    def drop_kept_cache(self, model_id: str) -> int | None:
+        """Clear and close a kept cache. Returns entries cleared, None if none kept."""
+        with self._kept_ssd_caches_lock:
+            kept = self._kept_ssd_caches.pop(model_id, None)
+        if kept is None:
+            return None
+        manager = kept[1]
+        cleared = manager.clear_hot_cache()
+        manager.close()
+        return cleared
 
     def get_status(self) -> dict:
         """
@@ -5436,6 +5630,7 @@ class EnginePool:
             Dictionary with pool status information
         """
         models = []
+        kept = self.kept_cache_managers()
         for mid, e in sorted(self._entries.items()):
             deployment = self._distributed_deployment_for_entry(e)
             actual_size = e.actual_size
@@ -5482,6 +5677,9 @@ class EnginePool:
                     "source_path": e.source_path,
                     "last_access": e.last_access if e.last_access > 0 else None,
                     "drafter_error": e.drafter_error,
+                    "kept_hot_cache_bytes": (
+                        kept[mid].get_stats().hot_cache_size_bytes if mid in kept else 0
+                    ),
                 }
             )
         return {
