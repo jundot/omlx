@@ -18,13 +18,21 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3_5 as lm_q35
 from mlx_vlm.models import qwen3_5 as vlm_q35
+from mlx_vlm.models.cache import ArraysCache
+from mlx_vlm.models.qwen3_5.config import TextConfig
 from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
 from mlx_vlm.utils import load_model
 
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
-from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+from omlx.patches.mlx_vlm_mtp import (
+    apply_mlx_vlm_mtp_runtime_patch,
+    qwen35_vlm_runtime,
+)
 from omlx.speculative import vlm_mtp
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from omlx.utils.sampling import make_sampler
+from tests.test_mtp_prompt_priming import TINY_CONFIG
 from tests.test_oq import _qwen3_5_stream_source
 
 
@@ -1257,3 +1265,134 @@ def test_buffered_rotating_cache_rolls_back_by_trimming(kept):
     ring_transaction = start_speculative_cache([ring], 4)
     assert ring_transaction._rotating
     ring_transaction.abort()
+
+
+def test_dense_vlm_runtime_declares_wide_copy_caps(monkeypatch):
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", True)
+    monkeypatch.setattr(
+        "omlx.patches.mlx_vlm_mtp.is_mtp_attach_enabled", lambda: True
+    )
+
+    class FakeLanguageModel:
+        def __init__(self, args, config=None):
+            self.args = args
+            self.config = config
+            self.model = SimpleNamespace(layers=[object()])
+
+        def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
+            return None
+
+    q35_lang = SimpleNamespace(
+        LanguageModel=FakeLanguageModel,
+        MTPModule=lambda args: SimpleNamespace(args=args),
+    )
+    qwen35_vlm_runtime._patch_vlm_language_model(q35_lang)
+    lm = q35_lang.LanguageModel(
+        SimpleNamespace(mtp_num_hidden_layers=1, tie_word_embeddings=True),
+        config=None,
+    )
+    assert lm._omlx_mtp_max_verify_rows == 256
+    assert lm._omlx_mtp_wide_copy_rows == 256
+    assert lm._omlx_mtp_wide_after_one_window is True
+
+    adapter = SimpleNamespace(_language_model=lm)
+    assert mtp_bg._wide_copy_rows(adapter) == 256
+
+    source = list(range(1000, 2000))
+    sampled_batch = SimpleNamespace(
+        model=adapter,
+        tokens=[source + source[:12]],
+        max_tokens=[4096],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.6, top_p=0.95)],
+        fallback_sampler=None,
+    )
+    greedy_batch = SimpleNamespace(
+        model=adapter,
+        tokens=[source + source[:12]],
+        max_tokens=[4096],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=0.0)],
+        fallback_sampler=None,
+    )
+    assert mtp_bg._widest_copy(sampled_batch, SimpleNamespace(batch_rows=1), []) == 255
+    assert mtp_bg._widest_copy(greedy_batch, SimpleNamespace(batch_rows=1), []) == 15
+    assert mtp_bg._widest_copy(sampled_batch, SimpleNamespace(batch_rows=2), []) == 31
+    assert mtp_bg._widest_copy(greedy_batch, SimpleNamespace(batch_rows=2), []) == 31
+
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
+    widths = []
+    for _ in range(4):
+        copied = mtp_bg._context_copy_drafts(sampled_batch, state, [])
+        state.context_copy.observe(len(copied), len(copied))
+        sampled_batch.tokens = [sampled_batch.tokens[0] + copied]
+        widths.append(len(copied))
+    assert widths == [7, 15, 63, 255]
+
+
+@pytest.mark.parametrize(
+    ("rows", "accepted"), [(16, 0), (16, 9), (256, 0), (256, 200)]
+)
+def test_dense_vlm_wide_window_rollback_matches_clean_decode(
+    monkeypatch, rows, accepted
+):
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", True)
+    qwen35_vlm_runtime.apply()
+    mx.random.seed(123)
+    cfg = TextConfig.from_dict(
+        dict(
+            TINY_CONFIG,
+            max_position_embeddings=512,
+            mtp_num_hidden_layers=1,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+        )
+    )
+    model_cfg = SimpleNamespace(
+        vision_config=SimpleNamespace(spatial_merge_size=1),
+        image_token_id=-1,
+        video_token_id=-2,
+        vision_start_token_id=-3,
+    )
+    lm = vlm_q35.language.LanguageModel(cfg, config=model_cfg)
+    lm.eval()
+    assert rows <= lm._omlx_mtp_wide_copy_rows
+
+    prefix = mx.array([[3, 7, 11, 13]], dtype=mx.int32)
+    idx = mx.arange(rows, dtype=mx.int32)
+    draft_a = ((idx * 7 + 15) % cfg.vocab_size)[None]
+    draft_b = ((idx * 7 + 15 + (idx > accepted) * 89) % cfg.vocab_size)[None]
+    next_tok = mx.array([[42]], dtype=mx.int32)
+
+    def run_rollback(draft_block):
+        cache = lm.make_cache()
+        lm(prefix, cache=cache)
+        out = lm(draft_block, cache=cache, return_hidden=True)
+        lm.rollback_speculative_cache(cache, out.gdn_states, accepted, rows)
+        mx.eval([c.state for c in cache if isinstance(c, ArraysCache)])
+        assert all(
+            c.offset == prefix.shape[1] + accepted + 1
+            for c in cache
+            if not isinstance(c, ArraysCache)
+        )
+        gdn_states = [
+            (c.state[0], c.state[1]) for c in cache if isinstance(c, ArraysCache)
+        ]
+        nxt = lm(next_tok, cache=cache).logits
+        mx.eval(nxt)
+        return out.logits[:, : accepted + 1], gdn_states, nxt
+
+    prefix_a, states_a, next_a = run_rollback(draft_a)
+    prefix_b, states_b, next_b = run_rollback(draft_b)
+    assert mx.array_equal(prefix_a, prefix_b).item()
+    assert mx.array_equal(next_a, next_b).item()
+    for (conv_a, ssm_a), (conv_b, ssm_b) in zip(states_a, states_b):
+        assert mx.array_equal(conv_a, conv_b).item()
+        assert mx.array_equal(ssm_a, ssm_b).item()
+
+    ref_cache = lm.make_cache()
+    lm(prefix, cache=ref_cache)
+    lm(draft_a[:, : accepted + 1], cache=ref_cache)
+    ref_next = lm(next_tok, cache=ref_cache).logits
+    mx.eval(ref_next)
+    assert mx.max(mx.abs(next_a.astype(mx.float32) - ref_next.astype(mx.float32))).item() < 1e-4
