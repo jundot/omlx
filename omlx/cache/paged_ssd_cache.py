@@ -450,6 +450,12 @@ def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
         for module in modules
         if (name := type(module).__module__) in _NUMERICS_REVISIONS
     }
+    for module in modules:
+        if getattr(module, "glimmer_int8_prefill", False) is True:
+            revisions.add("glimmer-int8-attention-2")
+            if config := getattr(module, "_omlx_oq_a8_config", None):
+                revisions.add(f"glimmer-a8-min-{config.min_tokens}")
+            break
     if yarn := _yarn_revision(modules):
         revisions.add(yarn)
     # Set by cast_bf16_params_to_fp16: KV computed before the recast is bf16.

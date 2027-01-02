@@ -12,8 +12,8 @@ The shared expert runs as further tiles of the same launch.
 
 The down projection of a tile starts as soon as its gate and up are done, next
 to other experts' gate and up. It waits on a counter for a bounded time, then
-leaves its columns to the threadgroup that finishes the tile's gate and up. The M2
-runs the down projections in a launch of their own.
+leaves its columns to the threadgroup that finishes the tile's gate and up. The M1
+and the M2 run the down projections in a launch of their own.
 """
 
 from __future__ import annotations
@@ -30,10 +30,13 @@ from omlx.utils.hardware import get_apple_gpu_generation, get_gpu_core_count
 from . import live_rows
 from .qwen35_moe_router import TOPK_HEADER
 
+_M1_ROWS = 12
+M1_MOST_ROWS = 160
 _M2_ROWS = 8
 _M3_ROWS = 16
 _NAX_ROWS = 10
 _ANY_VERIFY_ROWS = 16
+M1_GENERATION = 13
 _M3_GENERATION = 15
 _ROUTE_WORDS = 4096
 _NAX_TILE_ROWS = 16
@@ -627,15 +630,17 @@ def beats_stock_kernels(
 ) -> bool:
     """Whether this GPU runs ``rows`` rows faster with the grouped launch.
 
-    The M3 has faster kernels for verify steps, but none for a ``prompt``. A verify
-    step that is not known to be ``sampled`` keeps the bits of one-row decode below
-    ``_ANY_VERIFY_ROWS`` rows.
+    The M1 and the M3 have faster kernels for verify steps, but none for a
+    ``prompt`` of these sizes. A verify step that is not known to be ``sampled``
+    keeps the bits of one-row decode below ``_ANY_VERIFY_ROWS`` rows.
     """
     if is_nax_available():
         ultra = (get_gpu_core_count() or 0) >= _ULTRA_CORES
         fewest = _NAX_ROWS if ultra else _M2_ROWS
     elif matrix_rows_qmm.runs_here():
         fewest = _M2_ROWS
+    elif prompt and get_apple_gpu_generation() == M1_GENERATION:
+        return _M1_ROWS <= rows <= min(M1_MOST_ROWS, _ROUTE_WORDS // experts * 32)
     elif prompt and get_apple_gpu_generation() == _M3_GENERATION:
         fewest = _M3_ROWS
     else:
@@ -723,7 +728,7 @@ def grouped_rows(x, logits, top_k: int, routed, shared, formats):
     routing = [routes, tiles, tile_count]
     gate_up_inputs = [x, *routing, *gate_up, *shared_gate_up]
     inner_shape, output_shape = (rows, top_k + 1, inner), (rows, top_k + 1, hidden)
-    if matrix_rows_qmm.runs_here():
+    if matrix_rows_qmm.runs_here() or get_apple_gpu_generation() == M1_GENERATION:
         inner_rows, gate = run_gate_up(
             inputs=gate_up_inputs,
             template=template,

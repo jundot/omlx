@@ -55,10 +55,12 @@ from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
 from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
+    QWEN4_MOE_MODEL_TYPES,
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
     ced_prefill_on,
+    glimmer_int8_attention_on,
     is_qwen4_exp_model_type,
     oq_a8_model_supported,
     specprefill_draft,
@@ -79,9 +81,11 @@ from ..patches.mistral_large5 import a8 as mistral_large5_a8
 from ..patches.mistral_large5 import loading as mistral_large5_loading
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
+from ..patches.mlx_vlm_muse_glimmer_compat import int8_prefill
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
 from ..patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
+from ..patches.trusted_remote_code import remote_code_trust
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
 from ..reasoning_effort import (
@@ -425,7 +429,7 @@ def _apply_qwen4_moe_reasoning_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
 ) -> None:
-    if model_type != "qwen4_moe":
+    if model_type not in QWEN4_MOE_MODEL_TYPES:
         return
     effort = template_kwargs.get("reasoning_effort")
     if not isinstance(effort, str):
@@ -1896,11 +1900,9 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
 
 
 _MEDIA_TOKEN = re.compile(r"\W.*(?:image|img|video|audio|vision).*\W", re.IGNORECASE)
-_KEEPS_LITERAL_MEDIA_TOKENS = INKLING2_MODEL_TYPES | {
-    "deepseek_v41",
-    "qwen4_moe",
-    "unlimited-ocr",
-}
+_KEEPS_LITERAL_MEDIA_TOKENS = (
+    INKLING2_MODEL_TYPES | QWEN4_MOE_MODEL_TYPES | {"deepseek_v41", "unlimited-ocr"}
+)
 
 
 def _literal_media_token_pattern(
@@ -1940,6 +1942,17 @@ def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
         changed = any(new is not old for new, old in zip(escaped_items, value))
         return escaped_items if changed else value
     return value
+
+
+@contextlib.contextmanager
+def _media_rejections_as_invalid_request():
+    try:
+        yield
+    except ValueError as exc:
+        # mlx-vlm: prepare_inputs re-raises every processor exception as ValueError.
+        if not isinstance(exc.__context__, (ValueError, type(None))):
+            raise
+        raise InvalidRequestError(str(exc), field="messages") from exc
 
 
 class VLMBatchedEngine(BaseEngine):
@@ -2268,6 +2281,7 @@ class VLMBatchedEngine(BaseEngine):
         # while ensuring no concurrent Metal operations. See issue #85.
         from ..engine_core import get_mlx_executor
 
+        @remote_code_trust(self._trust_remote_code)
         def _load_vlm_sync():
             _patch_video_processor_bug()
             apply_pixtral_torch_free_patch()
@@ -2382,7 +2396,12 @@ class VLMBatchedEngine(BaseEngine):
                 if model_type == "bailing_moe_v3_vl":
                     from ..patches.bailing_moe_v3_vl import vlm as ling_vl
 
-                    return ling_vl.load(self._model_name)
+                    return ling_vl.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                    )
                 if model_type == "muse_spark":
                     return muse_spark_model.load(
                         self._model_name,
@@ -2431,7 +2450,7 @@ class VLMBatchedEngine(BaseEngine):
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
-        if self.model_type == "qwen4_moe":
+        if self.model_type in QWEN4_MOE_MODEL_TYPES:
             install_segment_chat(self._processor)
 
         from ..models.vlm import restore_bonsai_quantized_modules
@@ -3138,12 +3157,21 @@ class VLMBatchedEngine(BaseEngine):
                 # The model itself is what gets opted in: the patch tags its
                 # modules, so a model loaded with the setting off is never
                 # routed even though the class wrapper is process-wide.
-                apply_qwen35_oq_a8_patch(
+                applied = apply_qwen35_oq_a8_patch(
                     self._vlm_model,
                     min_tokens=int(
                         getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                     ),
                 )
+                if (
+                    applied
+                    and self.model_type == "muse_glimmer"
+                    and glimmer_int8_attention_on(self._model_settings)
+                ):
+                    count = await loop.run_in_executor(
+                        get_mlx_executor(), int8_prefill.enable, self._vlm_model
+                    )
+                    logger.info("Glimmer INT8 prefill attention on %d layers", count)
             except Exception:
                 logger.debug("oQ A8 prefill patch not applied", exc_info=True)
 
@@ -4664,6 +4692,8 @@ class VLMBatchedEngine(BaseEngine):
         """
         from mlx_vlm.utils import load_audio as _load_audio
         from mlx_vlm.utils import prepare_inputs
+
+        prepare_inputs = _media_rejections_as_invalid_request()(prepare_inputs)
 
         num_images = len(images)
         num_audios = len(audio) if audio else 0

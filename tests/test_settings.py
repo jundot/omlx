@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.settings module."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -12,6 +13,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from omlx.admin import routes as admin_routes
+from omlx.model_settings import InitialSettingsResult
 from omlx.settings import (
     BURST_DECODE_MODES,
     DEFAULT_BURST_DECODE_MODE,
@@ -479,6 +482,40 @@ class TestModelSettings:
 
         assert pool.single_model_mode is True
         assert GlobalSettings.load(base_path=tmp_path).model.single_model_mode is True
+
+    @pytest.mark.parametrize(
+        "field, blank",
+        [("model_dirs", False), ("model_dir", False), ("model_dir", True)],
+    )
+    def test_admin_update_normalizes_model_directories(
+        self, tmp_path, monkeypatch, field, blank
+    ):
+        monkeypatch.delenv("OMLX_MODEL_DIR", raising=False)
+        custom_dir = tmp_path / "custom"
+        expected = [str(tmp_path / "models" if blank else custom_dir)]
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.huggingface.hf_cache_enabled = False
+        gs.model.model_dirs = [str(tmp_path / "old")]
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.chdir(tmp_path)
+        applied = []
+
+        async def fake_apply_model_dirs(effective_dirs):
+            applied.append(effective_dirs)
+            return True, "", InitialSettingsResult([], [])
+
+        monkeypatch.setattr(
+            admin_routes, "_apply_model_dirs_runtime", fake_apply_model_dirs
+        )
+        value = " " if blank else f" {custom_dir} "
+        request = admin_routes.GlobalSettingsRequest(
+            **{field: [value] if field == "model_dirs" else value}
+        )
+
+        asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+
+        assert applied == [expected]
+        assert GlobalSettings.load(base_path=tmp_path).model.model_dirs == expected
 
     def test_from_dict_backward_compat(self):
         """Test from_dict migrates old model_dir to model_dirs."""

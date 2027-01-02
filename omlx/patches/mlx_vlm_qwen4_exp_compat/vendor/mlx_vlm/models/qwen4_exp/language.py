@@ -274,6 +274,7 @@ class _QSAIndexerCache:
     """
 
     index_step = 8192
+    _omlx_trims_exactly = True
 
     def _init_indexer_cache(self):
         self._index_keys = None

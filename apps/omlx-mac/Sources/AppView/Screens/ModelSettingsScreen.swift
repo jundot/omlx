@@ -95,6 +95,9 @@ struct ModelSettingsScreen: View {
                 }
             }
         case .memory:
+            if vm.skipVisionEncoderSupported {
+                SkipVisionEncoderGroup(vm: vm, client: services.client)
+            }
             EnginePage(vm: vm) { MemorySavingSection(vm: vm, client: services.client) }
         case .advanced:
             AdvancedPage(vm: vm, client: services.client)
@@ -976,11 +979,10 @@ private struct TopPage: View {
     private func pageRow(
         _ page: ModelSettingsPage, symbol: String, gradient: [Color], isLast: Bool = false
     ) -> some View {
-        let enginePage = page == .acceleration || page == .memory || page == .experimental
         return NavRow(label: page.title,
                       value: vm.summary(for: page),
                       isLast: isLast,
-                      isDimmed: enginePage && !vm.effectiveExternalEngine.isEmpty,
+                      isDimmed: vm.isUnused(page),
                       action: { open(page) }) {
             Squircle(systemSymbol: symbol, gradient: gradient)
         }
@@ -1827,6 +1829,28 @@ private struct PrefillAcceleratorGroup: View {
     }
 }
 
+private struct SkipVisionEncoderGroup: View {
+    @Bindable var vm: ModelSettingsScreenVM
+    let client: OMLXClient
+
+    var body: some View {
+        ListGroup {
+            Row(label: String(localized: "settings.memory.skip_vision_encoder.label",
+                              defaultValue: "Skip Vision Encoder",
+                              comment: "Row label for the toggle that loads a vision model without its vision encoder"),
+                sublabel: String(localized: "settings.memory.skip_vision_encoder.sub",
+                                 defaultValue: "Image and video input stops working. Frees about \(formatBytes(vm.visionEncoderBytes)).",
+                                 comment: "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees"),
+                isLast: true) {
+                RowSwitch(isOn: vm.bind($vm.skipVisionEncoder, save: {
+                    Task { await vm.save(.skipVisionEncoder, client: client) }
+                }))
+            }
+        }
+        .padding(.top, 14)
+    }
+}
+
 private struct MemorySavingSection: View {
     @Bindable var vm: ModelSettingsScreenVM
     let client: OMLXClient
@@ -1867,24 +1891,12 @@ private struct MemorySavingSection: View {
                                  defaultValue: "Required because resident loading exceeds the configured model-memory limit.",
                                  comment: "Sublabel when SSD N-gram offload is forced by memory limits")
                         : String(localized: "settings.memory.ssd_ngram_offload.sub",
-                                 defaultValue: "Keeps the large N-gram table (Qwen4 PLE or DeepSeek V4.1 Engram) on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
+                                 defaultValue: "Keeps the large N-gram table on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
                                  comment: "Sublabel for the shared SSD N-gram offload toggle")) {
                     RowSwitch(isOn: vm.bind($vm.ssdNgramOffload, save: {
                         Task { await vm.save(.ssdNgramOffload, client: client) }
                     }))
                     .disabled(vm.ssdNgramOffloadForced)
-                }
-            }
-            if vm.skipVisionEncoderSupported {
-                Row(label: String(localized: "settings.memory.skip_vision_encoder.label",
-                                  defaultValue: "Skip Vision Encoder",
-                                  comment: "Row label for the toggle that loads a vision model without its vision encoder"),
-                    sublabel: String(localized: "settings.memory.skip_vision_encoder.sub",
-                                     defaultValue: "Image and video input stops working. Frees about \(formatBytes(vm.model?.visionEncoderBytes ?? 0)).",
-                                     comment: "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees")) {
-                    RowSwitch(isOn: vm.bind($vm.skipVisionEncoder, save: {
-                        Task { await vm.save(.skipVisionEncoder, client: client) }
-                    }))
                 }
             }
             if vm.moeExpertOffloadSupported {
@@ -2482,7 +2494,7 @@ private struct AccelerationSection: View {
     private var a8PrefillSublabel: String {
         if let reason = vm.a8PrefillConflictReason { return reason }
         let text = String(localized: "settings.experimental.qwen_oq_a8.sub",
-                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
+                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. On some models, long prompts also use INT8 attention. Cannot be combined with ANE prefill. Applies after the model reloads.",
                       comment: "Sublabel describing the oQ INT8-activation prefill kernels")
         guard vm.model?.a8PrefillSupported != true, !vm.prefillHelperNodeID.isEmpty else {
             return text

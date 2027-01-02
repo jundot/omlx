@@ -1356,9 +1356,7 @@ _SAFETENSORS_DTYPE_BYTES = {
 }
 
 
-def _vision_weight_bytes(
-    model_path: Path, prefixes: tuple[str, ...] = _VISION_WEIGHT_PREFIXES
-) -> int:
+def _vision_weight_bytes(model_path: Path, config_model_type: str = "") -> int:
     """Sum tensor bytes under known vision prefixes from safetensors headers.
 
     Reads only each shard's JSON header (dtype x shape per tensor), never the
@@ -1366,6 +1364,11 @@ def _vision_weight_bytes(
     """
     import struct
 
+    prefixes = (
+        GLIMMER_VISION_PREFIXES
+        if config_model_type == "muse_glimmer"
+        else _VISION_WEIGHT_PREFIXES
+    )
     total = 0
     for shard in _safetensors_without_consolidated_copy(model_path):
         try:
@@ -1404,12 +1407,7 @@ def estimate_text_only_model_size(
     :func:`estimate_model_size`.
     """
     try:
-        prefixes = (
-            GLIMMER_VISION_PREFIXES
-            if config_model_type == "muse_glimmer"
-            else _VISION_WEIGHT_PREFIXES
-        )
-        vision_bytes = _vision_weight_bytes(model_path, prefixes)
+        vision_bytes = _vision_weight_bytes(model_path, config_model_type)
         if vision_bytes <= 0:
             return 0
         full = estimate_model_size(model_path)
@@ -2128,6 +2126,7 @@ def _register_gguf_model(
             model_type=model_type,
             engine_type="vlm" if model_type == "vlm" else "batched",
             estimated_size=gguf.model_size(model),
+            text_only_size=gguf.parts_size(model) if model_type == "vlm" else 0,
             config_model_type=config.get("model_type", ""),
             thinking_default=detect_thinking_default(folder, template_text),
             preserve_thinking_default=detect_preserve_thinking(folder, template_text),

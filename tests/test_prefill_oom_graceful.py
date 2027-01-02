@@ -785,8 +785,6 @@ def test_qwen4_released_overhead_does_not_shrink_chunks_to_the_floor():
         Scheduler._record_chunk_transient(
             ns,
             n_tokens,
-            0,
-            0,
             peak_growth_bytes=delta_mb * 1024**2,
             request_id="earlier",
             loop_label="incident-replay",
@@ -823,8 +821,6 @@ def test_qwen4_mask_dense_chunk_does_not_poison_gathered_admission():
     Scheduler._record_chunk_transient(
         ns,
         2048,
-        0,
-        0,
         peak_growth_bytes=int(28_164.64 * 1024**2),
         request_id="dense-prefix",
         loop_label="incident-replay",
@@ -869,6 +865,22 @@ def test_non_qwen4_prediction_keeps_existing_measured_rate_behavior():
     predicted = ns._predicted_chunk_transient(2048, 188_416)
 
     assert predicted >= 20 * _GB / 1600 * 2048
+
+
+@pytest.mark.parametrize("widest", [(8192, 2973), (4092, 1500)])
+def test_a_narrow_chunk_does_not_set_the_price_of_a_wide_one(widest):
+    ns = _throttle_ctx(current=12 * _GB, hard=30 * _GB)
+    ns._fake_current = 12 * _GB
+    for n_tokens, peak_mb in (widest, (128, 241)):
+        Scheduler._record_chunk_transient(
+            ns,
+            n_tokens,
+            request_id="r",
+            loop_label="test",
+            peak_growth_bytes=peak_mb * 1024**2,
+        )
+
+    assert _call(ns, 8192) == 8192
 
 
 def test_qwen4_route_and_reclaim_accounting_are_model_scoped():
@@ -918,11 +930,10 @@ def test_adaptive_throttle_charges_recently_reclaimed_footprint():
 
     ns._record_chunk_transient(
         512,
-        100 * _GB,
-        100 * _GB - released,
         request_id="r",
         loop_label="test",
         requested_step=512,
+        peak_growth_bytes=-released,
     )
 
     assert _call(ns, 2048, kv_len=147_680) < 2048
@@ -1054,11 +1065,10 @@ def test_predicted_transient_does_not_double_count_reclaim_covered_by_raw():
     )
     ns._record_chunk_transient(
         512,
-        100 * _GB,
-        100 * _GB - released,
         request_id="r",
         loop_label="test",
         requested_step=512,
+        peak_growth_bytes=-released,
     )
 
     predicted = ns._predicted_chunk_transient(512, 186_368)
@@ -1076,11 +1086,10 @@ def test_sub_floor_tail_release_is_charged():
 
     ns._record_chunk_transient(
         17,
-        100 * _GB,
-        100 * _GB - released,
         request_id="r",
         loop_label="test",
         requested_step=2048,
+        peak_growth_bytes=-released,
     )
 
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
@@ -1088,15 +1097,13 @@ def test_sub_floor_tail_release_is_charged():
 
 def test_a_chunk_beside_a_foreign_pool_does_not_lower_the_learned_cost():
     ns = _throttle_ctx(current=50 * _GB, hard=119 * _GB)
-    for unowned in (0, _GB):
+    for _ in range(2):
         Scheduler._record_chunk_transient(
             ns,
             2048,
-            0,
-            2 * _GB,
             request_id="r",
             loop_label="test",
-            unowned_pool_bytes=unowned,
+            peak_growth_bytes=2 * _GB,
         )
     learned = ns._prefill_transient_tracker.bytes_per_token_for(False)
     assert learned == 2 * _GB / 2048
@@ -1111,11 +1118,10 @@ def test_skipped_positive_sample_clears_reclaim_charge():
     )
     ns._record_chunk_transient(
         512,
-        100 * _GB,
-        100 * _GB - released,
         request_id="r",
         loop_label="test",
         requested_step=512,
+        peak_growth_bytes=-released,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
 
@@ -1123,11 +1129,10 @@ def test_skipped_positive_sample_clears_reclaim_charge():
     # footprint recovered, so the one-shot charge must not stay armed.
     ns._record_chunk_transient(
         17,
-        94 * _GB,
-        99 * _GB,
         request_id="r",
         loop_label="test",
         requested_step=2048,
+        peak_growth_bytes=5 * _GB,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == 0
 
@@ -1142,21 +1147,19 @@ def test_speed_partial_positive_clears_reclaim_charge():
     )
     ns._record_chunk_transient(
         512,
-        100 * _GB,
-        100 * _GB - released,
         request_id="r",
         loop_label="test",
         requested_step=512,
+        peak_growth_bytes=-released,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == released
 
     ns._record_chunk_transient(
         256,
-        94 * _GB,
-        99 * _GB,
         request_id="r",
         loop_label="test",
         requested_step=512,
+        peak_growth_bytes=5 * _GB,
     )
     assert ns._prefill_transient_tracker.recent_reclaim_bytes == 0
 
@@ -1173,19 +1176,17 @@ def test_record_chunk_transient_skips_tail_samples():
 
     ns._record_chunk_transient(
         64,
-        0,
-        32 * 1024**2,
         request_id="req-tail",
         loop_label="unit",
+        peak_growth_bytes=32 * 1024**2,
     )
     assert tracker.samples == 0
 
     ns._record_chunk_transient(
         256,
-        0,
-        32 * 1024**2,
         request_id="req-full",
         loop_label="unit",
+        peak_growth_bytes=32 * 1024**2,
     )
     assert tracker.samples == 1
     assert tracker.last_delta_bytes == 32 * 1024**2
@@ -1204,12 +1205,24 @@ def test_record_chunk_transient_marks_floor_samples_only():
     )
 
     # First sample is always excluded from the max (seed noise).
-    ns._record_chunk_transient(32, 0, 100, request_id="r", loop_label="unit")
+    ns._record_chunk_transient(
+        32, request_id="r", loop_label="unit", peak_growth_bytes=100
+    )
     # Big chunk: EWMA only, never the max.
-    ns._record_chunk_transient(2048, 0, 3 * 1024**3, request_id="r", loop_label="unit")
+    ns._record_chunk_transient(
+        2048,
+        request_id="r",
+        loop_label="unit",
+        peak_growth_bytes=3 * 1024**3,
+    )
     assert tracker.observed_max_bytes == 0
     # Floor chunk: enters the max.
-    ns._record_chunk_transient(32, 0, 200 * 1024**2, request_id="r", loop_label="unit")
+    ns._record_chunk_transient(
+        32,
+        request_id="r",
+        loop_label="unit",
+        peak_growth_bytes=200 * 1024**2,
+    )
     assert tracker.observed_max_bytes == 200 * 1024**2
 
 
@@ -1230,21 +1243,19 @@ def test_record_chunk_transient_skips_partial_speed_sample():
     full_delta = 512 * 1024**2
     ns._record_chunk_transient(
         2048,
-        0,
-        full_delta,
         request_id="req-full",
         loop_label="unit",
         requested_step=2048,
+        peak_growth_bytes=full_delta,
     )
     baseline_ewma = tracker.bytes_per_token
 
     ns._record_chunk_transient(
         185,
-        0,
-        int(10497.1 * 1024 * 185),
         request_id="req-tail",
         loop_label="unit",
         requested_step=2048,
+        peak_growth_bytes=int(10497.1 * 1024 * 185),
     )
 
     assert tracker.samples == 1
@@ -1273,20 +1284,18 @@ def test_record_chunk_transient_keeps_full_speed_spike_as_last_sample():
 
     ns._record_chunk_transient(
         2048,
-        0,
-        256 * 1024**2,
         request_id="req-baseline",
         loop_label="unit",
         requested_step=2048,
+        peak_growth_bytes=256 * 1024**2,
     )
     spike = 3 * 1024**3
     ns._record_chunk_transient(
         2048,
-        0,
-        spike,
         request_id="req-spike",
         loop_label="unit",
         requested_step=2048,
+        peak_growth_bytes=spike,
     )
 
     assert tracker.samples == 2
@@ -1316,12 +1325,11 @@ def test_record_chunk_transient_keeps_partial_context_sample():
     partial_delta = 128 * 1024**2
     ns._record_chunk_transient(
         512,
-        0,
-        partial_delta,
         request_id="req-context",
         loop_label="unit",
         requested_step=2048,
         throttled=True,
+        peak_growth_bytes=partial_delta,
     )
 
     assert tracker.samples == 1
@@ -1336,7 +1344,12 @@ def test_cut_short_chunk_prices_only_its_own_width():
         ns = _throttle_ctx(current=17 * _GB, hard=22 * _GB)
         for n, step, delta in samples:
             Scheduler._record_chunk_transient(
-                ns, n, 0, delta, request_id="r", loop_label="t", requested_step=step
+                ns,
+                n,
+                request_id="r",
+                loop_label="t",
+                requested_step=step,
+                peak_growth_bytes=delta,
             )
         cost = ns._predicted_chunk_transient(width, 0)
         return cost / mib / Scheduler._PREFILL_TRANSIENT_SAFETY
@@ -1499,7 +1512,7 @@ def test_prefill_reserve_keeps_room_for_a_floor_chunk():
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
 
 
-def test_chunk_sample_keeps_compressed_graphics_out_of_cpu(monkeypatch):
+def test_non_graphics_footprint_excludes_compressed_graphics(monkeypatch):
     info = SimpleNamespace(
         phys_footprint=20 * _GB,
         ledger_tag_graphics_footprint=12 * _GB,
@@ -1507,10 +1520,7 @@ def test_chunk_sample_keeps_compressed_graphics_out_of_cpu(monkeypatch):
     )
     sample = MagicMock(return_value=info)
     monkeypatch.setattr(proc_memory, "_read_task_vm_info", sample)
-    monkeypatch.setattr(
-        sched_mod, "get_non_graphics_footprint", proc_memory.get_non_graphics_footprint
-    )
-    assert Scheduler._chunk_memory_sample()[2] == 2 * _GB
+    assert proc_memory.get_non_graphics_footprint() == 2 * _GB
     sample.assert_called_once_with()
 
 
@@ -1625,8 +1635,6 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
     assert events[:4] == ["sync", ("reserve", 4), "adaptive", "guard"]
     ns._record_chunk_transient.assert_called_once_with(
         2,
-        11 * _GB,
-        13 * _GB + 64,
         request_id="req-prefill",
         loop_label="chunked_step",
         kv_len=0,
@@ -1634,7 +1642,6 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         throttled=False,
         gathered_core=expected_gathered,
         peak_growth_bytes=2 * _GB,
-        unowned_pool_bytes=0,
     )
 
 
@@ -1925,8 +1932,7 @@ def test_qwen4_stable_prefill_keeps_configured_chunk_size(requested):
         Scheduler._record_chunk_transient(
             ns,
             requested,
-            50 * _GB,
-            50 * _GB,
+            peak_growth_bytes=0,
             request_id="r",
             loop_label="test",
             kv_len=180_000,
@@ -1953,8 +1959,6 @@ def test_qwen4_local_reclaim_updates_next_guard_prediction(route):
     Scheduler._record_chunk_transient(
         ns,
         512,
-        50 * _GB,
-        80 * _GB,
         peak_growth_bytes=30 * _GB,
         request_id="r",
         loop_label="test",
@@ -2018,6 +2022,7 @@ def test_generic_prefill_loop_submits_chunks_with_fixed_reclaim_charge(
     # Chunk growth is read from MLX counters; hold them flat as well.
     monkeypatch.setattr(sched_mod.mx, "get_active_memory", lambda: 0)
     monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: 0)
+    monkeypatch.setattr(sched_mod.mx, "get_peak_memory", lambda: 0)
     submitted = []
 
     def forward(tokens, *args, **kwargs):
@@ -2170,6 +2175,9 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
     monkeypatch.setattr(sched_mod, "_sync_and_clear_cache", clear)
     monkeypatch.setattr(sched_mod.mx, "get_active_memory", lambda: 0)
     monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: pool[0])
+    monkeypatch.setattr(
+        sched_mod.mx, "get_peak_memory", lambda: widths[-1] * mib if widths else 0
+    )
     monkeypatch.setattr(sched_mod, "get_phys_footprint", lambda: 0)
     monkeypatch.setattr(sched_mod, "get_graphics_footprint", lambda: 0)
     original_model = ns.model
@@ -2476,8 +2484,6 @@ def test_glm5_next_flat_overhead_charges_pool_once_and_releases_on_reclaim():
     Scheduler._record_chunk_transient(
         ns,
         2047,
-        pre_bytes=0,
-        post_bytes=int(20 * _GB),
         peak_growth_bytes=int(20 * _GB),
         request_id="r",
         loop_label="test",
@@ -2646,8 +2652,6 @@ def test_v41_flat_overhead_charges_pool_once_and_releases_on_reclaim():
     Scheduler._record_chunk_transient(
         ns,
         2047,
-        pre_bytes=0,
-        post_bytes=int(12 * _GB),
         peak_growth_bytes=int(12 * _GB),
         request_id="r",
         loop_label="test",

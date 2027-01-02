@@ -18,6 +18,7 @@ from fastapi import HTTPException
 
 import omlx.engine_pool as engine_pool_module
 from omlx.admin import routes as admin_routes
+from omlx.admin.benchmark import BenchmarkRequest, BenchmarkRun, run_benchmark
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager, SharedHotCacheBudget
 from omlx.engine.batched import BatchedEngine
 from omlx.engine_core import AsyncEngineCore
@@ -26,6 +27,7 @@ from omlx.engine_pool import (
     EnginePool,
     VLMBatchedEngine,
     _qwen35_cpu_share_estimated_bytes,
+    client_disconnect_waiter,
 )
 from omlx.exceptions import (
     InsufficientMemoryError,
@@ -42,7 +44,11 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     Qwen4ExpResidencyEstimate,
 )
 from omlx.scheduler import PrefillEvictionRequest, SchedulerConfig
-from omlx.server import _load_or_wait, _server_state
+from omlx.server import (
+    ClientDisconnectTrackingMiddleware,
+    _load_or_wait,
+    _server_state,
+)
 from omlx.settings import GlobalSettings
 from tests.test_cluster_engine_pool import _deployment
 
@@ -6933,3 +6939,219 @@ class TestKeepCacheOnUnload:
 
         manager.close.assert_called_once_with()
         assert pool.kept_cache_managers() == {}
+
+
+class TestBenchmarkHold:
+    @pytest.fixture
+    def pool(self, small_mock_model_dir):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        return pool
+
+    @pytest.fixture
+    def generation(self):
+        return SimpleNamespace(
+            started=asyncio.Event(), finish=asyncio.Event(), error=None, engines=[]
+        )
+
+    @pytest.fixture(autouse=True)
+    def fake_engines(self, generation):
+        def make(*args, **kwargs):
+            engine = MagicMock(
+                start=AsyncMock(),
+                stop=AsyncMock(),
+                _engine=None,
+                scheduler=None,
+                benchmark_endpoint=None,
+            )
+            engine.has_active_requests.return_value = False
+            engine.tokenizer.encode.return_value = list(range(2048))
+            engine.tokenizer.decode.return_value = "prompt"
+
+            async def stream_generate(**kwargs):
+                generation.started.set()
+                await generation.finish.wait()
+                if generation.error:
+                    raise generation.error
+                yield SimpleNamespace(
+                    completion_tokens=1,
+                    prompt_tokens=1024,
+                    cached_tokens=0,
+                    new_text="x",
+                    finished=True,
+                    finish_reason="length",
+                )
+
+            engine.stream_generate = stream_generate
+            generation.engines.append(engine)
+            return engine
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", side_effect=make),
+            patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()),
+        ):
+            yield
+
+    def _start(self, pool, hold=True):
+        run = BenchmarkRun(
+            bench_id="bench-hold",
+            request=BenchmarkRequest(
+                model_id="model-a",
+                prompt_lengths=[1024],
+                generation_length=1,
+                hold_other_requests=hold,
+            ),
+        )
+        return run, asyncio.create_task(run_benchmark(run, pool))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("hold", [True, False])
+    async def test_new_request_waits_only_for_a_holding_run(
+        self, pool, generation, hold
+    ):
+        run, bench = self._start(pool, hold)
+        await asyncio.wait_for(generation.started.wait(), 10)
+
+        request = asyncio.create_task(pool.get_engine("model-b"))
+        await asyncio.wait({request}, timeout=0.2)
+        assert request.done() is not hold
+
+        generation.finish.set()
+        await asyncio.wait_for(bench, 10)
+        assert await asyncio.wait_for(request, 10) is generation.engines[-1]
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["error", "cancelled"])
+    async def test_held_request_continues_after_a_failed_run(
+        self, pool, generation, outcome
+    ):
+        run, bench = self._start(pool)
+        await asyncio.wait_for(generation.started.wait(), 10)
+        request = asyncio.create_task(pool.get_engine("model-b"))
+        await asyncio.sleep(0)
+
+        if outcome == "error":
+            generation.error = RuntimeError("boom")
+            generation.finish.set()
+        else:
+            bench.cancel()
+        await asyncio.wait_for(bench, 10)
+
+        assert run.status == outcome
+        assert await asyncio.wait_for(request, 10) is generation.engines[-1]
+
+    @pytest.mark.asyncio
+    async def test_unknown_model_is_rejected_without_waiting(self, pool):
+        await pool.hold_requests()
+        request = asyncio.create_task(pool.get_engine("no-such-model"))
+
+        async with pool._lock:
+            with pytest.raises(ModelNotFoundError):
+                await asyncio.wait_for(request, 1)
+
+    @pytest.mark.asyncio
+    async def test_running_request_is_not_aborted(self, pool, generation):
+        engine = await pool.get_engine("model-a", _lease=True)
+        run, bench = self._start(pool)
+        await asyncio.wait({bench}, timeout=0.3)
+
+        assert not generation.started.is_set()
+        engine.abort_all_requests.assert_not_called()
+        engine.stop.assert_not_called()
+
+        generation.finish.set()
+        await pool.release_engine("model-a")
+        await asyncio.wait_for(bench, 10)
+        engine.stop.assert_awaited_once()
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_cancel_while_waiting_keeps_the_running_model(self, pool, generation):
+        engine = await pool.get_engine("model-a", _lease=True)
+        run, bench = self._start(pool)
+        await asyncio.wait({bench}, timeout=0.3)
+        request = asyncio.create_task(pool.get_engine("model-a"))
+        await asyncio.sleep(0)
+
+        bench.cancel()
+        await asyncio.wait_for(bench, 10)
+
+        assert run.status == "cancelled"
+        assert await asyncio.wait_for(request, 10) is engine
+        engine.stop.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_while_waiting_loads_nothing(self, pool, generation):
+        await pool.get_engine("model-a", _lease=True)
+        run, bench = self._start(pool)
+        await asyncio.wait({bench}, timeout=0.3)
+
+        with patch("omlx.engine_pool.shutdown_mlx_executor"):
+            await pool.shutdown()
+        await asyncio.wait_for(bench, 10)
+
+        assert run.status == "error"
+        assert len(generation.engines) == 1
+        assert pool.loaded_model_count == 0
+
+    @pytest.mark.asyncio
+    async def test_hold_covers_a_request_already_past_it(self, pool):
+        request = asyncio.create_task(pool.get_engine("model-a"))
+        hold = asyncio.create_task(pool.hold_requests())
+
+        await asyncio.wait_for(hold, 10)
+
+        assert request.done()
+
+    @pytest.mark.asyncio
+    async def test_disconnected_client_stops_waiting_without_loading(
+        self, pool, generation
+    ):
+        gone = asyncio.Event()
+        await pool.hold_requests()
+
+        async def request():
+            client_disconnect_waiter.set((asyncio.current_task(), gone.wait))
+            spawned = asyncio.create_task(pool.get_engine("model-b"))
+            try:
+                await pool.get_engine("model-a", _lease=True)
+            except ModelLoadingError:
+                return spawned
+
+        task = asyncio.create_task(request())
+        gone.set()
+        spawned = await asyncio.wait_for(task, 10)
+        assert not spawned.done()
+        assert generation.engines == []
+        pool.release_held_requests()
+
+        assert await asyncio.wait_for(spawned, 10) is generation.engines[-1]
+        assert pool.get_entry("model-a").engine is None
+        assert pool.get_entry("model-a").in_use == 0
+
+    @pytest.mark.asyncio
+    async def test_http_disconnect_reaches_the_hold(self, pool, generation):
+        messages = asyncio.Queue()
+        outcome = []
+
+        async def app(scope, receive, send):
+            try:
+                await pool.get_engine("model-a")
+            except ModelLoadingError:
+                outcome.append("dropped")
+
+        await pool.hold_requests()
+        request = asyncio.create_task(
+            ClientDisconnectTrackingMiddleware(app)(
+                {"type": "http"}, messages.get, AsyncMock()
+            )
+        )
+        await asyncio.wait({request}, timeout=0.1)
+        assert not request.done()
+
+        await messages.put({"type": "http.disconnect"})
+        await asyncio.wait_for(request, 10)
+
+        assert outcome == ["dropped"]
+        assert generation.engines == []

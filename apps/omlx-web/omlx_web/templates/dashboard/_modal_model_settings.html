@@ -799,6 +799,20 @@
                 <!-- Memory Saving -->
                 <section id="ms-memory" class="model-settings-section mt-8" x-show="{{ ms_llm_non_diffusion }}" x-cloak>
                     <h3 class="eyebrow mb-3">{{ t('modal.model_settings.memory_label') }}</h3>
+                    <div class="{{ ms_rows }} px-4 py-3.5 mb-3" x-show="visionEncoderBytes()" x-cloak>
+                        <div class="flex items-start justify-between gap-3">
+                            <div class="min-w-0">
+                                <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.skip_vision_encoder') }}</span>
+                                <p class="text-xs text-neutral-500 mt-0.5"
+                                   x-text="window.t('modal.model_settings.skip_vision_encoder_hint').replace('{size}', formatByteCount(visionEncoderBytes()))"></p>
+                            </div>
+                            <button type="button" role="switch"
+                                    aria-label="{{ t('modal.model_settings.skip_vision_encoder') }}"
+                                    :aria-checked="modelSettings.skip_vision_encoder ? 'true' : 'false'"
+                                    @click="modelSettings.skip_vision_encoder = !modelSettings.skip_vision_encoder"
+                                    class="switch"></button>
+                        </div>
+                    </div>
                     <p x-show="effectiveExternalEngine()" x-cloak class="text-xs text-amber-700 mb-3">{{ t('modal.model_settings.external_engine_section_note') }}</p>
                     <div class="{{ ms_rows }}" :class="effectiveExternalEngine() ? 'opacity-50 pointer-events-none' : ''">
                         <!-- Per-model hot cache -->
@@ -839,21 +853,6 @@
                             </div>
                             <p x-show="modelSettings[ssdNgramOffloadKey() + '_forced']"
                                class="text-xs text-amber-700">{{ t('modal.model_settings.ssd_ngram_offload_forced') }}</p>
-                        </div>
-
-                        <div class="px-4 py-3.5" x-show="selectedModel?.skip_vision_encoder_supported" x-cloak>
-                            <div class="flex items-start justify-between gap-3">
-                                <div class="min-w-0">
-                                    <span class="text-sm font-medium text-neutral-900">{{ t('modal.model_settings.skip_vision_encoder') }}</span>
-                                    <p class="text-xs text-neutral-500 mt-0.5"
-                                       x-text="window.t('modal.model_settings.skip_vision_encoder_hint').replace('{size}', formatByteCount(selectedModel?.vision_encoder_bytes))"></p>
-                                </div>
-                                <button type="button" role="switch"
-                                        aria-label="{{ t('modal.model_settings.skip_vision_encoder') }}"
-                                        :aria-checked="modelSettings.skip_vision_encoder ? 'true' : 'false'"
-                                        @click="modelSettings.skip_vision_encoder = !modelSettings.skip_vision_encoder"
-                                        class="switch"></button>
-                            </div>
                         </div>
 
                         <!-- MoE Expert Offload -->

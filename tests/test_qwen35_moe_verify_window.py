@@ -656,6 +656,12 @@ def test_row_exact_windows_and_odd_widths_keep_the_one_row_kernels(
         (True, 17, 321, 384, False, False, False),
         (False, 15, 24, 256, False, False, True),
         (False, 16, 24, 256, False, False, False),
+        (False, 13, 11, 256, False, False, False),
+        (False, 13, 12, 256, False, False, True),
+        (False, 13, 160, 256, False, False, True),
+        (False, 13, 161, 256, False, False, False),
+        (False, 13, 128, 1024, False, False, True),
+        (False, 13, 129, 1024, False, False, False),
     ],
 )
 def test_grouped_rows_run_where_they_are_faster(

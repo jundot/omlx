@@ -30,6 +30,7 @@ _SUPPORTED_TYPES = frozenset(
         "inkling2_loop",
         "mistral_large5",
         "bailing_hybrid",
+        "bailing_moe_v3_vl",
         "ernie5_5_moe",
         "nemotron_h",
     }
@@ -102,7 +103,7 @@ def _inspect(path, signature):
         return True, ""
 
     text = raw.get("text_config", raw)
-    if kind == "bailing_hybrid":
+    if kind in ("bailing_hybrid", "bailing_moe_v3_vl"):
         count = int(text.get("num_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
@@ -170,7 +171,7 @@ def _inspect(path, signature):
             continue  # dense layer (GLM's first_k_dense_replace)
         if sparse_layers is not None and layer not in sparse_layers:
             continue  # dense layer (glm5_next's mlp_layer_types)
-        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid"):
+        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid", "bailing_moe_v3_vl"):
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind in ("qwen4_exp", "qwen4_moe", "qwen3_5_moe", "minicpmv4_7"):

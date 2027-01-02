@@ -93,6 +93,7 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    QWEN4_MOE_MODEL_TYPES,
     InitialSettingsResult,
     ModelSettings,
     ModelSettingsManager,
@@ -1192,6 +1193,11 @@ def _is_dflash_draft_model(model_info: dict) -> bool:
     return is_dflash_draft_config(config)
 
 
+def _vision_weight_size(model_info: dict) -> int:
+    text_only_size = model_info.get("text_only_size")
+    return model_info["estimated_size"] - text_only_size if text_only_size else 0
+
+
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
     """Each external engine and whether it can serve this model."""
     engine_type = model_info.get("engine_type")
@@ -1234,6 +1240,7 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
             "reason": reason,
             # The draft the engine needs that a download provides.
             "draft_repo": draft_repo,
+            "vision_encoder_bytes": _vision_weight_size(model_info),
         }
         for engine_id, label in EXTERNAL_ENGINES.items()
     ] + engines
@@ -2562,7 +2569,7 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
-    if model_type == "qwen4_moe":
+    if model_type in QWEN4_MOE_MODEL_TYPES:
         return ["off", "low", "high", "xhigh"]
     if model_type in ("mistral_large5", "nemochonk"):
         return ["low", "high", "max"]
@@ -2803,13 +2810,9 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
-        text_only_size = model_info.get("text_only_size") or 0
         vision_encoder_bytes = 0
-        if (
-            text_only_size
-            and model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES
-        ):
-            vision_encoder_bytes = model_info["estimated_size"] - text_only_size
+        if model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES:
+            vision_encoder_bytes = _vision_weight_size(model_info)
 
         model_data = {
             "id": model_id,
@@ -4098,12 +4101,16 @@ def _require_model(model_id: str):
 def _model_aliases(
     settings_manager, *, exclude_model_id: str | None = None
 ) -> dict[str, str]:
-    return {
+    aliases = {
         alias: mid
         for mid, ms in settings_manager.get_all_settings().items()
         if mid != exclude_model_id
         for alias in ms.all_aliases()
     }
+    for alias, mid in settings_manager.get_unloaded_alias_owners().items():
+        if mid != exclude_model_id:
+            aliases.setdefault(alias, mid)
+    return aliases
 
 
 def _raise_if_alias_taken(
@@ -5823,10 +5830,11 @@ async def update_global_settings(
 
     # Apply model settings
     new_dirs = None
-    if request.model_dirs is not None:
-        new_dirs = [d for d in request.model_dirs if d.strip()]
-    elif request.model_dir is not None:
-        new_dirs = [request.model_dir]
+    requested_dirs = request.model_dirs
+    if requested_dirs is None and request.model_dir is not None:
+        requested_dirs = [request.model_dir]
+    if requested_dirs is not None:
+        new_dirs = [d.strip() for d in requested_dirs if d.strip()]
 
     if new_dirs is not None:
         old_dirs = global_settings.model.model_dirs
@@ -9812,6 +9820,21 @@ async def add_to_accuracy_queue(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
             )
+        throughput = get_active_throughput_run()
+        if throughput is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A throughput benchmark is already running "
+                    f"(bench_id={throughput.bench_id}, "
+                    f"model_id={throughput.request.model_id})."
+                ),
+            )
+        if get_throughput_queue():
+            raise HTTPException(
+                status_code=409,
+                detail="Throughput benchmarks are waiting in the queue.",
+            )
 
     add_to_queue(bench_request)
 
@@ -10362,6 +10385,7 @@ async def get_active_benchmark(is_admin: bool = Depends(require_admin)):
         "model_id": run.request.model_id,
         "context_profile": run.request.context_profile.value,
         "force_lm_engine": run.request.force_lm_engine,
+        "hold_other_requests": run.request.hold_other_requests,
         # Reconnecting tabs need this to restore the disabled-dropdown UI
         # state. Never expose base_url/api_key here — model_id already
         # carries the external model name.
@@ -10439,6 +10463,17 @@ async def start_benchmark(
             raise HTTPException(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
+            )
+        from .accuracy_benchmark import get_queue_status
+
+        accuracy_status = get_queue_status()
+        if accuracy_status["running"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"An accuracy benchmark is already running "
+                    f"(model_id={accuracy_status['current_model']})."
+                ),
             )
 
     if queue_busy() or get_active_run() is not None:

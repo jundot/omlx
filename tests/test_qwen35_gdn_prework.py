@@ -17,6 +17,7 @@ import pytest
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen3_5 import language
+from mlx_vlm.models.qwen3_5.gated_delta import compute_g
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
@@ -25,6 +26,7 @@ from omlx.custom_kernels import launch
 from omlx.lora_adapters import LoRALinear
 from omlx.patches import live_rows, qwen4_gdn_packed_step, qwen35_verify_qmm
 from omlx.patches import qwen35_gdn_prework as prework_mod
+from omlx.patches import qwen35_gdn_verify_fused as verify_mod
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.row_exact_qmv import OneRowQmv
 from omlx.utils.hardware import get_apple_gpu_generation
@@ -1047,6 +1049,35 @@ def test_batched_verify_preserves_output_and_all_rollback_states(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_gdn_kernels_decay_every_input_like_mlx(dtype):
+    inputs = mx.arange(65536).astype(mx.uint16).view(dtype)
+    zero = mx.zeros((1,), dtype)
+    want = compute_g(zero, inputs[:, None], zero)[:, 0]
+    decode, verify = mx.fast.metal_kernel(
+        name="gdn_decay_probe",
+        input_names=["a"],
+        output_names=["decode", "verify"],
+        header=prework_mod._QWEN4_DECODE_HEADER + verify_mod._HELPERS,
+        source="""
+            const uint i = thread_position_in_grid.x;
+            decode[i] = metal::precise::exp(-float(omlx_softplus(a[i])));
+            verify[i] = gdn_decay(a[i], T(0), -1.0f);
+        """,
+    )(
+        inputs=[inputs],
+        template=[("T", dtype)],
+        grid=(inputs.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[want.shape, want.shape],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    finite = mx.isfinite(inputs)
+    for got in (decode, verify):
+        assert mx.sum((got != want) & finite).item() == 0
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "batch,retained,seq,dtype",
     [
@@ -1059,10 +1090,6 @@ def test_batched_verify_preserves_output_and_all_rollback_states(
 def test_fused_verify_replays_committed_rows_in_the_next_block(
     monkeypatch, batch, retained, dtype, seq
 ):
-    """The fused verify stores no per-row states: a commit leaves a lazy replay
-    that the next block applies in its own launch. Outputs and committed states
-    stay bit-exact to the stock recording path across two blocks. fp16 allows
-    one ulp: on M1/M2 MLX's softplus rounds tiny values differently."""
     import copy
 
     from mlx_vlm.models.cache import ArraysCache
@@ -1121,21 +1148,17 @@ def test_fused_verify_replays_committed_rows_in_the_next_block(
     monkeypatch.setattr(fused_mod, "_kernel", record)
     monkeypatch.setattr(fused_mod, "_mega_kernel", record_mega)
     monkeypatch.setattr(fused_mod, "gpu_cores", lambda: 4)
-    def same(actual, reference):
-        if dtype == mx.bfloat16:
-            return mx.array_equal(actual, reference).item()
-        return mx.allclose(actual, reference, rtol=2e-3, atol=1e-6).item()
 
     for index, inputs in enumerate(blocks):
         out, transaction = run(cache, inputs)
-        assert same(out, expected[index])
+        assert mx.array_equal(out, expected[index]).item()
         transaction.commit(retained)
     # The second block folded the first block's commit into its own launch.
     assert (True, True) in replays
     if get_apple_gpu_generation() >= 17:
         assert bool(megas) == (batch * 4 >= 6)
     for actual, reference in zip(cache.state, reference_cache.state):
-        assert same(actual, reference)
+        assert mx.array_equal(actual, reference).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")

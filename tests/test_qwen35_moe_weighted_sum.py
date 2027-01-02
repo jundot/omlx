@@ -235,9 +235,10 @@ def _fuse(block):
     assert apply_qwen35_moe_gate_up_fusion(model) == 1
 
 
-@pytest.mark.parametrize("bits", [4, 8])
-def test_expert_tiles_match_the_float32_experts(monkeypatch, bits):
-    monkeypatch.setattr(prompt_tiles.matrix_rows_qmm, "runs_here", lambda: True)
+@pytest.mark.parametrize("bits, generation", [(4, 13), (4, 14), (8, 14)])
+def test_expert_tiles_match_the_float32_experts(monkeypatch, bits, generation):
+    for module in (prompt_tiles, prompt_tiles.matrix_rows_qmm):
+        monkeypatch.setattr(module, "get_apple_gpu_generation", lambda: generation)
     mx.random.seed(7)
     block = _fused_block(bits, experts=12)
     _fuse(block)

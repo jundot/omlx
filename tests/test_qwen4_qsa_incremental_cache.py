@@ -12,9 +12,11 @@ import math
 import mlx.core as mx
 import pytest
 
+from omlx import scheduler
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.mlx_lm_mtp import prompt_priming
-
+from tests.test_mistral_large5 import _run_rounds
+from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
@@ -347,3 +349,36 @@ def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
     )
     assert snapshot.offset == length
     assert mx.array_equal(snapshot.state[0][0], snap_k0).item()
+
+
+def test_scheduler_hands_a_finished_qsa_turn_to_the_next_turn(tmp_path, monkeypatch):
+    rounds = [[0], [0], [0]]
+    config = _tiny_config("qwen_sparse_attention")
+    config.text_config.vocab_size = config.vocab_size = 128
+    config.text_config.max_position_embeddings = 2048
+    config.image_token_id, config.video_token_id = 120, 121
+    config.vision_start_token_id, config.vision_end_token_id = 118, 119
+    mx.random.seed(7)
+    model = importlib.import_module("mlx_vlm.models.qwen4_exp").Model(config)
+    mx.eval(model.parameters())
+
+    from_blocks, block_rebuilds = _run_rounds(
+        model, str(tmp_path / "blocks"), rounds, keep=False
+    )
+
+    keep, sizes = scheduler._KeptTurnCache, []
+
+    def weigh(**kept):
+        live = [c for c, _ in kept["layers"] if c is not None]
+        arrays = [a for _, s in kept["layers"] if s is not None for a in s["state"]]
+        arrays += [a for c in live for a in (c.keys, c.values)]
+        index = sum(c.indexer_nbytes for c in live)
+        sizes.append((kept["nbytes"], sum(a.nbytes for a in arrays) + index, index))
+        return keep(**kept)
+
+    monkeypatch.setattr(scheduler, "_KeptTurnCache", weigh)
+    kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
+
+    assert kept == from_blocks
+    assert len(block_rebuilds) - len(kept_rebuilds) == 2
+    assert sizes and all(got == want and index for got, want, index in sizes)

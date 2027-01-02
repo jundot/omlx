@@ -149,11 +149,12 @@ def test_qwen4_exp_compat_registers_model_and_media_formatter():
     assert message["content"][0]["type"] == "image"
 
 
-def test_qwen4_moe_resolves_to_vendored_qwen4_exp():
-    module, _ = vlm_utils.get_model_and_args({"model_type": "qwen4_moe"})
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "agnes_moe"])
+def test_qwen4_moe_resolves_to_vendored_qwen4_exp(model_type):
+    module, _ = vlm_utils.get_model_and_args({"model_type": model_type})
     assert module.__name__ == "mlx_vlm.models.qwen4_exp"
     message = vlm_prompt_utils.get_message_json(
-        "qwen4_moe", "inspect", "user", num_images=1, skip_image_token=False
+        model_type, "inspect", "user", num_images=1, skip_image_token=False
     )
     assert message["content"][0]["type"] == "image"
 

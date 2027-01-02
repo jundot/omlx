@@ -88,6 +88,7 @@ class OutputParserFactory:
     thinking_start_output_text: str | None = None
     thinking_end_text: str | None = None
     thinking_end_trailing_text: str | None = None
+    thinking_end_tools_trailing_text: str | None = None
     thinking_optional: bool = False
     # Alternative (open, close) pairs when the prompt selects one of several.
     thinking_marker_pairs: tuple[tuple[str, str], ...] = ()
@@ -1677,6 +1678,7 @@ def detect_output_parser(
             thinking_end_trailing_text=(
                 _MUSE_START + "assistant to=user" + _MUSE_MESSAGE
             ),
+            thinking_end_tools_trailing_text=_MUSE_START + "assistant",
             protocol_marker_texts=_MUSE_MARKERS,
         )
 

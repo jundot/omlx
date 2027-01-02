@@ -201,6 +201,10 @@ template <typename T, typename OutT, int HEADS, int DIM, int THREADS>
 
 // same-dtype scores (default: feeds the native 16-bit radix top-k) and fp32
 // scores (opt-in: selection then matches fp32 ground truth exactly).
+instantiate_dsa_decode_scores(float16, half, same, half, 16, 128, 256);
+instantiate_dsa_decode_scores(bfloat16, bfloat16_t, same, bfloat16_t, 16, 128, 256);
+instantiate_dsa_decode_scores(float16, half, f32, float, 16, 128, 256);
+instantiate_dsa_decode_scores(bfloat16, bfloat16_t, f32, float, 16, 128, 256);
 instantiate_dsa_decode_scores(float16, half, same, half, 32, 128, 256);
 instantiate_dsa_decode_scores(bfloat16, bfloat16_t, same, bfloat16_t, 32, 128, 256);
 instantiate_dsa_decode_scores(float16, half, f32, float, 32, 128, 256);

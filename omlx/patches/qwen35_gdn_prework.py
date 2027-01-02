@@ -272,7 +272,7 @@ _QWEN4_DECODE_HEADER = """
         if constexpr (metal::is_same_v<T, half>) {
             return T(float(positive) + omlx_log1p(float(metal::exp(neg_abs))));
         } else {
-            const T exp_term = T(metal::precise::exp(float(neg_abs)));
+            const T exp_term = metal::exp(neg_abs);
             const T log_term = T(omlx_log1p(float(exp_term)));
             return T(float(positive) + float(log_term));
         }

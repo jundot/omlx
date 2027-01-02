@@ -235,6 +235,8 @@ final class ModelSettingsScreenVM {
     var deepseekV41EngramSsdOffload: Bool = false
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
+    var hy4EngramSsdOffload: Bool = false
+    var hy4EngramSsdOffloadSupported: Bool = false
     var skipVisionEncoder: Bool = false
     var deepseekV41CedPrefillEnabled: Bool = false
     // Prefill Accelerator: per model, outside profiles, saved on change.
@@ -502,12 +504,13 @@ final class ModelSettingsScreenVM {
 
     var isDeepseekV41: Bool { normalizedConfigModelType == "deepseek_v41" }
 
-    /// One SSD N-gram Offload switch serves Qwen4 PLE and DeepSeek V4.1
-    /// Engram. Qwen4 is checked first, as in the web admin.
+    /// One SSD N-gram Offload switch serves Qwen4 PLE, DeepSeek V4.1 Engram
+    /// and Hy4 Engram. Qwen4 is checked first, as in the web admin.
     private var usesQwen4PleOffload: Bool { qwen4PleSsdOffloadSupported }
 
     var ssdNgramOffloadSupported: Bool {
         usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
+            || hy4EngramSsdOffloadSupported
     }
 
     var ssdNgramOffloadForced: Bool {
@@ -515,17 +518,35 @@ final class ModelSettingsScreenVM {
     }
 
     var ssdNgramOffload: Bool {
-        get { usesQwen4PleOffload ? qwen4PleSsdOffload : deepseekV41EngramSsdOffload }
+        get {
+            if usesQwen4PleOffload { return qwen4PleSsdOffload }
+            return hy4EngramSsdOffloadSupported ? hy4EngramSsdOffload : deepseekV41EngramSsdOffload
+        }
         set {
             if usesQwen4PleOffload {
                 qwen4PleSsdOffload = newValue
+            } else if hy4EngramSsdOffloadSupported {
+                hy4EngramSsdOffload = newValue
             } else {
                 deepseekV41EngramSsdOffload = newValue
             }
         }
     }
 
-    var skipVisionEncoderSupported: Bool { model?.skipVisionEncoderSupported == true }
+    var visionEncoderBytes: Int64 {
+        let id = effectiveExternalEngine
+        let bytes = id.isEmpty
+            ? model?.visionEncoderBytes
+            : model?.externalEngines?.first(where: { $0.id == id })?.visionEncoderBytes
+        return bytes ?? 0
+    }
+    var skipVisionEncoderSupported: Bool { visionEncoderBytes > 0 }
+
+    func isUnused(_ page: ModelSettingsPage) -> Bool {
+        let locked = page == .acceleration || page == .experimental
+            || (page == .memory && !skipVisionEncoderSupported)
+        return locked && !effectiveExternalEngine.isEmpty
+    }
 
     var moeExpertOffloadSupported: Bool { model?.moeExpertOffloadSupported == true }
 
@@ -757,6 +778,8 @@ final class ModelSettingsScreenVM {
                     m.deepseekV41EngramSsdOffloadSupported ?? false
                 self.deepseekV41EngramSsdOffload = self.deepseekV41EngramSsdOffloadForced
                     || (s?.deepseekV41EngramSsdOffload ?? false)
+                self.hy4EngramSsdOffloadSupported = m.hy4EngramSsdOffloadSupported ?? false
+                self.hy4EngramSsdOffload = s?.hy4EngramSsdOffload ?? false
                 self.skipVisionEncoder = s?.skipVisionEncoder ?? false
                 // Unset means on; only a saved false is off.
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
@@ -943,6 +966,8 @@ final class ModelSettingsScreenVM {
             guard ssdNgramOffloadSupported, !ssdNgramOffloadForced else { return }
             if usesQwen4PleOffload {
                 patch.qwen4PleSsdOffload = qwen4PleSsdOffload
+            } else if hy4EngramSsdOffloadSupported {
+                patch.hy4EngramSsdOffload = hy4EngramSsdOffload
             } else {
                 patch.deepseekV41EngramSsdOffload = deepseekV41EngramSsdOffload
             }
@@ -1704,7 +1729,7 @@ final class ModelSettingsScreenVM {
             }
             return profileDisplayName(scope: activeProfileScope, name: name)
         case .acceleration, .memory, .experimental:
-            if !effectiveExternalEngine.isEmpty { return Self.summaryExternalEngine }
+            if isUnused(page) { return Self.summaryExternalEngine }
             return Self.summary(enabledFeatures(on: page), empty: Self.summaryOff)
         case .advanced:
             return Self.summary(enabledFeatures(on: .advanced), empty: Self.summaryOff)
@@ -1744,6 +1769,12 @@ final class ModelSettingsScreenVM {
                                     comment: "Short name of Qwen INT8 activation prefill in the Acceleration row value"))
             }
         case .memory:
+            if skipVisionEncoderSupported && skipVisionEncoder {
+                items.append(String(localized: "settings.memory.skip_vision_encoder.label",
+                                    defaultValue: "Skip Vision Encoder",
+                                    comment: "Row label for the toggle that loads a vision model without its vision encoder"))
+            }
+            guard effectiveExternalEngine.isEmpty else { break }
             if hotCacheIsPerModel && keepHotCacheOnUnload {
                 items.append(String(localized: "settings.memory.keep_hot_cache.label",
                                     defaultValue: "Keep Hot Cache When Unloaded",
@@ -1753,11 +1784,6 @@ final class ModelSettingsScreenVM {
                 items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
                                     defaultValue: "SSD N-gram Offload",
                                     comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"))
-            }
-            if skipVisionEncoderSupported && skipVisionEncoder {
-                items.append(String(localized: "settings.memory.skip_vision_encoder.label",
-                                    defaultValue: "Skip Vision Encoder",
-                                    comment: "Row label for the toggle that loads a vision model without its vision encoder"))
             }
             if moeExpertOffloadSupported && moeExpertOffloadEnabled {
                 let percent = Self.formatPct((moeExpertOffloadResidentFraction ?? loadedMoeResidentFraction) * 100)

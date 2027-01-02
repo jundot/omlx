@@ -997,10 +997,9 @@ class DSADecodeScoresPrimitive : public Primitive {
     if (q.ndim() != 4 || k.ndim() != 4 || w.ndim() != 2) {
       return true;
     }
-    // q [B,32,1,128] contiguous; k [B,1,S,128] with contiguous rows only
-    // (capacity-backed slices allowed); rows must stay 16B-aligned for the
-    // vec4 loads: row stride % 8 elements == 0.
-    if (q.shape(1) != 32 || q.shape(2) != 1 || q.shape(3) != 128) {
+    // Metal: vec4 loads need 16-byte aligned rows (row stride % 8 == 0).
+    const int heads = q.shape(1);
+    if ((heads != 16 && heads != 32) || q.shape(2) != 1 || q.shape(3) != 128) {
       return true;
     }
     if (k.shape(0) != q.shape(0) || k.shape(1) != 1 || k.shape(3) != 128) {
@@ -1009,7 +1008,7 @@ class DSADecodeScoresPrimitive : public Primitive {
     if (k.strides(3) != 1 || (k.strides(2) % 8) != 0) {
       return true;
     }
-    if (w.shape(0) != q.shape(0) || w.shape(1) != 32) {
+    if (w.shape(0) != q.shape(0) || w.shape(1) != heads) {
       return true;
     }
     return k.shape(2) < 1024;
@@ -1045,7 +1044,9 @@ class DSADecodeScoresPrimitive : public Primitive {
         "dsa_decode_scores_",
         type_to_name(q),
         fp32_scores_ ? "_of32" : "_osame",
-        "_h32_d128_t",
+        "_h",
+        q.shape(1),
+        "_d128_t",
         threads);
 
     OMLXDSADecodeParamsHost params{
