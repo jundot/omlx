@@ -1648,9 +1648,11 @@ class HFDownloader(_QueuePersistenceMixin):
             results.sort(key=lambda x: x["params"] or 0)
         elif sort in ("largest", "smallest") or sort_by_size:
             # Sort by size, putting unknown-size entries at the end
+            descending = sort == "largest" or (sort_by_size and not sort_ascending)
+            unknown_size = -1 if descending else float("inf")
             results.sort(
-                key=lambda x: x["size"] if x["size"] > 0 else -1,
-                reverse=(sort == "largest" or (sort_by_size and not sort_ascending)),
+                key=lambda x: x["size"] if x["size"] > 0 else unknown_size,
+                reverse=descending,
             )
         # Otherwise, keep original HF API ordering (trending, downloads, created, updated)
 

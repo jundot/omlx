@@ -160,16 +160,26 @@ def mark_grammar_thinking_phase(
     return compiled_grammar
 
 
-def compile_qwen4_grammar(
-    compiler, fmt: dict, *, thinking: bool, max_whitespace_cnt: int
+def compile_prefilled_think_grammar(
+    compiler,
+    fmt: dict,
+    *,
+    thinking: bool,
+    max_whitespace_cnt: int,
+    open_tag: str = "<think>",
+    close_tag: str = "</think>",
 ):
-    """Compile an answer after Qwen4's prefilled thinking control tokens."""
+    """Compile an answer after a prompt-prefilled thinking tag pair."""
     if fmt["type"] == "json_schema":
         fmt = {
             "type": "sequence",
             "elements": [
                 {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
-                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+                {
+                    **fmt,
+                    "json_schema": fmt["json_schema"] or JSON_CONTAINER_SCHEMA,
+                    "max_whitespace_cnt": max_whitespace_cnt,
+                },
             ],
         }
     output = fmt
@@ -182,9 +192,9 @@ def compile_qwen4_grammar(
                     "begin": "",
                     "content": {
                         "type": "any_text",
-                        "excludes": ["<think>", "</think>"],
+                        "excludes": [open_tag, close_tag],
                     },
-                    "end": "</think>",
+                    "end": close_tag,
                 },
                 fmt,
             ],
