@@ -43,3 +43,7 @@ def apply_patch():
     caches.DeepseekV41Cache = DeepseekV41Cache
     CacheTypeRegistry.register(DeepseekV41CacheHandler())
     CacheTypeRegistry._class_name_map["DeepseekV41Cache"] = CacheType.DEEPSEEK_V41
+
+    from . import kernel_trim
+
+    kernel_trim.install()
