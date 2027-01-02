@@ -13,7 +13,7 @@ import time
 import weakref
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -6684,6 +6684,111 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return _hc_write(hyper_input, branch, injection_weights)
 
 
+class _VerifySegments:
+    __slots__ = ("prefix", "select", "split", "starts", "suffix")
+
+    def __init__(self, split: int, select: Callable[[], int]):
+        self.split = split
+        self.select = select
+        self.prefix = None
+        self.suffix = None
+        self.starts = None
+
+    def begin_suffix(self, cache, rows):
+        self.suffix = start_speculative_cache(cache[self.split :], rows)
+        # The transaction already owns the initial states. Keep references
+        # until the optional bonus row succeeds, without copying GPU arrays.
+        self.starts = [(c, c._speculation) for c in cache if type(c) is ArraysCache]
+
+    def commit(self, accepted):
+        lengths = [m + 1 for m in accepted]
+        # Each native commit validates its own segment before any writes.
+        # Check the small segment first so both are validated before commit.
+        self.prefix.validate(lengths)
+        self.suffix.commit(lengths)
+        self.prefix.commit(lengths)
+        return max(accepted)
+
+    @staticmethod
+    def _trim_pending_index(cache):
+        # Index keys are written before KV. A failed row can leave one
+        # bank longer than the other even when there are no KV rows to trim.
+        if isinstance(cache, BatchQSAKVCache):
+            extra = cache.index_offset - cache.size()
+            if extra > 0:
+                cache._cut_index_width(extra)
+                cache._pooled_bank = None
+        elif isinstance(cache, (QSAKVCache, QSAQuantizedKVCache)):
+            if cache._index_offset > cache.offset:
+                cache.trim(0)
+
+    def rewind_window(self):
+        """Undo one partially committed window, never the earlier prompt."""
+        if self.starts is None:
+            raise RuntimeError("Missing speculative replay checkpoint")
+        segments = (self.prefix, self.suffix)
+        if any(s._rotating for s in segments):
+            raise RuntimeError("Cannot rewind rotating speculative caches")
+        # This request has not started another verification yet. A single
+        # confirmed tail row appends without opening a new transaction.
+        if any(
+            type(cache) is not ArraysCache
+            or record is None
+            or record["generation"] != cache._speculation_generation
+            for cache, record in self.starts
+        ):
+            raise RuntimeError("Stale recurrent state in speculative replay")
+        cursors = []
+        for segment in segments:
+            for cache, read, base in segment._positions.values():
+                delta = read() - base
+                if not 0 <= delta <= segment.length + 1 or not isinstance(
+                    cache, (QSAKVCache, QSAQuantizedKVCache, BatchQSAKVCache)
+                ):
+                    raise RuntimeError("Unexpected KV position in speculative replay")
+                if isinstance(cache, BatchQSAKVCache) and not (
+                    0 <= cache.index_offset - read() <= 1
+                ):
+                    raise RuntimeError("Unexpected batch index in speculative replay")
+                cursors.append((cache, delta, read, base))
+        if len(self.starts) + len(cursors) != sum(len(s.caches) for s in segments):
+            raise RuntimeError("Incomplete speculative replay state")
+        for cache, record in self.starts:
+            # abort_speculation only consumes the initial state and metadata.
+            # A successful commit may already have discarded its row records.
+            cache._speculation = record
+            cache.abort_speculation(record["generation"])
+            if getattr(cache, "_qwen4_exp_ple_speculative_state", None) is not None:
+                cache._qwen4_exp_ple_speculative_state = None
+        for cache, delta, read, base in cursors:
+            cache.trim(delta)
+            self._trim_pending_index(cache)
+            index = (
+                cache.index_offset
+                if isinstance(cache, BatchQSAKVCache)
+                else cache._index_offset
+            )
+            if read() != base or index != base:
+                raise RuntimeError("Failed to restore the speculative KV position")
+        self.starts = None
+
+    def abort(self):
+        try:
+            if self.suffix is not None:
+                self.suffix.abort()
+                # QSA indexes before appending KV. The native abort skips
+                # caches with no KV advance, so trim any dangling index.
+                for cache in self.suffix.caches:
+                    self._trim_pending_index(cache)
+        finally:
+            self.prefix.abort()
+
+
+_VERIFY_SEGMENTS: ContextVar[_VerifySegments | None] = ContextVar(
+    "qwen4_verify_segments", default=None
+)
+
+
 class _VerifyFront:
     __slots__ = ("rows", "pre", "caches", "hidden", "write")
 
@@ -6950,9 +7055,36 @@ class Qwen4ExpModel(nn.Module):
             front.install(cache)
             hidden_states, write = front.hidden, front.write
             first = len(front.caches)
+        segments = _VERIFY_SEGMENTS.get() if target_verify else None
+        split = (
+            segments.split
+            if segments is not None and segments.prefix is not None
+            else -1
+        )
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             if index < first:
                 continue
+            if index == split:
+                reads = moe_verify_gather.pending_reads.get()
+                rows = hidden_states.shape[1]
+                # The host gather has already waited for the input tokens.
+                # The leading layers have no attention cache to resize.
+                if (
+                    ssm_mask is None
+                    and (reads is None or reads.slots is None)
+                    and (position_ids is None or position_ids.shape[-1] == rows)
+                ):
+                    rows = segments.select() + 1
+                segments.begin_suffix(cache, rows)
+                if rows < hidden_states.shape[1]:
+                    inputs = inputs[:, :rows]
+                    hidden_states = hidden_states[:, :rows]
+                    if write is not None:
+                        write = tuple(v[:, :rows] for v in write)
+                    if position_ids is not None:
+                        position_ids = position_ids[..., :rows]
+                    block = hidden_states
+                    fa_masks.clear()
             if layer.is_linear:
                 layer_mask = ssm_mask
             else:
@@ -7318,11 +7450,25 @@ class LanguageModel(Qwen3_5LanguageModel):
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
-        transaction = (
-            start_speculative_cache(cache or [], inputs.shape[1])
-            if verify and not one_row_step
-            else None
-        )
+        transaction = None
+        if verify and not one_row_step:
+            segments = _VERIFY_SEGMENTS.get()
+            if (
+                segments is not None
+                and mtp_capture
+                and drafter is None
+                and text_ids
+                and cache is not None
+                and inputs.shape[0] == 1
+                and packed_rows.current() is None
+                and _VERIFY_FRONT.get() is None
+            ):
+                segments.prefix = start_speculative_cache(
+                    cache[: segments.split], inputs.shape[1]
+                )
+                transaction = segments
+            else:
+                transaction = start_speculative_cache(cache or [], inputs.shape[1])
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         try:
             with (
@@ -7340,12 +7486,31 @@ class LanguageModel(Qwen3_5LanguageModel):
             return output
         except BaseException:
             if transaction is not None:
-                transaction.abort()
-                self._discard_ple_snapshots(cache or [])
+                try:
+                    transaction.abort()
+                finally:
+                    self._discard_ple_snapshots(cache or [])
             raise
         finally:
             if step is not None:
                 _MTP_ONE_ROW_STEP.reset(step)
+
+    @contextmanager
+    def mtp_verify_segments(self, select: Callable[[], int]):
+        """Allow a singleton verify to shorten the suffix after an SSD gather."""
+        model = self.model
+        for index in model._ple_layer_ids:
+            if index >= model.fa_idx:
+                break
+            table = model.layers[index]["ple"].ple_embedding.ngram_embedding
+            if hasattr(table, "gather_host"):
+                token = _VERIFY_SEGMENTS.set(_VerifySegments(index + 1, select))
+                try:
+                    yield
+                finally:
+                    _VERIFY_SEGMENTS.reset(token)
+                return
+        yield
 
     def mtp_verify_front(self, inputs, cache, accepted):
         """Queue the next verify's leading layers on lazily committed states."""
@@ -7536,9 +7701,12 @@ class LanguageModel(Qwen3_5LanguageModel):
                     continue
                 self._validate_ple_snapshot(snapshot, accepted_values)
                 pending.append((cache, snapshot))
-            result = super().rollback_speculative_cache(
-                caches, gdn_states, accepted, block_size
-            )
+            if isinstance(gdn_states, _VerifySegments):
+                result = gdn_states.commit(accepted_values)
+            else:
+                result = super().rollback_speculative_cache(
+                    caches, gdn_states, accepted, block_size
+                )
             for cache, snapshot in pending:
                 self._restore_ple_state(cache, snapshot, accepted_values)
             return result

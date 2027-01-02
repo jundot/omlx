@@ -5961,6 +5961,33 @@ def test_greedy_verify_targets_match_the_serial_greedy_sampler():
     assert targets.tolist() == serial.tolist()
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("count,accepted", [(2, 0), (3, 2), (4, 1), (8, 7), (16, 9)])
+def test_greedy_verify_keeps_bf16_logprobs_and_prefix(count, accepted):
+    rows = mx.random.normal((count, 248320), key=mx.random.key(count)).astype(
+        mx.bfloat16
+    )
+    rows[0, :] = -float("inf")
+    rows[0, :4096] = 2.0
+    rows[0, 5] = 2.984375
+    rows[0, 1053] = 3.0
+    if count > 2:
+        rows[1, :] = -float("inf")
+    if count > 3:
+        rows[2, 511] = float("nan")
+    rows[-1, 1217] = float("inf")
+    rows[-1, -1] = float("inf")
+    expected = bg._logprobs(rows)
+    targets = bg._greedy_targets(expected).tolist()
+    assert targets[0] == 5
+    drafts = targets[:-1]
+    if accepted < count - 1:
+        drafts[accepted] = (drafts[accepted] + 1) % rows.shape[-1]
+    lp, packet = bg.greedy_verify(rows, mx.array(drafts, dtype=mx.uint32))
+    assert mx.array_equal(lp.view(mx.uint16), expected.view(mx.uint16)).item()
+    assert packet.tolist() == [accepted, *targets, *drafts]
+
+
 def test_stochastic_acceptance_preserves_target_marginal():
     from omlx.utils.sampling import make_sampler
 

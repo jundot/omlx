@@ -21,6 +21,7 @@ import time
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
+from functools import cache
 from statistics import median
 from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -28,7 +29,9 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
+from omlx.exceptions import is_metal_out_of_memory
 from omlx.prefill_progress import get_prefill_tracker
+from omlx.utils.fatal import is_command_buffer_error
 from omlx.utils.sampling import fused_topk_logprobs, top_k_indices, top_k_indices_wide
 
 from .. import live_rows
@@ -37,6 +40,7 @@ from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
 from .batch_policy import BatchPolicy, ParkMemory, StepPolicy
 from .draft_scan import DRAFT_SCAN_GROUP, draft_scan, draft_scan_rows
+from .greedy_verify import greedy_verify
 
 logger = logging.getLogger(__name__)
 
@@ -969,6 +973,8 @@ class _MtpStats:
     copy_cycles: int = 0
     copy_drafted: int = 0
     copy_accepted: int = 0
+    skipped_drafts: int = 0
+    unused_drafts: int = 0
     # Component-level timings. Help diagnose where MTP overhead comes from
     # when accept rate is healthy but wall-clock throughput isn't.
     backbone_ms: float = 0.0  # cumulative time inside the 2-token verify forward
@@ -1059,6 +1065,7 @@ class _MtpState:
     boundary_emit_pending: bool = False
 
     verify_front: Any | None = None
+    draft_confidence: tuple | None = None
 
     # Context-copy proposer (greedy chain cycles), whether the pending drafts
     # came from it rather than the MTP head, and whether this cycle rebuilt
@@ -2116,6 +2123,88 @@ def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
     )[0]
 
 
+@cache
+def _draft_winner():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_draft_winner",
+        input_names=["ids", "logits"],
+        output_names=["token", "confidence"],
+        source="""
+            const uint lane = thread_index_in_simdgroup;
+            float peak = -INFINITY;
+            uint first_nan = N;
+            for (uint j = lane; j < N; j += 32) {
+                const float value = logits[j];
+                if (isnan(value)) first_nan = min(first_nan, j);
+                peak = max(peak, value);
+            }
+            peak = simd_max(peak);
+            first_nan = simd_min(first_nan);
+            uint best = N;
+            float sum = 0;
+            for (uint j = lane; j < N; j += 32) {
+                const float value = logits[j];
+                if (value == peak) best = min(best, j);
+                sum += metal::fast::exp(value - peak);
+            }
+            // MLX argmax returns the first NaN or the first tied maximum.
+            const bool nan = first_nan < N;
+            const uint winner = nan ? first_nan : simd_min(best);
+            sum = simd_sum(sum);
+            if (lane == 0) {
+                token[0] = ids[winner];
+                confidence[0] = !nan && isfinite(sum) ? 1.0f / sum : 0.0f;
+            }
+        """,
+    )
+
+
+def _can_predict_prefix(batch, state, allow_sampling=False):
+    ctrl = state.controller
+    if (
+        type(ctrl) is not _DepthController
+        or ctrl.cur not in (1, 2, 3)
+        or ctrl._warmup
+        or ctrl.probe_left
+        or state.reentry_probe
+        or state.copy_drafts
+        or state.head_clone
+        or state.depth_sizer is not None
+        or state.shares_rows
+        or not state.verifies_alone
+        or state.batch_rows != 1
+        or len(batch.uids) != 1
+        or batch.uids[0] != state.uid
+        or (not allow_sampling and not _is_greedy(batch))
+        or _proc_list(batch)
+        or _cluster_mtp(batch.model) is not None
+        or not state.mtp_cache
+        or len(state.mtp_cache) != 1
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return False
+    lang = _mtp_language_model(batch.model)
+    return (
+        type(lang).__module__ == "mlx_vlm.models.qwen4_exp.language"
+        and type(state.mtp_cache[0]).__name__ == "QSAKVCache"
+        and _head_vocab(lang.lm_head) >= _COARSE_GREEDY_CANDIDATES
+        and lang.ple_gathers_ahead()
+    )
+
+
+def _likely_prefix(confidence):
+    # A length j below the full depth needs j matches and a miss at j+1.
+    surviving, best, predicted = 1.0, 0.0, 0
+    values = confidence.tolist()
+    for j, prob in enumerate(values):
+        mass = surviving * (1.0 - prob)
+        if mass > best:
+            predicted, best = j, mass
+        surviving *= prob
+    return len(values) if surviving >= best else predicted
+
+
 class _CoarseDraftHead:
     """MTP chain head that rescores a few coarse candidates per step."""
 
@@ -2184,9 +2273,23 @@ class _CoarseDraftHead:
         exact = mx.take_along_axis(exact, keep, axis=-1)
         return ids, exact - mx.logsumexp(exact, axis=-1, keepdims=True)
 
-    def greedy_token(self, h):
-        """Exact argmax token ``(B,)`` among the coarse candidates for hidden ``h``."""
+    def greedy_token(self, h, confidence=None):
+        """Exact argmax token among the coarse candidates for hidden ``h``."""
         ids, exact = self._candidate_logits(h, _COARSE_GREEDY_CANDIDATES)
+        if (
+            confidence is not None
+            and ids.size == exact.size == _COARSE_GREEDY_CANDIDATES
+        ):
+            token, score = _draft_winner()(
+                inputs=[ids, exact],
+                template=[("N", _COARSE_GREEDY_CANDIDATES)],
+                grid=(32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(1,), (1,)],
+                output_dtypes=[mx.uint32, mx.float32],
+            )
+            confidence.append(score)
+            return token
         best = mx.argmax(exact, axis=-1, keepdims=True)
         return mx.take_along_axis(ids, best, axis=-1).reshape(-1)
 
@@ -3082,6 +3185,7 @@ class _DepthController:
         # Start of this MTP run: a park scopes its loop-tax contention check
         # to prefill activity after it (see _arm_std_tax_probe).
         self.started_ts = time.monotonic()
+        self.previous_complete = False
         self.cur = self.max_depth  # first cycle drafts deep; warmup sweeps down
         # A position never reached yet (None) borrows the estimate of the
         # position before it; a flat 0.6 prior kept deep drafts unexplored.
@@ -3757,7 +3861,9 @@ def _chain_next_drafts(
     *,
     prepared_block=None,
     row=None,
-) -> None:
+    forecast=False,
+    prepared_head=None,
+) -> tuple | None:
     """Rebuild committed MTP-head history and draft the next chain.
 
     ``hidden_rows`` is the trunk hidden at the positions of the n tokens
@@ -3807,7 +3913,8 @@ def _chain_next_drafts(
         state.draft_accept_lps = []
         return
 
-    hidden_rows = _head_input(model, hidden_rows)
+    if prepared_head is None:
+        hidden_rows = _head_input(model, hidden_rows)
 
     # Multi-block heads (inkling) route fold/chain by a per-cycle pass
     # counter on the cache list; reset it before the fold. Single-block
@@ -3828,7 +3935,9 @@ def _chain_next_drafts(
     )
     n = committed.shape[0]
     narrow = _draft_candidates_kwargs(model) if draft_procs is None else {}
-    if coarse is None:
+    if prepared_head is not None:
+        source, head_hidden, candidates = prepared_head
+    elif coarse is None:
         logits, head_hidden = model.mtp_forward(
             hidden_rows,
             committed.reshape(1, n),
@@ -3845,6 +3954,11 @@ def _chain_next_drafts(
         if row is not None:
             source = mx.take(source, row, axis=1)
     state.hist_offset += int(n)
+    if forecast:
+        # A discarded prediction must not consume a random draw.
+        candidates = coarse.candidates(source)
+        mx.async_eval(*candidates, head_hidden)
+        return source, head_hidden, candidates
 
     draft_toks: List[Any] = []
     draft_lps: List[Any] = []
@@ -3862,13 +3976,29 @@ def _chain_next_drafts(
     snap = _snap_snapshotable(draft_procs)
 
     sparse_ids: List[Any] = []
+    confidence = (
+        []
+        if coarse is not None
+        and is_greedy_draft
+        and depth
+        and _can_predict_prefix(gen_batch, state)
+        else None
+    )
+    state.draft_confidence = None
     for j in range(depth):
         if coarse is not None:
             if is_greedy_draft:
-                tok = coarse.greedy_token(source)
+                if confidence is None:
+                    tok = coarse.greedy_token(source)
+                else:
+                    tok = coarse.greedy_token(source, confidence)
             else:
                 # Emitted drafts then report the target's own log-probabilities.
-                cand_ids, cand_lp = coarse.candidates(source)
+                cand_ids, cand_lp = (
+                    candidates
+                    if j == 0 and prepared_head is not None
+                    else coarse.candidates(source)
+                )
                 tok, ids, accept_lp = _sample_candidates_fused(
                     sampler, cand_lp, sparse_k
                 )
@@ -3918,7 +4048,16 @@ def _chain_next_drafts(
         # Fire-and-forget dispatch: the GPU evaluates the chain while the
         # host finishes emit bookkeeping; the next cycle's sync finds it
         # materialized.
-        mx.async_eval(state.drafts)
+        if confidence and len(confidence) == depth:
+            scores = mx.concatenate(confidence)
+            state.draft_confidence = (state.drafts, scores)
+            mx.async_eval(state.drafts, scores)
+            if depth == 1:
+                state.draft_lps = []
+                state.draft_accept_lps = []
+                return coarse, h, state.controller.cur
+        else:
+            mx.async_eval(state.drafts)
     else:
         # Depth 0 (controller escape hatch): no drafts — the next cycle
         # verifies [next_main] alone, i.e. a plain decode step. The fold
@@ -3935,6 +4074,17 @@ def _chain_next_drafts(
         draft_accept_lps = SparseDraftQ(
             mx.stack(sparse_ids), mx.stack(draft_accept_lps), vocab
         )
+        if (
+            coarse is not None
+            and not is_greedy_draft
+            and 0 < sparse_k <= 32
+            and _can_predict_prefix(gen_batch, state, True)
+        ):
+            q = draft_accept_lps
+            hit = q.ids == state.drafts[:, None]
+            confidence = mx.exp(mx.where(hit, q.logq, 0.0).sum(axis=-1))
+            mx.async_eval(confidence)
+            state.draft_confidence = (state.drafts, confidence)
     state.draft_accept_lps = draft_accept_lps
 
 
@@ -4737,6 +4887,8 @@ def _log_mtp_stats(uid: Any, stats: "_MtpStats", finish_reason: str) -> None:
             f" copy={stats.copy_accepted}/{stats.copy_drafted}"
             f" in {stats.copy_cycles}"
         )
+    if stats.skipped_drafts:
+        depth_str += f" skipped={stats.skipped_drafts} unused={stats.unused_drafts}"
     tpc = total_emits / stats.cycles if stats.cycles else 0.0
     logger.info(
         "MTP[%s] finish=%s tokens=%d cycles=%d tok/cycle=%.2f accept=%d/%d (%s)%s "
@@ -5000,6 +5152,7 @@ def _stochastic_verify_tokens_sparse(
     *,
     normalize: bool = False,
     limit=None,
+    defer_bonus: bool = False,
 ):
     """``_stochastic_verify_tokens`` on the target's top-k support only.
 
@@ -5009,7 +5162,14 @@ def _stochastic_verify_tokens_sparse(
     after the top-k selection. The sampled distributions are unchanged.
     """
     ids, logp = _sparse_support(combined_lp, [top_k], [sampler], normalize=normalize)
-    return _verify_on_support(ids, logp, drafts, draft_accept_lps, limit)
+    return _verify_on_support_batch(
+        ids[None],
+        logp[None],
+        drafts[None],
+        [draft_accept_lps],
+        limit,
+        defer_bonus=defer_bonus,
+    )[0]
 
 
 def _q_at_and_sup(ids_k, d, draft_accept_lps_list):
@@ -5091,7 +5251,9 @@ def _accept_block(ratio, p, q, limit=None):
     return kept, mx.where(residual.sum(axis=-1, keepdims=True) > 0, residual, p)
 
 
-def _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list, limit=None):
+def _verify_on_support_batch(
+    ids, logp, drafts, draft_accept_lps_list, limit=None, *, defer_bonus=False
+):
     batch, k = int(drafts.shape[0]), int(drafts.shape[1])
     ids = ids.astype(mx.int32)
     d = drafts.astype(mx.int32)
@@ -5107,8 +5269,12 @@ def _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list, limit=Non
     res_samples = mx.take_along_axis(
         ids[:, :k], res_pos[:, :, None], axis=-1
     ).squeeze(-1)
-    bonus_pos = mx.random.categorical(logp[:, k])
-    bonus_tok = mx.take_along_axis(ids[:, k], bonus_pos[:, None], axis=-1)
+    if defer_bonus:
+        # A rejected proposal uses a residual, never the bonus slot.
+        bonus_tok = res_samples[:, -1:]
+    else:
+        bonus_pos = mx.random.categorical(logp[:, k])
+        bonus_tok = mx.take_along_axis(ids[:, k], bonus_pos[:, None], axis=-1)
     return mx.concatenate(
         [
             m_arr.astype(mx.int32),
@@ -5528,14 +5694,155 @@ class _LazyCycle:
     anchor: Any
     front: Any
     base: int
+    predicted: int | None = None
+    tail: tuple | None = None
+    prepared_head: tuple | None = None
+
+
+@dataclass(slots=True)
+class _SampleTail:
+    controller: _DepthController
+    scores: mx.array
+    drafts: mx.array
+    matcher: object
+
+    def choose(self) -> int:
+        n = self.drafts.size
+        probs = self.scores.tolist()
+        if not all(0.0 < p <= 1.0 for p in probs):
+            return n
+        # A draft can pass at low q. This estimate only prices the cost of
+        # a second forward. The acceptance test still uses the original p/q.
+        cost = self.controller._t_est(0) * math.sqrt(math.prod(probs))
+        if cost >= self.controller._marginal_est():
+            return n
+        return n - 1
+
+    def guarded(self) -> int:
+        keep = self.choose()
+        if keep < self.drafts.size:
+            # An EOS or stop string can clamp a full accept inside the
+            # committed prefix. Such windows need the original transaction.
+            probe = copy.copy(self.matcher)
+            if any(probe.advance(t) for t in self.drafts.tolist()):
+                return self.drafts.size
+        return keep
+
+
+def _replay_verified(batch, transaction, accepted, error):
+    # Do not retry a failed GPU stream. A recoverable host error can occur
+    # between segment commits. Replaying just the confirmed window keeps the
+    # original visual/KV prefix, accepted draws and sampler position intact.
+    rewind = getattr(transaction, "rewind_window", None)
+    if (
+        is_command_buffer_error(error)
+        or is_metal_out_of_memory(error)
+        or rewind is None
+    ):
+        raise error
+    if isinstance(accepted, mx.array):
+        accepted = accepted.tolist()
+    ids = mx.array([[batch.tokens[0][-1], *accepted]], dtype=mx.uint32)
+    width = ids.shape[1]
+    rewind()
+    logits, hidden, end = _call_backbone(
+        batch.model, ids, batch.prompt_cache, n_confirmed=width
+    )
+    if end is not None:
+        batch.model.rollback_speculative_cache(
+            batch.prompt_cache, end, width - 1, width
+        )
+    logger.warning("MTP replayed %d confirmed rows after a commit failure", width)
+    return logits[:, -1:], hidden[:, -1:]
+
+
+def _sample_last_row(batch, state, transaction, width, sampler, top_k):
+    commit = batch.model.rollback_speculative_cache
+    try:
+        commit(batch.prompt_cache, transaction, width - 1, width)
+        tail = state.drafts[-1:].reshape(1, 1)
+        logits, hidden, end = _call_backbone(
+            batch.model, tail, batch.prompt_cache, n_confirmed=1
+        )
+        if end is not None:
+            commit(batch.prompt_cache, end, 0, 1)
+    except (RuntimeError, ValueError) as exc:
+        logits, hidden = _replay_verified(batch, transaction, state.drafts, exc)
+
+    # No bonus draw until the entire accepted window is committed.
+    ids, lp = _sparse_support(logits[0], [top_k], [sampler], normalize=True)
+    pos = mx.random.categorical(lp)
+    token = mx.take_along_axis(ids, pos[:, None], axis=-1)
+    return int(token.item()), _logprobs(logits[0]), hidden
+
+
+@dataclass(slots=True)
+class _VerifyPrefix:
+    controller: _DepthController
+    scores: mx.array
+    probs: list[float] | None = None
+
+    def choose(self) -> int:
+        self.probs = self.scores.tolist()
+        ctrl = self.controller
+        proposed = len(self.probs)
+        if not all(0.0 < p <= 1.0 for p in self.probs):
+            return proposed
+        keep = 1
+        # A row must earn the same expected tokens per millisecond as
+        # the current chain. Only a matching prefix earns another token.
+        price = ctrl._score(proposed) * ctrl._marginal_est()
+        if not 0.0 < price < 1.0:
+            return proposed
+        mass = 1.0
+        for d, p in enumerate(self.probs, 1):
+            mass *= p
+            if mass < price:
+                break
+            keep = d
+        return keep
+
+    def shorten(self, state: _MtpState, keep: int) -> int:
+        ids = state.drafts.tolist()
+        state.drafts = mx.array(ids[:keep], dtype=mx.uint32)
+        state.draft_confidence = (
+            state.drafts,
+            mx.array(self.probs[:keep], dtype=mx.float32),
+        )
+        return ids[keep]
+
+
+def _adaptive_prefix_ready(gen_batch, state, k, allow_sampling=False) -> bool:
+    return (
+        1 <= k <= 3
+        and getattr(state, "draft_confidence", None) is not None
+        and state.draft_confidence[0] is state.drafts
+        and state.draft_confidence[1].size == k
+        and (
+            _is_greedy(gen_batch)
+            or (
+                allow_sampling
+                and isinstance(state.draft_accept_lps, SparseDraftQ)
+                and 0 < _sparse_top_k(_resolve_sampler(gen_batch)) <= 32
+            )
+        )
+        and _can_predict_prefix(gen_batch, state, True)
+        and callable(getattr(gen_batch.model, "rollback_speculative_cache", None))
+        and _drafts_before_commit(gen_batch.model)
+        and gen_batch.max_tokens[0] - gen_batch._num_tokens[0] > k + 1
+        and not 0 < _tokens_to_commit_boundary(gen_batch) <= k + 2
+    )
 
 
 def _lazy_cycle_ready(gen_batch, state, gdn_states, k) -> bool:
     model = gen_batch.model
+    if state.controller is not None:
+        return gdn_states is not None and _adaptive_prefix_ready(
+            gen_batch, state, k, allow_sampling=True
+        )
     return (
         1 <= k <= _context_copy.MAX_COPY
         and gdn_states is not None
-        and state.controller is None
         and state.depth == 1
         and callable(getattr(_mtp_language_model(model), "mtp_verify_front", None))
         and _drafts_before_commit(model)
@@ -5545,7 +5852,17 @@ def _lazy_cycle_ready(gen_batch, state, gdn_states, k) -> bool:
     )
 
 
-def _queue_lazy_cycle(gen_batch, state, hidden, host_arr, m_arr, anchor, k):
+def _abort_prefix_prediction(state, base):
+    # QSA can advance its index before appending K/V. Even trim(0) rolls
+    # that index and its pooled blocks back to the committed K/V offset.
+    head = state.mtp_cache[0]
+    head.trim(max(0, head.offset - base))
+    state.hist_offset = base
+
+
+def _queue_lazy_cycle(
+    gen_batch, state, hidden, host_arr, m_arr, anchor, k, *, sampled=False
+):
     # mlx: evaluated alone, the packet gets its own completion event.
     mx.async_eval(host_arr)
     base = state.hist_offset
@@ -5553,9 +5870,36 @@ def _queue_lazy_cycle(gen_batch, state, hidden, host_arr, m_arr, anchor, k):
         _mtp_head_trim_to(state.mtp_cache, base)
     m_arr = m_arr.astype(mx.int32)
     anchor = _ensure_uint32(anchor).reshape(1)
+    drafted = copy.copy(state)
+    if state.controller is not None:
+        predicted = min(_likely_prefix(state.draft_confidence[1]), hidden.shape[1] - 1)
+        ids = (
+            mx.concatenate([state.drafts[:predicted], anchor]) if predicted else anchor
+        )
+        try:
+            tail = _chain_next_drafts(
+                gen_batch,
+                drafted,
+                hidden[:, : predicted + 1],
+                ids,
+                None,
+                depth=1,
+                forecast=sampled,
+            )
+        except BaseException:
+            _abort_prefix_prediction(state, base)
+            raise
+        if state.controller.cur > 1 and tail is None:
+            # The head declined confidence capture, so rebuild at the real depth.
+            _mtp_head_trim_to(state.mtp_cache, base)
+            return None
+        if sampled:
+            return _LazyCycle(
+                drafted, anchor, None, base, predicted, prepared_head=tail
+            )
+        return _LazyCycle(drafted, anchor, None, base, predicted, tail)
     rows = mx.concatenate([_ensure_uint32(state.drafts), anchor])
     committed = mx.where(mx.arange(k + 1) < m_arr, rows, anchor)
-    drafted = copy.copy(state)
     _chain_next_drafts(
         gen_batch, drafted, hidden[:, : k + 1], committed, None, depth=1, row=m_arr
     )
@@ -5568,6 +5912,21 @@ def _queue_lazy_cycle(gen_batch, state, hidden, host_arr, m_arr, anchor, k):
         sampled=not _is_greedy(gen_batch),
     )
     return _LazyCycle(drafted, anchor, front, base)
+
+
+def _continue_prediction(model, state, head, hidden, depth):
+    cache = _chain_tail_caches(model, state.mtp_cache) or state.mtp_cache
+    tokens = [state.drafts]
+    confidence = [state.draft_confidence[1]]
+    for j in range(1, depth):
+        source, hidden = head.hidden(hidden, tokens[-1].reshape(1, 1), cache)
+        tokens.append(head.greedy_token(source, confidence))
+        if j + 1 < depth:
+            mx.async_eval(tokens[-1], hidden)
+    state.drafts = mx.concatenate(tokens)
+    scores = mx.concatenate(confidence)
+    state.draft_confidence = (state.drafts, scores)
+    mx.async_eval(state.drafts, scores)
 
 
 def _call_verify_front(model, inputs, cache, accepted, sampled):
@@ -5674,6 +6033,31 @@ def _run_verify_cycle_chain(
     k = int(state.drafts.shape[0])
     copy_cycle = state.copy_drafts
     cycle_t0 = time.perf_counter()
+    prefix = None
+    delayed = False
+    omitted = None
+    proposed = k
+    if (
+        k > 1
+        and state.controller is not None
+        and drafter is None
+        and verify_result is None
+        and greedy_result is None
+        and stochastic_result is None
+        and commit_cache is None
+        and draft_jobs is None
+        and not defer_commit
+        and queued is None
+        and _adaptive_prefix_ready(gen_batch, state, k, allow_sampling=True)
+        and 0 in state.controller.t
+    ):
+        scores = state.draft_confidence[1]
+        if is_greedy:
+            prefix = _VerifyPrefix(state.controller, scores)
+        else:
+            prefix = _SampleTail(
+                state.controller, scores, state.drafts, gen_batch._matchers[0]
+            )
 
     if clipped and state.block_ids:
         window = mx.array([state.next_main.tolist() + state.block_ids[:k]], dtype=mx.uint32)
@@ -5706,8 +6090,15 @@ def _run_verify_cycle_chain(
         ):
             lang = _mtp_language_model(gen_batch.model)
             resume = lang.mtp_resume_front(queued[0])
+        if prefix is None:
+            scope = _verify_window(state.live_depth, k + 1)
+        else:
+            lang = _mtp_language_model(gen_batch.model)
+            scope = lang.mtp_verify_segments(
+                prefix.choose if is_greedy else prefix.guarded
+            )
         try:
-            with _verify_window(state.live_depth, k + 1):
+            with scope:
                 verify_result = _call_backbone_captured(
                     gen_batch.model,
                     window,
@@ -5719,7 +6110,14 @@ def _run_verify_cycle_chain(
         finally:
             if resume is not None:
                 lang.mtp_clear_front(resume)
+        if isinstance(prefix, _SampleTail):
+            delayed = verify_result[0].shape[1] == k
+        elif prefix is not None and prefix.probs is not None:
+            k = verify_result[0].shape[1] - 1
+            if k < proposed:
+                omitted = prefix.shorten(state, k)
     verified = k
+    cache_depth = k
     logits, hidden, gdn_states = verify_result[:3]
     captured = verify_result[3] if len(verify_result) > 3 else None
     if state.live_depth is not None and captured:
@@ -5729,7 +6127,7 @@ def _run_verify_cycle_chain(
     if drafter is not None and captured is None:
         raise _MtpStepFallback("block drafter verify returned no layer captures")
     state.stats.backbone_ms += verify_ms
-    rows = logits[0]  # (k+1, vocab)
+    rows = logits[:1].squeeze(0)  # (k+1, vocab)
     row_snaps: List[Optional[Any]] = [None] * (k + 1)
     if verify_procs is not None:
         applied = []
@@ -5745,7 +6143,21 @@ def _run_verify_cycle_chain(
             # predict rejected drafts and are re-verified next cycle.
             row_snaps[j] = _snap_snapshotable(verify_procs)
         rows = mx.stack(applied)
-    combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
+    scored = None
+    if (
+        is_greedy
+        and greedy_result is None
+        and verify_procs is None
+        and sync is None
+        and drafter is None
+        and state.live_depth is None
+    ):
+        scored = greedy_verify(rows, state.drafts)
+    if scored is None:
+        combined_lp = _logprobs(rows)
+        greedy_packet = None
+    else:
+        combined_lp, greedy_packet = scored
     # A block drafter can start the next block on the GPU while the host
     # settles this cycle; plain single-row cycles only.
     can_predraft = (
@@ -5803,16 +6215,25 @@ def _run_verify_cycle_chain(
         # A follower has no draft distribution; this sync only completes its
         # forward before rank zero's result replaces the outcome.
         if greedy_result is None:
-            targets = _greedy_targets(combined_lp)  # (k+1,)
-            matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
-            tail = []
-            if state.live_depth is not None:
-                matches = matches * (mx.arange(k) < state.live_depth).astype(mx.int32)
-                tail = [state.live_depth]
-            m_arr = mx.cumprod(matches).sum().reshape(1)
-            host_arr = mx.concatenate(
-                [m_arr, targets, state.drafts.astype(mx.int32), *tail]
-            )
+            if greedy_packet is not None:
+                host_arr = greedy_packet
+                m_arr = host_arr[:1]
+                targets = host_arr[1 : k + 2]
+            else:
+                targets = _greedy_targets(combined_lp)  # (k+1,)
+                matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(
+                    mx.int32
+                )
+                tail = []
+                if state.live_depth is not None:
+                    matches = matches * (mx.arange(k) < state.live_depth).astype(
+                        mx.int32
+                    )
+                    tail = [state.live_depth]
+                m_arr = mx.cumprod(matches).sum().reshape(1)
+                host_arr = mx.concatenate(
+                    [m_arr, targets, state.drafts.astype(mx.int32), *tail]
+                )
             if can_predraft:
                 predrafted = _predraft(
                     gen_batch,
@@ -5868,6 +6289,7 @@ def _run_verify_cycle_chain(
                     sparse_k,
                     normalize=True,
                     limit=state.live_depth,
+                    defer_bonus=delayed,
                 )
                 result = mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
                 if state.live_depth is not None:
@@ -5915,7 +6337,7 @@ def _run_verify_cycle_chain(
                     result[2 * k + 1 : 2 * k + 2],
                 )
                 lazy = _queue_lazy_cycle(
-                    gen_batch, state, hidden, result, m_arr, anchor, k
+                    gen_batch, state, hidden, result, m_arr, anchor, k, sampled=True
                 )
             verify_packet = result.tolist()
             if state.live_depth is not None:
@@ -5940,6 +6362,21 @@ def _run_verify_cycle_chain(
         draft_ids = host[1 : k + 1]
         res_ids = host[k + 1 : 2 * k + 1]
         bonus_id = host[2 * k + 1]
+        if delayed:
+            if m < k:
+                # Consume the key the unused bonus would have taken.
+                mx.random.categorical(mx.zeros((1, sparse_k)))
+                cache_depth -= 1
+            else:
+                if lazy is not None:
+                    _discard_lazy_cycle(state, lazy)
+                    lazy = None
+                bonus_id, last_lp, last_hidden = _sample_last_row(
+                    gen_batch, state, gdn_states, k, sampler, sparse_k
+                )
+                gdn_states = None
+                combined_lp = mx.concatenate([combined_lp, last_lp])
+                hidden = mx.concatenate([hidden, last_hidden], axis=1)
         state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter()
         if m < k:
@@ -6020,6 +6457,8 @@ def _run_verify_cycle_chain(
 
     # --- stats ---
     state.stats.cycles += 1
+    state.stats.skipped_drafts += proposed - cache_depth
+    state.stats.unused_drafts += min(verified, cache_depth) - m
     tail, state.copied_tail = k if copy_cycle else state.copied_tail, 0
     block = k - tail
     if tail and m >= block:
@@ -6045,6 +6484,22 @@ def _run_verify_cycle_chain(
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000
 
+    promote = False
+    if type(state.controller) is _DepthController:
+        ctrl = state.controller
+        complete = omitted is None and 0 < m == k and m_gpu == m and not copy_cycle
+        promote = (
+            complete
+            and ctrl.previous_complete
+            and ctrl.cur == 1
+            and ctrl.max_depth >= 2
+            and not defer_commit
+            and commit_cache is None
+            and drafter is None
+            and draft_jobs is None
+            and _adaptive_prefix_ready(gen_batch, state, k)
+        )
+        ctrl.previous_complete = complete
     accept_ms = (time.perf_counter() - cycle_t0) * 1000
 
     def draft_next():
@@ -6088,12 +6543,42 @@ def _run_verify_cycle_chain(
                 drafter.draft([job])
             else:
                 draft_jobs.append(job)
-        elif lazy is not None and m == m_gpu:
+        elif lazy is not None and m == m_gpu and lazy.predicted in (None, m):
             copied = _context_copy_drafts(gen_batch, state, committed_ids)
             state.hist_offset = lazy.base + m + 1
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
-            if not copied:
+            if not copied and lazy.prepared_head is not None:
+                state.hist_offset = lazy.base
+                try:
+                    _chain_next_drafts(
+                        gen_batch,
+                        state,
+                        hidden_rows,
+                        committed,
+                        prev_buf,
+                        prepared_head=lazy.prepared_head,
+                    )
+                except BaseException:
+                    _abort_prefix_prediction(state, lazy.base)
+                    raise
+                next_main = lazy.anchor
+            elif not copied:
                 state.drafts = lazy.drafted.drafts
+                if lazy.predicted is not None:
+                    state.draft_confidence = lazy.drafted.draft_confidence
+                if lazy.tail is not None and (promote or lazy.tail[2] > 1):
+                    head, tail_hidden, depth = lazy.tail
+                    try:
+                        _continue_prediction(
+                            gen_batch.model,
+                            state,
+                            head,
+                            tail_hidden,
+                            depth + int(promote),
+                        )
+                    except BaseException:
+                        _abort_prefix_prediction(state, state.hist_offset)
+                        raise
                 state.draft_lps = lazy.drafted.draft_lps
                 state.draft_accept_lps = lazy.drafted.draft_accept_lps
                 next_main = lazy.anchor
@@ -6103,15 +6588,21 @@ def _run_verify_cycle_chain(
             if lazy is not None:
                 _discard_lazy_cycle(state, lazy)
             copied = _context_copy_drafts(gen_batch, state, committed_ids)
-            _chain_next_drafts(
-                gen_batch,
-                state,
-                hidden_rows,
-                committed,
-                prev_buf,
-                depth=0 if copied else None,
-                prepared_block=prepared_block if m == m_gpu and not copied else None,
-            )
+            base = state.hist_offset
+            try:
+                _chain_next_drafts(
+                    gen_batch,
+                    state,
+                    hidden_rows,
+                    committed,
+                    prev_buf,
+                    depth=0 if copied else 2 if promote else None,
+                    prepared_block=prepared_block if m == m_gpu and not copied else None,
+                )
+            except BaseException:
+                if promote and not copied:
+                    _abort_prefix_prediction(state, base)
+                raise
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if draft_jobs is None and 0 < to_boundary == m:
@@ -6170,8 +6661,17 @@ def _run_verify_cycle_chain(
             gen_batch.prompt_cache = commit_cache(m)
         elif m == k and gdn_states is None:
             _clear_rollback(gen_batch.prompt_cache)
+        elif prefix is not None and gdn_states is not None:
+            # The general rollback API converts all failures to False.
+            # Here the accepted queue, including a residual draw, is final.
+            try:
+                gen_batch.model.rollback_speculative_cache(
+                    gen_batch.prompt_cache, gdn_states, m, cache_depth + 1
+                )
+            except (RuntimeError, ValueError) as exc:
+                _replay_verified(gen_batch, gdn_states, draft_ids[:m], exc)
         elif not _chain_rollback(
-            gen_batch.model, gen_batch.prompt_cache, m, k, gdn_states
+            gen_batch.model, gen_batch.prompt_cache, m, cache_depth, gdn_states
         ):
             if sync is not None:
                 # Falling back on this rank alone would desync the cluster.
@@ -6198,9 +6698,17 @@ def _run_verify_cycle_chain(
             if keepalive:
                 state.mtp_cache.fold_keepalive = False
             if not observed:
+                seen, hits = k, m
+                if omitted is not None:
+                    # The bonus tests the first skipped token for free. Later
+                    # tokens in that suffix have no observed target row.
+                    if m == m_gpu == k and limit > k:
+                        seen += 1
+                        hits += int(emit_last_id == omitted)
+                    untimed = True
                 state.controller.observe(
-                    k,
-                    m,
+                    seen,
+                    hits,
                     accept_ms
                     + (time.perf_counter() - finish_t0) * 1000
                     + verify_ms
