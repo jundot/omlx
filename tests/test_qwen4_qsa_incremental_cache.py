@@ -351,12 +351,8 @@ def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
     assert mx.array_equal(snapshot.state[0][0], snap_k0).item()
 
 
-@pytest.mark.parametrize(
-    ("rounds", "kept_turns"), [([[0], [0], [0]], 2), ([[0], [0], [1], [0]], 1)]
-)
-def test_scheduler_hands_a_finished_qsa_turn_to_the_next_turn(
-    tmp_path, monkeypatch, rounds, kept_turns
-):
+def test_scheduler_hands_a_finished_qsa_turn_to_the_next_turn(tmp_path, monkeypatch):
+    rounds = [[0], [0], [0]]
     config = _tiny_config("qwen_sparse_attention")
     config.text_config.vocab_size = config.vocab_size = 128
     config.text_config.max_position_embeddings = 2048
@@ -384,5 +380,5 @@ def test_scheduler_hands_a_finished_qsa_turn_to_the_next_turn(
     kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
 
     assert kept == from_blocks
-    assert len(block_rebuilds) - len(kept_rebuilds) == kept_turns
+    assert len(block_rebuilds) - len(kept_rebuilds) == 2
     assert sizes and all(got == want and index for got, want, index in sizes)

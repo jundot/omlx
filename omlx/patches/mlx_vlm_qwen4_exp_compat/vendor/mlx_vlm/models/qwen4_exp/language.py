@@ -274,8 +274,6 @@ class _QSAIndexerCache:
     """
 
     index_step = 8192
-    # trim() cuts K/V, raw keys, positions and completed blocks to one length, so
-    # the scheduler can hand a finished turn's live cache to the next turn.
     _omlx_trims_exactly = True
 
     def _init_indexer_cache(self):
