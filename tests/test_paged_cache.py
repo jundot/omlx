@@ -84,6 +84,24 @@ class TestComputeBlockHash:
         # Each hash should be unique
         assert len({hash1, hash2, hash3}) == 3
 
+    def test_list_and_tuple_inputs_hash_identically(self):
+        """The packed-bytes encoding accepts any int iterable identically."""
+        assert compute_block_hash(None, [1, 2, 3]) == compute_block_hash(None, (1, 2, 3))
+
+    def test_empty_block_hashes(self):
+        """An empty token block still produces a valid, stable hash."""
+        h1 = compute_block_hash(None, [])
+        assert h1 == compute_block_hash(None, [])
+        assert len(h1) == 32
+
+    def test_large_token_ids(self):
+        """Ids beyond int32 still pack deterministically and distinctly."""
+        big = 1 << 40
+        h1 = compute_block_hash(None, [big, big + 1])
+        h2 = compute_block_hash(None, [big + 1, big])
+        assert h1 == compute_block_hash(None, [big, big + 1])
+        assert h1 != h2
+
 
 class TestResolveBlockExtraKeys:
     """Tests for segmented cache-key resolution."""
