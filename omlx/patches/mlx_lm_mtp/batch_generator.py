@@ -4106,14 +4106,20 @@ def _attach_depth_control(gen_batch: Any, state: _MtpState, drafter, depth: int)
     if factory is not None:
         state.controller = factory(depth)
         return
+    # A training-width block has a different cost curve from sampled drafts.
+    seed_name = (
+        "_omlx_trained_block_depth_seed"
+        if getattr(state.depth_sizer, "trained_block", False)
+        else "_omlx_mtp_depth_seed"
+    )
     state.controller = _DepthController(
         depth,
         marginal_ms=getattr(gen_batch.model, "_omlx_mtp_marginal_ms", None),
         exit_margin=_effective_loop_tax(gen_batch.model),
-        seed=getattr(gen_batch.model, "_omlx_mtp_depth_seed", None),
+        seed=getattr(gen_batch.model, seed_name, None),
     )
     with contextlib.suppress(Exception):
-        gen_batch.model._omlx_mtp_depth_seed = state.controller
+        setattr(gen_batch.model, seed_name, state.controller)
 
 
 def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -> None:
@@ -5010,6 +5016,15 @@ def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
         state.earlier_conf = None
         return False
     state.block_ids = state.drafts.tolist()
+    confirm = getattr(sizer, "confirm_copy", None)
+    if confirm is not None and confirm(state.drafts, state.block_ids):
+        # A full agreement remains eligible to extend a verbatim run.
+        state.copy_drafts = True
+        state.draft_lps = []
+        state.draft_accept_lps = []
+        sizer.interrupt()
+        state.earlier_conf = None
+        return True
     earlier, state.earlier_conf = state.earlier_conf, conf
     sizer.begin(earlier, width)
     _clip_block_drafts(state, sizer.choose(conf))
@@ -6149,7 +6164,17 @@ def _run_verify_cycle_chain(
         and greedy_result is None
         and verify_procs is None
         and sync is None
-        and drafter is None
+        and (
+            drafter is None
+            or (
+                state.verifies_alone
+                and not state.shares_rows
+                and not defer_commit
+                and draft_jobs is None
+                and commit_cache is None
+                and getattr(sizer, "trained_block", False)
+            )
+        )
         and state.live_depth is None
     ):
         scored = greedy_verify(rows, state.drafts)
@@ -6532,6 +6557,12 @@ def _run_verify_cycle_chain(
             )
         if drafter is not None and predrafted and m == m_gpu:
             drafter.adopt_predraft(state, m + 1)
+            # Preserve a ready block when a narrow copy would overwrite it.
+            # Compare them on the next cycle's existing confidence read.
+            if copied and state.verifies_alone and is_greedy and sync is None:
+                offer = getattr(state.depth_sizer, "offer_copy", None)
+                if offer is not None and offer(state.drafts, copied):
+                    copied = []
         elif drafter is not None:
             if predrafted:
                 drafter.discard_predraft()
@@ -6625,6 +6656,9 @@ def _run_verify_cycle_chain(
         if state.depth_sizer is not None:
             if copy_cycle:
                 state.depth_sizer.interrupt()
+                note_copy = getattr(state.depth_sizer, "note_copy", None)
+                if note_copy is not None:
+                    note_copy(m)
             else:
                 state.depth_sizer.note(verified, m)
         note_block = getattr(state.controller, "note_block", None)

@@ -120,6 +120,43 @@ def _concat_captured(captured: Sequence[mx.array]) -> mx.array:
     return mx.concatenate(list(captured), axis=-1)
 
 
+class _TrainedBlockSizer(ConfidenceSizer):
+    """Compare candidate widths within one non-causal block on Qwen4-Exp."""
+
+    trained_block = True
+
+    def note_copy(self, accepted):
+        # A copied block contributes to context length, but its latency and
+        # hit count do not measure the drafter.
+        self.context += 1 + int(accepted)
+
+    READ_COST_SAMPLES = ConfidenceSizer.READ_ROOM_SAMPLES
+
+    def _costs(self):
+        # A narrower verify can be slower across a Metal tile boundary.
+        # Use the measured per-width curve after the request warms up.
+        wide = self.stats.table(self.context)[1]
+        if sum(n >= self.READ_COST_SAMPLES for _, n in wide.values()) < 2:
+            return super()._costs()
+        return self._measured_costs()
+
+    _proposed_copy = None
+
+    def offer_copy(self, drafts, candidate):
+        if int(drafts.shape[0]) != len(candidate):
+            return False
+        self._proposed_copy = drafts, candidate
+        return True
+
+    def confirm_copy(self, drafts, ids):
+        offer, self._proposed_copy = self._proposed_copy, None
+        return offer is not None and offer[0] is drafts and offer[1] == ids
+
+    def interrupt(self):
+        self._proposed_copy = None
+        super().interrupt()
+
+
 class DFlashDrafter:
     """Row-wise DFlash drafting against per-request context caches."""
 
@@ -171,6 +208,7 @@ class DFlashDrafter:
         self._cohort: _Cohort | None = None
         self._depth_stats: DepthStats | None = None
         self._sizer_stats: dict[bool, SizerStats] = {}
+        self._trained_stats = SizerStats()
         # Prefill captures wait under the request id until the scheduler
         # learns the row uid at insert time.
         self._request_seeds: dict[str, list[mx.array]] = {}
@@ -286,7 +324,34 @@ class DFlashDrafter:
         greedy = bool(bg._is_greedy(gen_batch))
         stats = self._sizer_stats.setdefault(greedy, SizerStats())
         offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
-        return ConfidenceSizer(
+        # The non-causal drafter mixes every block position. Extending
+        # beyond training width changes even its first proposal.
+        sampler = bg._resolve_sampler(gen_batch)
+        trained = (
+            greedy
+            and (sampler is None or getattr(sampler, "temp", None) == 0.0)
+            and self.adaptive
+            and wide
+            and self.reads_block
+            and not self.causal
+            and self.kind == "dflash2"
+            and self.fixed_block == _SHARED_BLOCK_ROWS
+            and self.fixed_block == getattr(self.model.config, "block_size", None)
+            and getattr(self.model.config, "hidden_size", None) == 2560
+            and self.target_layer_ids == [5, 15, 25, 35, 45]
+            and depth == self.fixed_block - 1
+            and getattr(gen_batch, "group_size", 1) == 1
+            and len(getattr(gen_batch, "uids", ())) == 1
+            and getattr(bg._mtp_language_model(gen_batch.model), "model_type", None)
+            == "qwen4_exp_text"
+            and not bg._proc_list(gen_batch)
+            and not is_nax_available()
+        )
+        if trained:
+            wide = False
+            stats = self._trained_stats
+        sizer = _TrainedBlockSizer if trained else ConfidenceSizer
+        return sizer(
             stats,
             self.block_size - 1 if wide else depth,
             self.fixed_block - 1,

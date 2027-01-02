@@ -38,7 +38,7 @@ from omlx.model_settings import ModelSettings
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
-from omlx.speculative.dflash import kernels, selection, variants, vocabulary
+from omlx.speculative.dflash import drafter, kernels, selection, variants, vocabulary
 from omlx.utils import gpu_timing
 from omlx.utils.sampling import make_sampler
 
@@ -1939,3 +1939,244 @@ def test_quantized_drafter_load_never_holds_the_full_drafter(tmp_path, dtype):
     )
     assert draft.model.layers[0].mlp.up_proj.scales.dtype == mx.float16
     assert mx.get_peak_memory() - before < 0.75 * full
+
+
+def _trained_block_case(monkeypatch):
+    monkeypatch.setattr(drafter, "is_nax_available", lambda: False)
+    attention = SimpleNamespace(is_causal=False)
+    model = SimpleNamespace(
+        candidate_selector=SimpleNamespace(top_k=16),
+        config=SimpleNamespace(
+            is_causal=False,
+            block_size=8,
+            hidden_size=2560,
+            target_layer_ids=[5, 15, 25, 35, 45],
+        ),
+        layers=[SimpleNamespace(self_attn=attention)],
+    )
+    reader = drafter.DFlashDrafter(
+        model, block_size=8, sized_block=16, sizes_verify=True, source_path="tiny"
+    )
+    batch = SimpleNamespace(
+        uids=[5],
+        model=SimpleNamespace(model_type="qwen4_exp_text"),
+        samplers=[None],
+        fallback_sampler=None,
+        prompt_cache=[SimpleNamespace(offset=4088)],
+        logits_processors=[[]],
+    )
+    return reader, batch
+
+
+def test_training_window_preserves_native_block(monkeypatch):
+    reader, batch = _trained_block_case(monkeypatch)
+    sizer = reader.depth_sizer(batch, reader.depth)
+    assert sizer.reads and sizer.greedy and sizer.max_depth == sizer.base_depth == 7
+    assert type(sizer) is drafter._TrainedBlockSizer
+    assert sizer.context == 4088
+    for _ in range(30):
+        sizer.note(7, 7)
+        assert not sizer.wide_block
+    assert reader._next_block([SimpleNamespace(depth_sizer=sizer)]) == 8
+    assert reader.depth_sizer(batch, reader.depth).stats is sizer.stats
+    batch.uids.append(6)
+    other = reader.depth_sizer(batch, reader.depth)
+    assert other.max_depth == 15 and other.stats is not sizer.stats
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "sampling",
+        "unknown",
+        "processors",
+        "mixed",
+        "causal",
+        "target",
+        "nax",
+        "geometry",
+        "layers",
+        "hidden",
+        "fixed",
+    ],
+)
+def test_training_window_leaves_other_requests_alone(monkeypatch, variant):
+    reader, batch = _trained_block_case(monkeypatch)
+    if variant == "sampling":
+        batch.samplers[0] = SimpleNamespace(temp=1.0)
+    elif variant == "unknown":
+        batch.fallback_sampler = lambda x: x
+    elif variant == "processors":
+        batch.logits_processors[0].append(object())
+    elif variant == "mixed":
+        batch.group_size = 2
+    elif variant == "causal":
+        reader.causal = True
+    elif variant == "target":
+        batch.model.model_type = "other"
+    elif variant == "nax":
+        monkeypatch.setattr(drafter, "is_nax_available", lambda: True)
+    elif variant == "geometry":
+        reader.model.config.block_size = 16
+    elif variant == "layers":
+        reader.target_layer_ids = [1, 2]
+    elif variant == "hidden":
+        reader.model.config.hidden_size = 2048
+    elif variant == "fixed":
+        reader.adaptive = False
+    sizer = reader.depth_sizer(batch, reader.depth)
+    assert sizer.max_depth == 15
+    assert type(sizer) is drafter.ConfidenceSizer
+    assert sizer.stats is not reader._trained_stats
+
+
+def test_training_window_separates_saved_controller_history(monkeypatch):
+    reader, batch = _trained_block_case(monkeypatch)
+    bg = drafter.bg
+    monkeypatch.setattr(bg, "_mtp_depth_fixed", lambda model: False)
+    monkeypatch.setattr(bg, "_dspark_host", lambda model: None)
+    monkeypatch.setattr(
+        bg, "_DepthController", lambda depth, **kw: SimpleNamespace(**kw)
+    )
+    history = object()
+    batch.model._omlx_mtp_depth_seed = history
+    a, b, c = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    batch.samplers[0] = SimpleNamespace(temp=0.0)
+    bg._attach_depth_control(batch, a, reader, reader.depth)
+    assert a.controller.seed is None
+    assert batch.model._omlx_mtp_depth_seed is history
+    batch.samplers[0] = SimpleNamespace(temp=1.0)
+    bg._attach_depth_control(batch, b, reader, reader.depth)
+    assert b.controller.seed is history
+    assert b.depth_sizer.stats is not a.depth_sizer.stats
+    batch.samplers[0] = None
+    bg._attach_depth_control(batch, c, reader, reader.depth)
+    assert c.controller.seed is a.controller
+    assert batch.model._omlx_mtp_depth_seed is b.controller
+
+
+def test_copy_progress_is_not_a_drafter_observation(monkeypatch):
+    reader, batch = _trained_block_case(monkeypatch)
+    sizer = reader.depth_sizer(batch, reader.depth)
+    prior = sizer.stats.table(sizer.context)
+    sizer.interrupt()
+    sizer.note_copy(15)
+    assert sizer.context == 4104
+    assert sizer.stats.table(sizer.context) is not prior
+    assert sizer.stats.tokens == sizer.stats.ms == 0
+
+
+def test_nonmonotone_block_costs_and_sparse_history(monkeypatch):
+    reader, batch = _trained_block_case(monkeypatch)
+    sizer = reader.depth_sizer(batch, reader.depth)
+    timings = sizer.stats.table(sizer.context)[1]
+    timings.update(
+        {
+            depth: [t, 1]
+            for depth, t in enumerate((19.0, 22.0, 24.0, 28.0, 30.0, 37.0, 36.0), 1)
+        }
+    )
+    initial = sizer._costs()
+    assert initial[6] < initial[7]
+    timings[6][1] = 9
+    assert sizer._costs() == drafter.ConfidenceSizer._costs(sizer)
+    for entry in timings.values():
+        entry[1] = 8
+    learned = sizer._costs()
+    assert learned[6] == 37.0 and learned[7] == 36.0
+    assert sizer._choose([1.0] * 7) == 7
+    assert sizer._choose([1.0] * 5 + [0.01, 0.01]) == 5
+    assert sizer._choose([0.01] * 7) == 1
+
+
+@pytest.mark.parametrize("mode", ["same", "mismatch", "replaced", "wide"])
+def test_compare_copy_without_replacing_the_ready_block(monkeypatch, mode):
+    reader, batch = _trained_block_case(monkeypatch)
+    sizer = reader.depth_sizer(batch, reader.depth)
+    model_ids = list(range(7))
+    early = SimpleNamespace(shape=(7,))
+    offered = model_ids.copy()
+    if mode == "wide":
+        assert not sizer.offer_copy(early, list(range(15)))
+        return
+    if mode == "mismatch":
+        offered[3] = 41
+    assert sizer.offer_copy(early, offered)
+    seen = early if mode != "replaced" else SimpleNamespace(shape=(7,))
+    assert sizer.confirm_copy(seen, model_ids) is (mode == "same")
+    assert not sizer.confirm_copy(early, model_ids)
+    assert sizer.offer_copy(early, offered)
+    sizer.interrupt()
+    assert not sizer.confirm_copy(early, model_ids)
+
+
+@pytest.mark.parametrize(
+    "mode", ["match", "mismatch", "replaced", "no-read", "whole", "shared", "copy"]
+)
+def test_compare_prefetch_in_the_actual_host_read(monkeypatch, mode):
+    reader, batch = _trained_block_case(monkeypatch)
+    sizer = reader.depth_sizer(batch, reader.depth)
+    bg = drafter.bg
+    ids = list(range(7))
+    drafts = mx.array(ids, dtype=mx.uint32)
+    state = SimpleNamespace(
+        drafts=drafts,
+        copy_drafts=mode == "copy",
+        controller=None,
+        verifies_alone=mode != "shared",
+        draft_lps=list(range(7)),
+        draft_accept_lps=list(range(7)),
+        earlier_conf=None,
+        block_ids=[],
+    )
+    suggested = ids.copy()
+    if mode == "mismatch":
+        suggested[-1] = 71
+    assert sizer.offer_copy(drafts, suggested)
+    if mode == "replaced":
+        state.drafts = mx.array(ids, dtype=mx.uint32)
+    monkeypatch.setattr(bg, "_block_confidence", lambda obj: [1.0] * 7)
+    monkeypatch.setattr(
+        sizer, "reading", lambda width: mode not in ("no-read", "whole")
+    )
+    monkeypatch.setattr(sizer, "whole_block", lambda: mode == "whole")
+    calls = []
+    monkeypatch.setattr(sizer, "choose", lambda conf: calls.append(True) or 3)
+    read = bg._read_block_depth(state, sizer, None)
+    if mode == "match":
+        assert read and not calls and state.copy_drafts
+        assert not state.draft_lps and not state.draft_accept_lps
+        assert state.block_ids == ids and state.drafts is drafts
+    elif mode in ("mismatch", "replaced"):
+        assert read and len(calls) == 1 and not state.copy_drafts
+        assert state.drafts.tolist() == ids[:3]
+        assert len(state.draft_accept_lps) == len(state.draft_lps) == 3
+    else:
+        assert read == (mode == "whole") and not calls
+        assert state.copy_drafts == (mode == "copy")
+        assert state.drafts is drafts
+        if not read:
+            sizer.interrupt()
+    assert not sizer.confirm_copy(drafts, ids)
+
+
+@pytest.mark.parametrize("n", range(2, 17))
+def test_external_greedy_verify_packet(n):
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    bg = drafter.bg
+    x = mx.random.normal((n, 248320), key=mx.random.key(n + 160)).astype(mx.bfloat16)
+    x[0, :] = -float("inf")
+    x[0, :4096] = 2.0
+    x[0, 5] = 2.984375
+    x[0, 1053] = 3.0
+    expected = bg._logprobs(x)
+    target = bg._greedy_targets(expected).tolist()
+    assert target[0] == 5
+    for first in sorted({0, n // 2, n - 1}):
+        draft = target[:-1]
+        if first < n - 1:
+            draft[first] = (draft[first] + 1) % x.shape[-1]
+        actual, packet = bg.greedy_verify(x, mx.array(draft, dtype=mx.uint32))
+        assert packet.tolist() == [first, *target, *draft]
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
