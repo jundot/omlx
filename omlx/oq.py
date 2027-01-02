@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
 
 import numpy as np
-from safetensors import safe_open
 
 try:
     import mlx.core as mx
@@ -39,7 +38,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
-    from mlx_vlm.models import kolibri1
+    from mlx_vlm.models import kolibri1, lfm3
 
     from omlx import oq_sensitivity
     from omlx.oqh import format as oqh_format
@@ -47,7 +46,8 @@ try:
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
-    from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
+    from omlx.patches.dory2 import apply_dory2_patch
+    from omlx.patches.dory2 import oq_layout as dory2_layout
     from omlx.patches.ernie5_5 import oq as ernie5_5_oq
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
@@ -80,12 +80,17 @@ from omlx.model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
     _has_vision_subconfig,
     decision_kind,
+    is_unsupported_pplx,
 )
-from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from omlx.model_settings import (
+    LINEAR_ATTENTION_LAYER_TYPES,
+    QWEN4_EXP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
+)
 from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
 from omlx.patches.bailing_moe_v3_vl import (
     apply_ling_vl_patch,
-    find_ling_dspark_bundle,
+    ling_dspark_weights,
     with_nextn_default,
 )
 
@@ -1089,7 +1094,14 @@ def _is_audio_tensor(name: str) -> bool:
 def _is_moe_router(path: str) -> bool:
     """Detect MoE router/gate layers (distinct from gate_proj)."""
     if path.endswith(
-        ("mlp.gate", ".router", ".router.layer", ".v_router", ".router.proj")
+        (
+            "mlp.gate",
+            "mlp.gate.gate_proj",
+            ".router",
+            ".router.layer",
+            ".v_router",
+            ".router.proj",
+        )
     ):
         return True
     if path.endswith(".gate") and "gate_proj" not in path:
@@ -2106,7 +2118,7 @@ def keeps_bundled_draft(source: str | Path, text_only: bool = False) -> bool:
     """True when the output carries a bundled DSpark draft the runtime can use."""
     if bundled_inkling2_dspark_path(source) is not None:
         return True
-    return not text_only and _nested_bundled_draft(Path(source)) is not None
+    return not text_only and _bundled_dspark_dir(source) is not None
 
 
 def resolve_output_name(
@@ -3301,16 +3313,14 @@ class _TrackedTensor:
 _FP8_WEIGHT_DTYPES = frozenset(("F8_E4M3", "F8_E5M2", "I8"))
 
 
-def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype, *, block_size=None):
+def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype):
     """Block-scaled dequant of a single FP8/I8 weight+scale pair to BF16."""
     if weight_raw.ndim == 3 and scale_raw.ndim == 3:
         # Fused expert stacks (Hy4-flash experts.gate_up_proj) carry one scale
         # grid per expert; dequantize one expert at a time.
         return mx.stack(
             [
-                _block_dequant_fp8(
-                    weight_raw[e], scale_raw[e], w_dtype, s_dtype, block_size=block_size
-                )
+                _block_dequant_fp8(weight_raw[e], scale_raw[e], w_dtype, s_dtype)
                 for e in range(weight_raw.shape[0])
             ]
         )
@@ -3330,9 +3340,7 @@ def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype, *, block_size=No
         scale = scale_raw
 
     if w_dtype in ("F8_E4M3", "F8_E5M2"):
-        weight = mx.from_fp8(
-            weight_raw, dtype=mx.float32 if block_size is not None else mx.bfloat16
-        )
+        weight = mx.from_fp8(weight_raw, dtype=mx.bfloat16)
     else:
         weight = weight_raw.astype(mx.bfloat16)
 
@@ -3349,22 +3357,14 @@ def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype, *, block_size=No
                 return block
         return None
 
-    if block_size is None:
-        bs_row = _infer_block(m, sm)
-        bs_col = _infer_block(n, sn)
-    else:
-        bs_row, bs_col = block_size
-        if (sm, sn) != ((m + bs_row - 1) // bs_row, (n + bs_col - 1) // bs_col):
-            raise ValueError(
-                f"scale shape {scale.shape} does not match declared FP8 block "
-                f"{block_size} for weight shape {weight.shape}"
-            )
+    bs_row = _infer_block(m, sm)
+    bs_col = _infer_block(n, sn)
     if bs_row is None or bs_col is None:
         raise ValueError(
             f"weight shape ({m},{n}) not divisible by scale shape ({sm},{sn})"
         )
 
-    if bs_row > 1 or (block_size is not None and n % bs_col):
+    if bs_row > 1:
         target_m = sm * bs_row
         target_n = sn * bs_col
         pad_bottom = max(0, target_m - m)
@@ -3382,8 +3382,6 @@ def _block_dequant_fp8(weight_raw, scale_raw, w_dtype, s_dtype, *, block_size=No
         weight = (weight * scale[:, :, None]).reshape(m, n)
 
     weight = weight.astype(mx.bfloat16)
-    if block_size is not None:
-        weight = mx.contiguous(weight)
     mx.eval(weight)
     return weight
 
@@ -4208,6 +4206,21 @@ def _estimate_mtp_donor_bytes(source: Path, config: dict, donor: Path) -> int:
     return sum(index[key][3] - index[key][2] for key in mapping)
 
 
+def _check_decision_source(source: Path, config: dict, text_only: bool) -> str | None:
+    if is_unsupported_pplx(source, config):
+        raise ValueError(
+            "oQ supports only Perplexity Decider v1.3 on a dense Qwen3.5 backbone"
+        )
+    kind = decision_kind(source, config)
+    if text_only and kind in {"d3", "pplx"}:
+        name = "Decision 3.0" if kind == "d3" else "Perplexity Decider"
+        raise ValueError(
+            f"{name} reads images with its vision tower; text-only output is "
+            "not supported"
+        )
+    return kind
+
+
 def estimate_bpw_and_size(
     model_path: str,
     oq_level: int,
@@ -4250,8 +4263,7 @@ def estimate_bpw_and_size(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if text_only and decision_kind(source, config) == "d3":
-        raise ValueError("Decision 3.0 requires its vision encoder")
+    _check_decision_source(source, config, text_only)
     if text_only and config.get("model_type") == LING_VL_MODEL_TYPE:
         raise ValueError("oQ has no text-only output for Ling 3.2 Flash")
 
@@ -5061,6 +5073,8 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "lfm3":
+        return lfm3.Model(lfm3.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "kolibri1":
         return kolibri1.Model(kolibri1.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":
@@ -5086,7 +5100,12 @@ def _build_model_sanitizer(
         or (
             text_only
             and model_type
-            not in ("glm5_next", *_HY_V4_MODEL_TYPES, *QWEN4_EXP_MODEL_TYPES)
+            not in (
+                "glm5_next",
+                "muse_glimmer",
+                *_HY_V4_MODEL_TYPES,
+                *QWEN4_EXP_MODEL_TYPES,
+            )
         )
     )
 
@@ -5417,6 +5436,9 @@ def _build_model_sanitizer(
         if config.get("model_type") == LING_VL_MODEL_TYPE:
             apply_ling_vl_patch()
 
+        if config.get("model_type") == "dory2":
+            apply_dory2_patch()
+
         # Apply mlx-lm MTP patch so the patched __init__/sanitize handle
         # mtp.* tensors correctly. Idempotent — apply() is a no-op once
         # patched.
@@ -5486,6 +5508,7 @@ _SIDECAR_PATTERNS = (
     "added_tokens.json",
     "merges.txt",
     "vocab.json",
+    "config_sentence_transformers.json",
 )
 
 # Processor configs describe image / audio preprocessing. A text-only
@@ -5567,37 +5590,23 @@ def _copy_model_sidecars(
                 _copy_sidecar_tree(codec, output / name)
 
 
-def _nested_bundled_draft(source: Path) -> Path | tuple[Path, ...] | None:
-    try:
-        config = json.loads((source / "config.json").read_text())
-    except (OSError, ValueError):
-        config = {}
-    if not isinstance(config, dict) or config.get("model_type") != LING_VL_MODEL_TYPE:
-        return minimax_dspark.bundled_dspark_path(source)
-
-    # Unlike local runtime discovery (which supports HF snapshot links), an
-    # exporter must not copy weights or metadata linked out of the bundle.
-    bundle = find_ling_dspark_bundle(source, config, follow_symlinks=False)
-    return bundle.files if bundle is not None else None
+def _bundled_dspark_dir(source: str | Path) -> Path | None:
+    draft = minimax_dspark.bundled_dspark_path(source)
+    if draft is None and (Path(source) / minimax_dspark.DSPARK_DIRNAME).is_dir():
+        weights = ling_dspark_weights(source, source_config(source))
+        draft = weights and weights.parent
+    return draft
 
 
 def _copy_bundled_drafts(source: Path, output: Path) -> None:
-    draft = _nested_bundled_draft(source)
-    if draft is None:
-        return
-    if isinstance(draft, Path):
-        _copy_sidecar_tree(draft, output / draft.name)
-        return
+    """Copy a bundled speculative draft checkpoint next to the output.
 
-    target = output / "dspark"
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"Ling DSpark output already exists: {target}")
-    with tempfile.TemporaryDirectory(dir=output, prefix=".dspark-") as tmp:
-        staging = Path(tmp) / target.name
-        staging.mkdir()
-        for source_file in draft:
-            shutil.copyfile(source_file, staging / source_file.name)
-        staging.rename(target)
+    MiniMax M3.1 ships its DSpark draft in ``dspark/``. The draft stays in its
+    source precision: it is small and only affects draft acceptance.
+    """
+    draft = _bundled_dspark_dir(source)
+    if draft is not None:
+        _copy_sidecar_tree(draft, output / draft.name)
 
 
 def _build_non_quantizable_set(config: dict) -> set:
@@ -5822,17 +5831,6 @@ class _LazyTensorIndex:
         config: dict | None = None,
     ):
         self._allow_mxfp8_scale_inv_passthrough = allow_mxfp8_scale_inv_passthrough
-        self._fp8_block_size = None
-        if config:
-            for section in (config, config.get("text_config")):
-                encoding = section.get("quantization_config") if isinstance(section, dict) else None
-                if not isinstance(encoding, dict) or encoding.get("quant_method") != "fp8":
-                    continue
-                block = encoding.get("weight_block_size")
-                if (isinstance(block, (list, tuple)) and len(block) == 2
-                        and all(type(size) is int and size > 0 for size in block)):
-                    self._fp8_block_size = tuple(block)
-                    break
         self._u8_mxfp4 = bool(
             config
             and (
@@ -6143,15 +6141,7 @@ class _LazyTensorIndex:
                 mode="nvfp4",
             ).astype(mx.bfloat16)
         else:
-            block_size = (
-                self._fp8_block_size
-                if sk.endswith("_scale_inv") and w_meta[5] in ("F8_E4M3", "F8_E5M2")
-                and s_meta[5] in ("F32", "BF16", "F16")
-                else None
-            )
-            weight = _block_dequant_fp8(
-                weight_raw, scale_raw, w_meta[5], s_meta[5], block_size=block_size
-            )
+            weight = _block_dequant_fp8(weight_raw, scale_raw, w_meta[5], s_meta[5])
         del weight_raw, scale_raw
         mx.clear_cache()
         return weight
@@ -6626,7 +6616,7 @@ def _source_imatrix_signature(
         in _NEMOTRON_H_MODEL_TYPES
     ):
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
-    elif _is_ling_stream(config):
+    elif config.get("model_type") == LING_VL_MODEL_TYPE:
         signature["layer_walk"] = "ling_vl_untied_lm_head_v2"
     elif model_type == "bailing_hybrid":
         signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
@@ -7374,34 +7364,35 @@ def _refine_affine_codes(weight, packed, scales, biases, hessian, bits, group_si
     in_dim = int(weight.shape[-1])
     w3 = weight.reshape(-1, *weight.shape[-2:]) if weight.ndim == 3 else weight[None]
     n_exp, n_rows = int(w3.shape[0]), int(w3.shape[1])
-    codes = _unpack_affine_codes(packed, bits, group_size, in_dim)
-    codes = codes.reshape(n_exp, n_rows, in_dim)
+    packed3 = packed.reshape(n_exp, n_rows, -1)
     s_all = scales.astype(mx.float32).reshape(n_exp, n_rows, -1)
     b_all = biases.astype(mx.float32).reshape(n_exp, n_rows, -1)
     rows = max(1, _OQE_REFINE_CHUNK_ELEMS // (n_exp * in_dim))
+    one = mx.ones((1, 1, 1), mx.float32)
     out = []
     before = after = 0.0
     for r0 in range(0, n_rows, rows):
         r1 = min(n_rows, r0 + rows)
         q, b0, b1 = _refine_code_block(
             w3[:, r0:r1].astype(mx.float32),
-            codes[:, r0:r1],
+            _unpack_affine_codes(packed3[:, r0:r1], bits, group_size, in_dim),
             s_all[:, r0:r1],
             b_all[:, r0:r1],
             hessian,
             bits,
             group_size,
         )
-        mx.eval(q)
-        out.append(q)
+        part = _pack_affine_codes(
+            q.reshape(-1, in_dim), one, mx.zeros_like(one), group_size, bits
+        )
+        part = part.reshape(n_exp, r1 - r0, -1)
+        mx.eval(part)
+        out.append(part)
         before += b0
         after += b1
     if not (math.isfinite(after) and after <= before):
         return None
-    codes = mx.concatenate(out, axis=1).reshape(-1, in_dim)
-    one = mx.ones((1, 1, 1), mx.float32)
-    new_packed = _pack_affine_codes(codes, one, mx.zeros_like(one), group_size, bits)
-    new_packed = new_packed.reshape(*lead, -1)
+    new_packed = mx.concatenate(out, axis=1).reshape(*lead, -1)
     mx.eval(new_packed)
     return new_packed, before, after
 
@@ -7598,10 +7589,6 @@ def quantize_oq_streaming(
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
     search_helpers: tuple[str, ...] = (),
-    *,
-    ling_oqh_bank_rates: dict[int, float] | None = None,
-    ling_oqh_publish: Callable[[Callable[[], None]], None] | None = None,
-    oqh_checkpoint: Callable[..., Callable[[Path], None] | None] | None = None,
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7681,22 +7668,8 @@ def quantize_oq_streaming(
             stays the same.
             Implies the oQe calibration. It needs the original weights, so a
             source that only a proxy can calibrate is refused.
-            For Ling 3.3 Flash, oq_level selects the native routed rate (2, 2.5,
-            3, 3.5, 4, 5, or 6). Eligible FP8 KDA projections remain Q8/g64 and
-            other tensors retain original precision. Conversion needs original
-            BF16/block-FP8 and Metal; loading needs a compatible Ling oQh v2
-            reader. Resume against the same untouched output and original input;
-            the calibration panel is rebuilt; imatrix cache paths and strict
-            cache mode are not supported.
         search_helpers: Node ids of paired CUDA helpers that share the oQh
             trellis search with this Mac. Empty searches on this Mac only.
-        ling_oqh_bank_rates: Optional Ling 3.3 oQh overrides keyed by integer
-            routed layer (4–71). Each whole bank shares one rate; unlisted
-            banks use oq_level. Omit this with oq_level=3 for the fixed t3 recipe.
-        ling_oqh_publish: Optional wrapper for the Ling oQh config link, invoked
-            after verification to arbitrate publication against cancellation.
-        oqh_checkpoint: Optional non-Ling checkpoint opener that restores
-            verified trellis shards and returns a callback to seal new shards.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -7710,29 +7683,6 @@ def quantize_oq_streaming(
 
     source = Path(model_path)
     output = Path(output_path)
-    config = source_config(source) if hadamard else None
-    if hadamard and config.get("model_type") == LING_VL_MODEL_TYPE:
-        from .patches.bailing_moe_v3_vl import oq as ling_oq
-
-        if group_size != 64 or dtype != "bfloat16":
-            raise ValueError("Ling oQh requires KDA Q8/g64 and BF16 conversion")
-        if (
-            text_only or target_bpw is not None or hard_cap_bpw is not None
-            or sensitivity_model_path or sensitivity_map_override is not None
-            or stream_calibration is False or search_helpers or trust_remote_code
-            or preserve_ngram_table
-        ):
-            raise ValueError("Ling oQh requires native original-weight streaming and explicit routed rates")
-        if imatrix_cache_path or imatrix_strict:
-            raise ValueError("Ling oQh does not use an imatrix cache")
-        return ling_oq.quantize(
-            source, output, config, preserve_mtp=preserve_mtp,
-            samples=imatrix_num_samples, length=imatrix_seq_length,
-            progress=progress_callback, rate=oq_level, bank_rates=ling_oqh_bank_rates,
-            publish=ling_oqh_publish,
-        )
-    if ling_oqh_bank_rates is not None:
-        raise ValueError("ling_oqh_bank_rates requires a Ling 3.3 Flash oQh build")
     resume = hadamard and oqh_format.is_unfinished_build(output)
     if output.exists() and not resume:
         raise ValueError(f"Output directory already exists: {output_path}")
@@ -7760,8 +7710,7 @@ def quantize_oq_streaming(
             logger.info("oQ%s progress %.1f%%: %s", f"{oq_level:g}", pct, message)
             _progress_last_log.update({"time": now, "pct": pct, "detail": detail})
 
-    if config is None:
-        config = source_config(source)
+    config = source_config(source)
     normalized_model_type = str(config.get("model_type", "")).lower().replace(
         "-", "_"
     )
@@ -7828,15 +7777,13 @@ def quantize_oq_streaming(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if decision_kind(source, config) == "d3":
-        if text_only:
-            raise ValueError(
-                "Decision 3.0 reads images with its vision tower; text-only "
-                "output is not supported"
-            )
+    kind = _check_decision_source(source, config, text_only)
+    if kind == "d3":
         d3_config = json.loads((source / D3_DECISION_CONFIG).read_text())
         if d3_config.get("attention_mode") == "noncausal_full_attention":
             config["_oq_noncausal_attention"] = True
+    elif kind in {"nemotron", "pplx"}:
+        config["_oq_noncausal_attention"] = True
     static_sensitivity_map = _normalize_sensitivity_map_override(
         config, sensitivity_map_override
     )
@@ -8424,6 +8371,10 @@ def quantize_oq_streaming(
         for path in moved:
             del oqh_plan[path], oqh_codes["tensors"][path]
             config["_oq_boost_map"][path] = top
+        scheme = oqh_targets.scheme_for(config)
+        config["_oq_non_quantizable"].update(
+            p for p in named_shapes if scheme.keeps_source(p, oqh_codes["tensors"])
+        )
         logger.info(f"oQ{oq_level:g}: oQh {len(moved)} targets move to 8-bit")
         for name, group in oqh_codes["groups"].items():
             logger.info(
@@ -8727,7 +8678,6 @@ def quantize_oq_streaming(
                 progress_callback=cb,
                 search=search,
                 resume=resume,
-                checkpoint=oqh_checkpoint,
             )
         out_shard_idx = oqh_report.pop("shards")
 
@@ -9045,16 +8995,13 @@ def _load_builtin_calibration(
         for key in _OQE_CODE_MULTILINGUAL_KEYS:
             texts.extend(all_data.get(key, []))
     elif dataset == "code_multilingual":
-        prose = [t for key in _OQ_MULTILINGUAL_KEYS for t in all_data.get(key, [])]
-        code_rows = round(num_samples * _SENS_CODE_ROW_SHARE)
-        if num_samples > 0 and code_rows == 0:
-            # Zero means unlimited to _calibration_rows, not an empty slice.
-            return _calibration_rows(tokenizer, prose, num_samples, seq_length)
         code = json.loads(
             (Path(__file__).parent / "oqe_calibration_data.json").read_text(
                 encoding="utf-8"
             )
         )["code"]
+        prose = [t for key in _OQ_MULTILINGUAL_KEYS for t in all_data.get(key, [])]
+        code_rows = round(num_samples * _SENS_CODE_ROW_SHARE)
         return mx.concatenate(
             [
                 _calibration_rows(tokenizer, code, code_rows, seq_length),
@@ -9217,6 +9164,8 @@ def _find_model_layers(model):
         return model.model.language_model.embed, model.layers
     if inkling2_layout.is_inkling2_model(model):
         return inkling2_layout.embed_fn(model), inkling2_layout.walk_layers(model)
+    if dory2_layout.is_dory2_model(model):
+        return model.model.embed_tokens, dory2_layout.walk_layers(model)
     if getattr(model, "model_type", None) == "deepseek_v41":
         return model.language_model.embed, model.language_model.layers
     if getattr(model, "model_type", None) == "spark2_5":
@@ -9271,6 +9220,7 @@ _DEEPSEEK_V4_LAYER_STATE_KIND = "deepseek_v4"
 _KIMI_K3_LAYER_STATE_KIND = "kimi_k3"
 _LLAMA4_SCALED_LAYER_STATE_KIND = "llama4_attn_scale"
 _INKLING2_LAYER_STATE_KIND = "inkling2"
+_DORY2_LAYER_STATE_KIND = "dory2"
 
 
 def _find_layer_model(model, layers):
@@ -9607,7 +9557,7 @@ def _commit_layer_forward_aux(state, layer_idx: int, aux, fallback=None) -> None
         state["prev_topk_indices"] = aux if aux is not None else fallback
     elif state.get("kind") == _KIMI_K3_LAYER_STATE_KIND:
         state["blocks"] = aux
-    elif state.get("kind") == _INKLING2_LAYER_STATE_KIND:
+    elif state.get("kind") in (_INKLING2_LAYER_STATE_KIND, _DORY2_LAYER_STATE_KIND):
         state.update(aux)
 
 
@@ -9718,6 +9668,11 @@ def _forward_layer_result(block, inputs, mask, position_ids, layer_idx=None):
             raise RuntimeError(
                 f"Inkling 2 calibration forward failed at layer {layer_idx}: {e}"
             ) from e
+    if (
+        isinstance(position_ids, dict)
+        and position_ids.get("kind") == _DORY2_LAYER_STATE_KIND
+    ):
+        return dory2_layout.walk_step(block, position_ids, layer_idx, inputs)
     if (
         isinstance(position_ids, dict)
         and position_ids.get("kind") == _LLAMA4_SCALED_LAYER_STATE_KIND
@@ -9989,6 +9944,9 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
             **inkling2_layout.walk_state(model),
         }
         return inputs, [None] * len(layers), state
+    if dory2_layout.is_dory2_model(model):
+        state = {"kind": _DORY2_LAYER_STATE_KIND, "model": model}
+        return inputs, [None] * len(layers), state
     gemma4_inputs = _prepare_gemma4_layer_inputs(model, layers, calib_data, inputs)
     if gemma4_inputs is not None:
         return gemma4_inputs
@@ -10244,11 +10202,12 @@ class OQImatrixCollector:
             if getattr(x, "shape", ()) and int(x.shape[-1]) != in_dim:
                 return
             mx.eval(x)
-            x_np = np.asarray(x.astype(mx.float32)).reshape(-1, in_dim)
+            squared = mx.square(x.astype(mx.float32))
+            x_np = np.asarray(squared).reshape(-1, in_dim)
             if x_np.shape[0] == 0:
                 return
             entry = self._ensure_entry(name, (in_dim,), (1,))
-            entry.in_sum2 += np.square(x_np, dtype=np.float32).sum(axis=0)
+            entry.in_sum2 += x_np.sum(axis=0)
             entry.counts[0] += x_np.shape[0]
         except Exception as e:
             logger.debug("oQe imatrix dense capture skipped for %s: %s", name, e)
@@ -10413,8 +10372,12 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type == LING_VL_MODEL_TYPE and getattr(model, "mtp", None) is None:
-        return _collect_untied_lm_head_imatrix(model.model, hidden, collector, "lm_head")
+    if model_type == "dory2" or (
+        model_type == LING_VL_MODEL_TYPE and not hasattr(model, "mtp")
+    ):
+        return _collect_untied_lm_head_imatrix(
+            model.model, hidden, collector, "lm_head"
+        )
     if model_type not in (
         "glm5_next",
         "flint",
@@ -11321,7 +11284,7 @@ def _streamed_qwen4_exp_state(config: dict, calib_data, embedded):
     causal_mask = nn.MultiHeadAttention.create_additive_causal_mask(seq_len)
     causal_mask = causal_mask.astype(inputs.dtype)
     layer_masks = [
-        None if layer_type == "linear_attention" else causal_mask
+        None if layer_type in LINEAR_ATTENTION_LAYER_TYPES else causal_mask
         for layer_type in layer_types
     ]
     position_ids = mx.broadcast_to(
@@ -11525,20 +11488,24 @@ def _refine_qwen4_exp_final(mixer, head, hidden_states, writer, stats) -> None:
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     """Streamed counterpart of _collect_untied_lm_head_imatrix."""
     plan = _streamed_source_plan(source, config)
-    prefix = _stream_text_layer_prefix(config).removesuffix("model.layers.")
-    norm_key = f"{prefix}model.norm.weight"
-    head_name = f"{prefix}lm_head"
-    head_key = f"{head_name}.weight"
+    base = _stream_text_layer_prefix(config).removesuffix("model.layers.")
+    norm_key = f"{base}model.norm.weight"
+    head_key = f"{base}lm_head.weight"
     if head_key not in plan or norm_key not in plan:
         return 0
     collapse = None
     if _is_hy_v4_config(config):
         collapse = _streamed_hy_v4_hc_head(plan, config)
-    hidden_size = int(plan.plan_shape(head_key)[1])
+    head_weight = plan.pop(head_key)
+    norm_weight = plan.pop(norm_key)
+    hidden_size = int(head_weight.shape[1])
     norm = nn.RMSNorm(hidden_size, eps=_stream_final_norm_eps(config))
-    norm.weight = plan.pop(norm_key)
-    head = nn.Linear(hidden_size, 1, bias=False)
+    norm.weight = norm_weight
+    head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
+    head.weight = head_weight
     norm.eval()
+    head.eval()
+    mx.eval(norm.parameters(), head.parameters())
     before = len(collector.entries)
     for hidden in working:
         if collapse is not None:
@@ -11547,8 +11514,8 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
             h = hidden.mean(axis=2)
         else:
             h = hidden
-        collector.collect_dense(head_name, head, norm(h))
-    del norm, head, collapse
+        collector.collect_dense(f"{base}lm_head", head, norm(h))
+    del norm, head, head_weight, norm_weight, collapse
     mx.clear_cache()
     return 1 if len(collector.entries) > before else 0
 
@@ -12266,8 +12233,6 @@ class _OQRefineWriter:
         self.quantization = quantization
         self.pending: dict[str, dict[str, mx.array]] = {}
         self.last_layer: dict[str, int] = {}
-        self._read_name: str | None = None
-        self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
             if not key.endswith(".scales"):
                 continue
@@ -12290,12 +12255,9 @@ class _OQRefineWriter:
         return int(cfg["bits"]), int(cfg["group_size"])
 
     def read(self, base: str):
-        shard = self.weight_map[f"{base}.weight"]
-        if self._read_name != shard:
-            self._read_tensors = mx.load(str(self.output / shard))
-            self._read_name = shard
+        tensors = mx.load(str(self.output / self.weight_map[f"{base}.weight"]))
         parts = ("weight", "scales", "biases")
-        return tuple(self._read_tensors[f"{base}.{part}"] for part in parts)
+        return tuple(tensors[f"{base}.{part}"] for part in parts)
 
     def write(self, base: str, packed) -> None:
         shard = self.weight_map[f"{base}.weight"]
@@ -12318,8 +12280,6 @@ class _OQRefineWriter:
         pending = self.pending.pop(shard, None)
         if not pending:
             return
-        if self._read_name == shard:
-            self._read_name, self._read_tensors = None, {}
         path = self.output / shard
         tensors = mx.load(str(path))
         tensors.update(pending)
@@ -12550,11 +12510,15 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
     norm = getattr(core, "norm", None)
     if norm is None:
         return
+    _refine_normed_head(name, norm, module, hidden_states, writer, stats)
+
+
+def _refine_normed_head(name, norm, head, hidden_states, writer, stats) -> None:
     collector = _OQGramCollector()
     for hidden in hidden_states:
         collector.begin_forward()
-        collector.collect_dense(name, module, norm(hidden))
-    _refine_captured(collector, {name: module}, writer, stats)
+        collector.collect_dense(name, head, norm(hidden))
+    _refine_captured(collector, {name: head}, writer, stats)
 
 
 def _refine_slots(
@@ -12581,6 +12545,11 @@ def _refine_slots(
         collector.begin_forward()
         held[id(block)] = (collector, complete)
         return
+    engram = getattr(block, "engram_layer", None)
+    if engram is not None:
+        _release_weights(engram.multi_head_embedding)
+        mx.synchronize()
+        mx.clear_cache()
     if complete:
         writer.process(collector, modules, stats)
     else:
@@ -12814,8 +12783,19 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         del block, run_slots
         progress(layer_idx + 1, total_layers)
 
-    if is_qwen4_exp and stats["skipped_layers"] == 0:
+    if stats["skipped_layers"] > 0:
+        return
+    if is_qwen4_exp:
         _refine_streamed_qwen4_exp_final(source, config, working, writer, stats)
+        return
+    base = _stream_text_layer_prefix(config).removesuffix("model.layers.")
+    head_name = f"{base}lm_head"
+    plain = slot_states is None and not isinstance(position_ids, dict)
+    if plain and writer.spec(head_name) is not None:
+        parts = _streamed_output_head(source, config).parts
+        _refine_normed_head(
+            head_name, parts["norm"], parts["head"], working, writer, stats
+        )
 
 
 def _refine_oqe_output(
@@ -12969,7 +12949,6 @@ def _write_oqh_output(
     progress_callback,
     search,
     resume,
-    checkpoint=None,
 ) -> dict:
     """The oQh tensors of a build, from the original weights and their input Grams.
 
@@ -12995,9 +12974,6 @@ def _write_oqh_output(
             ),
         )
 
-    seal = None if checkpoint is None else checkpoint(
-        output, shard_index, quantization, plan, shapes, streamed,
-    )
     writer = OqhWriter(
         _OQRefineWriter(output, weight_map, quantization),
         plan,
@@ -13006,8 +12982,7 @@ def _write_oqh_output(
         shard_index,
         encoded,
         search,
-        resume or seal is not None,
-        seal=seal,
+        resume,
     )
     stats = {
         "tensors": 0,

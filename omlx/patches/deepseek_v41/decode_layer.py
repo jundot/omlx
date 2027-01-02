@@ -54,9 +54,9 @@ inline void hc_post4(C coef, float4 x, const device bfloat16_t* res, device bflo
         v[i] = float4(y);
     }
 }
-template <int DIM, int PART, typename X, typename P>
+template <int DIM, bool SUB, int PART, typename X, typename P>
 inline float4 whole4(X sub, P part, uint d) {
-    const float4 x = load4(sub + d);
+    const float4 x = SUB ? load4(sub + d) : 0.0f;
     if (PART == 0) return x;
     float4 routed = 0.0f;
     for (int j = 0; j < PART; ++j) routed += load4(part + j * DIM + d);
@@ -80,7 +80,7 @@ _EXPAND = r"""
     float k[POST ? MIX : HC];
     for (int i = 0; i < (POST ? MIX : HC); ++i) k[i] = coef[i];
     float4 v[4];
-    if (POST) hc_post4<HC, DIM>(k + HC, whole4<DIM, PART>(sub, part, d), res, hout, d, v);
+    if (POST) hc_post4<HC, DIM>(k + HC, whole4<DIM, SUB, PART>(sub, part, d), res, hout, d, v);
     else for (int i = 0; i < 4; ++i) v[i] = load4(res + i * DIM + d);
     float sq = hc_pre4(k, v, y + d);
     for (uint o = 1; o < 8; o *= 2) sq += simd_shuffle_xor(sq, o);
@@ -123,6 +123,7 @@ _KV_ROW = r"""
 _OUT_EXPAND = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    const int NB = x_shape[0];
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const short2 coord = Frag::get_coord();
@@ -232,55 +233,49 @@ _GEMV_FP8 = r"""
     }
 """
 
-# K4: q_norm -> bf16 qr, act_quant(qr); kv_norm -> bf16, RoPE tail (fp32, bf16), act_quant,
-# packed window row (fp8 codes + exponent bytes). One threadgroup.
 _ATTN_MID = r"""
+    constexpr uint PER = (QR + 1023) / 1024;
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    threadgroup float red[32];
-    threadgroup float kvn[HD];
-    // ---- q_norm ----
-    float sq = 0.0f;
-    for (uint d = tid; d < uint(QR); d += 1024) { const float v = float(qa[d]); sq += v * v; }
-    sq = simd_sum(sq);
-    if (lane == 0) red[sg] = sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) { float t = 0.0f; for (uint s = 0; s < 32; ++s) t += red[s]; red[0] = t; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float rq = rsqrt_mean_eps(red[0], float(QR), eps[0]);
-    for (uint d = tid; d < uint(QR); d += 1024) {
-        const float qb = float(bfloat16_t(float(qnw[d]) * (float(qa[d]) * rq)));
-        qr[d] = bfloat16_t(qb);
-        const float s = act_scale(max(simd_max(abs(qb)), 1e-4f));
-        store_aq(qrq[d], act_quant_value(qb, s));
+    threadgroup float2 parts[32];
+    float q[PER], w[PER];
+    float2 sums = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < PER; ++i) {
+        const uint d = tid + 1024 * i;
+        q[i] = d < uint(QR) ? float(qa[d]) : 0.0f;
+        w[i] = d < uint(QR) ? float(qnw[d]) : 0.0f;
+        sums.x += q[i] * q[i];
     }
+    const bool key = tid < uint(HD);
+    const uint p = clamp((int(tid) - (HD - RD)) / 2, 0, RD / 2 - 1);
+    const float k = key ? float(kv[tid]) : 0.0f, kw = key ? float(kvnw[tid]) : 0.0f;
+    const float cs = cosv[p], sn = sinv[p], e = eps[0];
+    sums.y = k * k;
+    sums = simd_sum(sums);
+    if (lane == 0) parts[sg] = sums;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // ---- kv_norm ----
-    float sk = 0.0f;
-    for (uint d = tid; d < uint(HD); d += 1024) { const float v = float(kv[d]); sk += v * v; }
-    sk = simd_sum(sk);
-    if (lane == 0) red[sg] = sk;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) { float t = 0.0f; for (uint s = 0; s < 32; ++s) t += red[s]; red[0] = t; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float rk = rsqrt_mean_eps(red[0], float(HD), eps[0]);
-    for (uint d = tid; d < uint(HD); d += 1024) kvn[d] = float(bfloat16_t(float(kvnw[d]) * (float(kv[d]) * rk)));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // ---- RoPE on the last RD dims (adjacent pairs as complex numbers), bf16 ----
-    if (tid < uint(HD)) {
-        float v = kvn[tid];
-        if (tid >= uint(HD - RD)) {
-            const uint p = (tid - (HD - RD)) / 2;
-            const float a = kvn[tid & ~1u], b = kvn[tid | 1u];
-            const float cs = cosv[p], sn = sinv[p];
-            v = float(bfloat16_t((tid & 1u) ? a * sn + b * cs : a * cs - b * sn));
-        }
-        // ---- act_quant (32-groups) + packed window row ----
-        const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-        const float q = round_e4m3(clamp(v / s, -448.0f, 448.0f));
-        packed[tid] = e4m3_code(q);
-        if (lane == 0) packed[HD + tid / 32] = uchar(int((as_type<uint>(s) >> 23) & 255u));
+    sums = 0.0f;
+    for (uint s = 0; s < 32; ++s) sums += parts[s];
+    const float rq = rsqrt_mean_eps(sums.x, float(QR), e), rk = rsqrt_mean_eps(sums.y, float(HD), e);
+    #pragma unroll
+    for (uint i = 0; i < PER; ++i) {
+        const uint d = tid + 1024 * i;
+        if (d >= uint(QR)) break;
+        const float v = float(bfloat16_t(w[i] * (q[i] * rq)));
+        qr[d] = bfloat16_t(v);
+        store_aq(qrq[d], act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f))));
     }
+    if (!key) return;
+    float v = float(bfloat16_t(kw * (k * rk)));
+    const float other = simd_shuffle_xor(v, 1u);
+    if (tid >= uint(HD - RD)) {
+        const float a = (lane & 1u) ? other : v, b = (lane & 1u) ? v : other;
+        v = float(bfloat16_t((lane & 1u) ? a * sn + b * cs : a * cs - b * sn));
+    }
+    const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
+    packed[tid] = e4m3_code(round_e4m3(clamp(v / s, -448.0f, 448.0f)));
+    if (lane == 0) packed[HD + tid / 32] = uchar(int((as_type<uint>(s) >> 23) & 255u));
 """
 
 # K5: wq_b MXFP8 GEMV with the RoPE epilogue: a simdgroup computes rows (2p, 2p+1); the

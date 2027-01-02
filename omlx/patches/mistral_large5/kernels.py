@@ -8,6 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .. import qwen35_verify_qmm, row_exact_gemv
+from ..mlx_lm_mtp.draft_scan import draft_scan
 
 _WIDE_READ_RMS_SOURCE = """
     // Grid: (256, N, 1), threadgroup: (256, 1, 1)
@@ -443,6 +444,10 @@ def _get_kernel(
 
 def decode_exact_linear(proj: Callable[[mx.array], mx.array], x: mx.array) -> mx.array:
     """Run a bias-free dense projection with one-token arithmetic during verification."""
+    if type(proj) is nn.Linear and x.dtype != proj.weight.dtype:
+        out = row_exact_gemv.linear(proj.weight, x)
+        if out is not None:
+            return out
     if (
         type(proj) is nn.QuantizedLinear
         or x.shape[1] == 1
@@ -1283,6 +1288,102 @@ def affine_q4_decode_head(
         inputs=[x, weight, scales, biases],
         template=[("M", rows)],
         grid=(grid_x, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, rows, vocab)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+DRAFT_SCAN_BLOCK = 128
+
+_AFFINE_HEAD_GATED = """
+    constexpr uint R = 2;
+    constexpr uint P_END = K / 16;
+    constexpr uint N_GRP = K / 64;
+    const uint tid = thread_position_in_grid.x;
+    const uint lane = tid & 31u;
+    const uint base = (tid >> 5) * R;
+    const uint vocab = uint(weight_shape[0]);
+    if (base >= vocab) return;
+
+    const device uint4 *packed4 = (const device uint4 *)weight;
+    const device float4 *x4 = (const device float4 *)x;
+
+    for (uint m = 0; m < M; ++m) {
+        const size_t o = size_t(m) * vocab + base;
+        const bool on0 = score[o] >= cut[m], on1 = score[o + 1] >= cut[m];
+        if (!(on0 || on1)) {
+            if (lane == 0) {
+                out[o] = -INFINITY;
+                out[o + 1] = -INFINITY;
+            }
+            continue;
+        }
+        float acc[R] = {};
+        for (uint p = lane; p < P_END; p += 32) {
+            const uint g = p >> 2;
+            uint xm = m * (K / 4) + p * 4;
+            float4 a0 = x4[xm + 0];
+            float4 a1 = x4[xm + 1];
+            float4 a2 = x4[xm + 2];
+            float4 a3 = x4[xm + 3];
+            float4 s = (a0 + a1) + (a2 + a3);
+            float sx = (s.x + s.y) + (s.z + s.w);
+
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                size_t row = size_t(base + r);
+                uint4 u = packed4[row * P_END + p];
+                float4 d0 = float4(as_type<uchar4>(u.x));
+                float4 d1 = float4(as_type<uchar4>(u.y));
+                float4 d2 = float4(as_type<uchar4>(u.z));
+                float4 d3 = float4(as_type<uchar4>(u.w));
+                float dp = (dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3));
+                size_t sb = row * N_GRP + g;
+                acc[r] = fma(float(scales[sb]), dp, fma(float(biases[sb]), sx, acc[r]));
+            }
+        }
+        const float v0 = simd_sum(acc[0]);
+        const float v1 = simd_sum(acc[1]);
+        if (lane == 0) {
+            out[o] = on0 ? v0 : -INFINITY;
+            out[o + 1] = on1 ? v1 : -INFINITY;
+        }
+    }
+"""
+
+
+def draft_candidate_head(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    bits: mx.array,
+    meta: mx.array,
+) -> mx.array:
+    """MTP draft rows through the 8-bit head, for each row's best scan rows only.
+
+    ``x`` is ``[1, M, K]`` FP32. Returns ``[1, M, vocab]``: what
+    ``affine_decode_head`` gives one row at a time for every head row whose scan
+    score reaches that draft row's cut, -inf for the rest. The cut is the upper
+    quartile of the maxima over blocks of ``DRAFT_SCAN_BLOCK`` head rows, so at
+    least a quarter as many rows as blocks pass, the scan's own best among them.
+    """
+    rows, vocab = x.shape[1], weight.shape[0]
+    score = draft_scan(x, bits, meta)
+    blocks = vocab // DRAFT_SCAN_BLOCK
+    peaks = mx.max(score.reshape(rows, blocks, DRAFT_SCAN_BLOCK), axis=-1)
+    cut = mx.sort(peaks, axis=-1)[:, blocks - blocks // 4]
+    kernel = _get_kernel(
+        "ml5_affine_head_gated",
+        ["x", "weight", "scales", "biases", "score", "cut"],
+        ["out"],
+        _AFFINE_HEAD_GATED,
+    )
+    return kernel(
+        inputs=[x, weight, scales, biases, score, cut],
+        template=[("K", x.shape[-1]), ("M", rows)],
+        grid=((((vocab // 2) * 32 + 127) // 128) * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(1, rows, vocab)],
         output_dtypes=[mx.float32],

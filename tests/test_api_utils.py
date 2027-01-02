@@ -783,7 +783,9 @@ class TestUsesNativeReasoningContent:
             preserve_thinking_default=True,
         )
 
-    @pytest.mark.parametrize("model_type", ["muse_glimmer", "muse_spark"])
+    @pytest.mark.parametrize(
+        "model_type", ["muse_glimmer", "muse_glimmer_text", "muse_spark"]
+    )
     def test_detects_muse_family(self, model_type):
         assert uses_native_reasoning_content(
             "any-name",
@@ -814,6 +816,9 @@ class TestUsesNativeReasoningContent:
     @pytest.mark.parametrize("key", ["config_model_type", "engine_model_type"])
     def test_detects_glm5_next(self, key):
         assert uses_native_reasoning_content("any-name", **{key: "glm5_next"})
+
+    def test_detects_mistral5_nano_gguf(self):
+        assert uses_native_reasoning_content("any-name", config_model_type="nemochonk")
 
     @pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
     def test_detects_mimo_v2_family(self, model_type):

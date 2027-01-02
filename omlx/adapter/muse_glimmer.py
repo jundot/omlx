@@ -13,6 +13,8 @@ header's recipient classifies the body:
   ``<think>``/``</think>`` markers (minimax/inkling pattern: the API layer
   extracts ``reasoning_content`` from the block).
 - ``to=user`` or no recipient — the visible answer.
+- ``to=commentary`` - a visible progress note; the chat template renders the
+  content of a tool-call turn back under this recipient.
 - any other recipient — a tool call carrying an ATEM ``<atem:invoke>``
   block; suppressed while streaming and parsed at finalize. Per the
   model's own tool-definition prompt, the payload "is not expected to be
@@ -29,6 +31,7 @@ import logging
 import re
 from typing import Any
 
+from ..api.grammar import mark_grammar_thinking_phase
 from ..api.tool_calling import _union_keyword_types
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import (
@@ -51,6 +54,14 @@ _MUSE_MARKERS = (
     _MUSE_EOT,
     _MUSE_END_OF_TEXT,
 )
+
+MUSE_GLIMMER_MODEL_TYPES = frozenset(
+    {"muse_glimmer", "muse_glimmer_text", "muse_spark"}
+)
+
+_MUSE_ANSWER_AFTER_HEADER = f"{_MUSE_START}assistant to=user{_MUSE_MESSAGE}"
+_MUSE_DIRECT_HEADERS = (f" to=user{_MUSE_MESSAGE}", f"to=user{_MUSE_MESSAGE}")
+_MUSE_THINKING_HEADERS = (f" to=self{_MUSE_MESSAGE}", f"to=self{_MUSE_MESSAGE}")
 
 _RECIPIENT_RE = re.compile(r"\bto=([^\s<]+)")
 
@@ -78,6 +89,7 @@ class _MuseChannelSplitter:
         self._channel: str | None = None  # None = reading a header
         self._head = ""
         self._think_open = False
+        self._after_commentary = False
         self.stopped = False
 
     def _partial_suffix_len(self, text: str) -> int:
@@ -130,13 +142,17 @@ class _MuseChannelSplitter:
                     stream += "<think>"
                     visible += "<think>"
                     self._think_open = True
-            elif recipient is None or recipient == "user":
+            elif recipient is None or recipient in ("user", "commentary"):
                 if self._think_open:
                     # A text message after an unterminated thinking message
                     # still closes the visible thinking span.
                     stream += "</think>"
                     visible += "</think>"
                     self._think_open = False
+                if self._after_commentary:
+                    stream += "\n\n"
+                    visible += "\n\n"
+                self._after_commentary = recipient == "commentary"
                 self._channel = "text"
             else:
                 if self._think_open:
@@ -250,12 +266,14 @@ def _coerce_param_value(raw: str, schema: dict[str, Any] | None) -> Any:
     if isinstance(schema, dict):
         schema_type = schema.get("type") or _union_keyword_types(schema)
     declared = schema_type if isinstance(schema_type, list) else [schema_type]
+    if "string" in declared and all(t in ("string", "null") for t in declared):
+        if "null" in declared and raw.strip() == "null":
+            return None
+        return raw
     whole = re.fullmatch(r"\s*([+-]?\d+)(\.0*)?\s*", raw)
     if whole and all(name in ("integer", "number", "null") for name in declared):
         schema_type = "integer"
         raw = whole[1]
-    if schema_type == "string":
-        return raw
     if schema_type == "boolean":
         if raw.strip() == "true":
             return True
@@ -280,18 +298,6 @@ def _coerce_param_value(raw: str, schema: dict[str, Any] | None) -> Any:
 def _extract_tool_calls(
     raw_text: str, tools: list[dict] | None
 ) -> list[dict[str, str]]:
-    """Extract ATEM tool calls from tool-channel message bodies.
-
-    Only bodies whose header recipient is neither ``self`` nor ``user`` are
-    scanned, so ATEM examples the model may quote inside reasoning are never
-    parsed as calls. The first generated message has no leading
-    ``<|start|>assistant`` (the generation prompt supplied it), so one is
-    prepended before matching. The header regex allows ``\\s*`` rather than
-    ``\\s+`` because the streaming detokenizer strips the leading space off
-    the first segment: a turn that opens directly with a tool call (common
-    right after a tool-error result) arrives as ``to=bash...``, and the
-    prepend then yields ``assistantto=bash...``.
-    """
     schemas = _tool_param_schemas(tools)
     tool_calls: list[dict[str, str]] = []
 
@@ -313,7 +319,7 @@ def _extract_tool_calls(
     )
     for match in message_re.finditer(search_text):
         recipient, body = match.group(1), match.group(2)
-        if recipient in ("self", "user"):
+        if recipient in ("self", "user", "commentary"):
             continue
         for invoke in _INVOKE_RE.finditer(body):
             name = _normalize_tool_name(invoke.group(1), schemas)
@@ -395,3 +401,70 @@ class MuseGlimmerOutputParserSession:
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
         )
+
+
+def _channel(header: str) -> dict:
+    return {
+        "type": "tag",
+        "begin": header,
+        "content": {"type": "any_text", "excludes": list(_MUSE_MARKERS)},
+        "end": _MUSE_EOM,
+    }
+
+
+def _tool_calls(before: str, tools: list[dict]) -> dict:
+    def call(before: str) -> dict:
+        headers = [f"{before}to={t['function']['name']}{_MUSE_MESSAGE}" for t in tools]
+        return {
+            "type": "or",
+            "elements": [{"type": "const_string", "value": h} for h in headers],
+        }
+
+    note = _channel(f"{before}to=commentary{_MUSE_MESSAGE}")
+    noted_call = {
+        "type": "sequence",
+        "elements": [note, call(f"{_MUSE_START}assistant ")],
+    }
+    header = {"type": "or", "elements": [call(before), noted_call]}
+    return {"type": "sequence", "elements": [header, {"type": "any_text"}]}
+
+
+def compile_muse_glimmer_grammar(
+    compiler, fmt: dict, *, max_whitespace_cnt: int, tools: list[dict] | None = None
+):
+    """Compile a constrained answer inside Muse Glimmer/Spark channel framing.
+
+    Keeps the optional ``to=self`` reasoning channel open on every request
+    alongside direct ``to=user`` answers: oMLX remaps ``off``/``none`` effort
+    to ``low`` for templates without an off level, so masking ``to=self``
+    would block the model's reasoning header. A call to one of ``tools`` may
+    replace the answer, with an optional ``to=commentary`` note before it.
+    """
+    if fmt["type"] == "json_schema":
+        fmt = {
+            "type": "sequence",
+            "elements": [
+                {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
+                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+            ],
+        }
+    turns = [
+        {"type": "tag", "begin": header, "content": fmt, "end": ""}
+        for header in _MUSE_DIRECT_HEADERS
+    ]
+    answer_after = {
+        "type": "tag",
+        "begin": _MUSE_ANSWER_AFTER_HEADER,
+        "content": fmt,
+        "end": "",
+    }
+    if tools:
+        turns += [_tool_calls(" ", tools), _tool_calls("", tools)]
+        call_after = _tool_calls(f"{_MUSE_START}assistant ", tools)
+        answer_after = {"type": "or", "elements": [answer_after, call_after]}
+    for header in _MUSE_THINKING_HEADERS:
+        turns.append({"type": "sequence", "elements": [_channel(header), answer_after]})
+    compiled = compiler.compile_structural_tag(
+        {"type": "structural_tag", "format": {"type": "or", "elements": turns}}
+    )
+    return mark_grammar_thinking_phase(compiled, enabled=True, optional=True)

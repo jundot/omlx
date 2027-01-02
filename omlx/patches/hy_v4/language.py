@@ -166,9 +166,13 @@ class TextModel(nn.Module):
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self._verify_stack = None
+        self.reset_projection_state()
         kinds = args.attention_kinds
         self._first = {k: kinds.index(k) for k in ("sparse", "sliding") if k in kinds}
+
+    def reset_projection_state(self) -> None:
+        """Drop the compiled verify stack; it holds the old projections."""
+        self._verify_stack = None
 
     def _masks(self, h, cache):
         masks = {}
@@ -353,6 +357,9 @@ class LanguageModel(nn.Module):
     # generator extracts for it, so the drafter reads that row's caches.
     _omlx_mtp_multi_request = True
     _omlx_mtp_independent_verify = True
+    _omlx_mtp_max_verify_rows = 128
+    _omlx_mtp_wide_copy_rows = 128
+    _omlx_mtp_wide_after_one_window = True
 
     def __init__(self, config: TextConfig):
         super().__init__()

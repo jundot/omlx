@@ -5,9 +5,12 @@ import json
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from fastapi import HTTPException
+from test_ernie5_5 import _release_values, _write_release
 
+from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 
@@ -164,6 +167,34 @@ def test_oqh_experts_are_refused_for_other_families(tmp_path):
         False,
         "MoE expert offload does not read oQh experts of this model type.",
     )
+
+
+def test_trellis_mistral_is_read_as_a_trellis_layout(tmp_path):
+    base = "language_model.model.layers.0.mlp.switch_mlp"
+    raw = {
+        "model_type": "mistral_large5",
+        "text_config": {
+            "num_hidden_layers": 1,
+            "ffn_layer_types": ["moe"],
+            "hidden_size": 1024,
+            "n_routed_experts": 16,
+            "num_experts_per_tok": 2,
+            "moe_latent_size": 512,
+            "moe_intermediate_size": 256,
+        },
+        "omlx_oqh": {
+            "version": 2,
+            "tensors": {
+                f"{base}.{proj}": {"code": "t4"}
+                for proj in ("gate_up_proj", "down_proj")
+            },
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"t": mx.zeros((1,))})
+    ok, reason = moe_offload_compatibility(tmp_path)
+    assert ok is False
+    assert "tq_words" in reason and "w1.weight" not in reason
 
 
 @pytest.mark.parametrize("kind", ["mixtral", "llama"])
@@ -469,3 +500,22 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, kind, flat):
     assert "switch_mlp.gate_proj.weight" in reason
     full = checkpoint.stat().st_size
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full
+
+
+def test_ernie_release_layouts_gate_by_expert_dtype(tmp_path, monkeypatch):
+    release = _write_release(
+        tmp_path / "fp4",
+        _release_values(np.random.default_rng(0), experts=16),
+        fp4_experts=True,
+        experts=16,
+    )
+    monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
+    assert moe_offload_compatibility(release) == (True, "")
+    savings = 2 * 8 * 3 * (64 * 32 + 64 * 2)
+    assert estimate_offload_admission_bytes(release, 10**9, 0.25) == 10**9 - savings
+    path = release / "config.json"
+    raw = json.loads(path.read_text())
+    del raw["quantization_config"]["expert_dtype"]
+    path.write_text(json.dumps(raw))
+    ok, reason = moe_offload_compatibility(release)
+    assert ok is False and "FP8 release" in reason

@@ -248,6 +248,12 @@ def _unsupported_repo_reason(model_info) -> str | None:
     base = [base] if isinstance(base, str) else list(base)
     mlx = next((name for name in base if name.startswith("mlx-community/")), None)
     instead = mlx or "an MLX or GGUF checkpoint of the model"
+    names = {sibling.rfilename for sibling in model_info.siblings or ()}
+    if "manifest.json" not in names:
+        return (
+            "This is a native-format Splash checkpoint, which oMLX cannot load "
+            f"yet. Download {instead} instead."
+        )
     return (
         "This is a Splash package, a prebuilt format Splash stopped loading in "
         f"1.3.1. Download {instead} instead."
@@ -1642,9 +1648,11 @@ class HFDownloader(_QueuePersistenceMixin):
             results.sort(key=lambda x: x["params"] or 0)
         elif sort in ("largest", "smallest") or sort_by_size:
             # Sort by size, putting unknown-size entries at the end
+            descending = sort == "largest" or (sort_by_size and not sort_ascending)
+            unknown_size = -1 if descending else float("inf")
             results.sort(
-                key=lambda x: x["size"] if x["size"] > 0 else -1,
-                reverse=(sort == "largest" or (sort_by_size and not sort_ascending)),
+                key=lambda x: x["size"] if x["size"] > 0 else unknown_size,
+                reverse=descending,
             )
         # Otherwise, keep original HF API ordering (trending, downloads, created, updated)
 

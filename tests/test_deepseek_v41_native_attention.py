@@ -217,3 +217,5 @@ def test_short_chunk_over_long_context_keeps_the_native_kernel():
             q, window, pooled, ci, sinks, 512**-0.5, rows * 4, 4, 128
         )
         assert (out is not None) == used
+    wide = (q, window, pooled, ci, sinks, 512**-0.5, rows * 4, 4, 128)
+    assert nax_packed_sparse_attention(*wide, wide=True) is not None

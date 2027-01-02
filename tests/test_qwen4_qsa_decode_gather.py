@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx.utils import tree_map
@@ -1106,11 +1107,31 @@ def test_windows_past_the_budget_match_single_rows(monkeypatch, key_len):
     assert mx.array_equal(partial[:, :live], alone[:, :live]).item()
 
 
-def test_selected_blocks_match_a_stable_sort():
-    past, rows, blocks = 8190, 4, 2048
+@pytest.mark.parametrize("rows", [2, 4, 15])
+def test_a_few_prompt_rows_past_the_budget_attend_like_single_rows(rows):
+    key_len = 4099
+    config, attention, caches = _attention_and_caches(key_len, heads=16)
+    nn.quantize(attention, bits=8, class_predicate=lambda _, m: isinstance(m, nn.Linear))
+    x = mx.random.normal((1, rows, config.hidden_size)).astype(mx.bfloat16)
+    positions = mx.arange(key_len, key_len + rows)[None]
+    alone = mx.concatenate(
+        [
+            attention(x[:, i : i + 1], cache=caches[0], position_ids=positions[:, i, None])
+            for i in range(rows)
+        ],
+        axis=1,
+    )
+    together = attention(x, mask="causal", cache=caches[1], position_ids=positions)
+    assert mx.array_equal(together, alone).item()
+
+
+@pytest.mark.parametrize("blocks, part", [(2048, 12288), (50001, 12288), (1024, 512)])
+def test_selected_blocks_match_a_stable_sort(monkeypatch, blocks, part):
+    monkeypatch.setattr(qsa_rows, "_PART_BLOCKS", part)
+    past, rows = blocks * RATIO - 2, 4
     queries = mx.random.normal((1, 4, rows, HEAD_DIM)).astype(mx.bfloat16)
     pooled = mx.random.normal((1, blocks, HEAD_DIM)).astype(mx.bfloat16)
-    pooled = pooled * (mx.arange(blocks)[:, None] % 7 == 0)
+    pooled = pooled * (mx.arange(blocks)[:, None] % (blocks // 292) == 0)
     selected = np.array(qsa_rows.select_blocks(queries, pooled, past, TOPK))
     scores = queries.astype(mx.float32) @ pooled[:, None].astype(mx.float32).mT
     scores = np.array(mx.maximum(scores, 0).sum(axis=1)[0])
@@ -1119,13 +1140,21 @@ def test_selected_blocks_match_a_stable_sort():
         assert np.array_equal(selected[row], np.sort(order[-TOPK:]))
 
 
+@pytest.mark.parametrize("token_major", [False, True])
 @pytest.mark.parametrize("prompt", [False, True])
-def test_blocks_attended_in_place_match_float32_attention(monkeypatch, prompt):
+def test_blocks_attended_in_place_match_float32_attention(
+    monkeypatch, prompt, token_major
+):
     monkeypatch.setattr(fragments, "get_apple_gpu_generation", lambda: 14)
     past, rows, width = 2998, 6, 3010
     queries = mx.random.normal((1, 16, rows, 256)).astype(mx.bfloat16)
     keys = mx.random.normal((1, 2, width, 256)).astype(mx.bfloat16)
     values = (mx.random.normal((1, 2, width, 256)) * 4e4).astype(mx.bfloat16)
+    if token_major:
+        keys, values = (
+            mx.contiguous(part.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+            for part in (keys, values)
+        )
     picks = np.stack(
         [np.sort(np.random.default_rng(i).permutation(749)[:TOPK]) for i in range(rows)]
     )

@@ -1658,6 +1658,46 @@ class TestMuseGlimmerOutputParserSession:
         assert args["obj"] == {"a": 1}
         assert args["text"] == 'multi\nline "quoted"\n'
 
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"type": ["string", "null"]},
+            {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            {"oneOf": [{"type": "null"}, {"type": "string"}]},
+        ],
+    )
+    def test_atem_nullable_strings_keep_their_text(self, schema):
+        token_map = {
+            1: " to=lookup",
+            2: "<|message|>",
+            3: (
+                '<atem:function_calls>\n<atem:invoke name="lookup">\n'
+                '<atem:parameter name="zip">12345</atem:parameter>\n'
+                '<atem:parameter name="label">true</atem:parameter>\n'
+                '<atem:parameter name="version"> 1.0 </atem:parameter>\n'
+                '<atem:parameter name="note">null</atem:parameter>\n'
+                "</atem:invoke>\n</atem:function_calls>"
+            ),
+            4: "<|eot|>",
+        }
+        properties = {key: schema for key in ("zip", "label", "version", "note")}
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": properties},
+                },
+            }
+        ]
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session_with_tools(tokenizer, tools)
+        _, _, stopped, final = self._run(session, [1, 2, 3, 4])
+        assert stopped
+        assert final.tool_calls[0]["arguments"] == (
+            '{"zip":"12345","label":"true","version":" 1.0 ","note":null}'
+        )
+
     def test_atem_schema_keeps_numeric_strings(self):
         token_map = {
             1: " to=get_weather",
@@ -1811,9 +1851,45 @@ class TestMuseGlimmerOutputParserSession:
         assert visible == ""
         assert final.tool_calls[0]["name"] == "browser.search"
 
-    def test_atem_example_in_reasoning_not_parsed(self):
+    def test_commentary_is_content_before_a_tool_call(self):
         token_map = {
-            1: " to=self",
+            1: " to=commentary",
+            2: "<|message|>",
+            3: "Reading the file.",
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=read",
+            7: '<atem:invoke name="read"></atem:invoke>',
+            8: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        stream, visible, _, final = self._run(session, [1, 2, 3, 4, 5, 6, 2, 7, 8])
+
+        assert stream == visible == "Reading the file."
+        assert [call["name"] for call in final.tool_calls] == ["read"]
+
+    def test_commentary_is_separated_from_the_answer(self):
+        token_map = {
+            1: " to=commentary",
+            2: "<|message|>",
+            3: "Checking.",
+            4: "<|eom|>",
+            5: "<|start|>",
+            6: "assistant to=user",
+            7: "Done.",
+            8: "<|eot|>",
+        }
+        tokenizer, factory = self._factory(token_map)
+        session = factory.create_session(tokenizer)
+        stream, visible, *_ = self._run(session, [1, 2, 3, 4, 5, 6, 2, 7, 8])
+
+        assert stream == visible == "Checking.\n\nDone."
+
+    @pytest.mark.parametrize("recipient", ["self", "commentary"])
+    def test_atem_example_outside_tool_channel_not_parsed(self, recipient):
+        token_map = {
+            1: f" to={recipient}",
             2: "<|message|>",
             3: (
                 "I could call it like "

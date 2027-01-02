@@ -14,13 +14,18 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
+from ..mlx_lm_mtp.draft_scan import draft_scan_rows
 from ..moe_verify_gather import ExpertReads
+from ..qwen35_verify_sdpa_split import ChainKVCache
+from . import kv_affine8
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import (
+    DRAFT_SCAN_BLOCK,
     affine_decode_head,
     affine_q4_decode_head,
     decode_exact_linear,
+    draft_candidate_head,
     wide_read2_rms_norm,
 )
 from .moe import (
@@ -37,6 +42,9 @@ logger = logging.getLogger(__name__)
 
 def _is_recurrent_cache(cache: Any) -> bool:
     return isinstance(cache, ArraysCache)
+
+
+_STAGED_MAX_TOKENS = 4096
 
 
 class MistralLarge5DecoderLayer(nn.Module):
@@ -92,6 +100,17 @@ class MistralLarge5DecoderLayer(nn.Module):
         gdn_sink: list[Any] | None = None,
         expert_reads: ExpertReads | None = None,
     ) -> tuple[mx.array, mx.array | None]:
+        if self.spec.is_moe:
+            staged = (
+                not self.training
+                and cache is not None
+                and streams.shape[0] * streams.shape[1] <= _STAGED_MAX_TOKENS
+                and mx.default_device() == mx.gpu
+                and not self.mlp.switch_mlp.offloaded
+            )
+            return self._forward(
+                streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads, staged
+            )
         if (
             self.is_linear_attention
             and not self.training
@@ -104,8 +123,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             and (gdn_sink is not None or streams.shape[1] == 1)
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
-            # A compiled layer cannot read routes back to the host to fill slots.
-            and not (self.spec.is_moe and self.mlp.switch_mlp.offloaded)
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)
@@ -149,7 +166,14 @@ class MistralLarge5DecoderLayer(nn.Module):
         return y
 
     def _prepare_ffn(
-        self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
+        self,
+        streams,
+        mask,
+        cache,
+        shared_topk_idx,
+        gdn_sink,
+        expert_reads=None,
+        staged=False,
     ):
         shortcut_in = None
         routes = None
@@ -164,6 +188,9 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.mlp.shortcut_norm.weight,
                 self.input_layernorm.eps,
             )
+            if staged:
+                # mlx: in one eval, reading an earlier output is a full encoder barrier
+                mx.async_eval(mixer_in, shortcut_in)
             switch = self.mlp.switch_mlp
             if (
                 expert_reads is not None
@@ -199,18 +226,27 @@ class MistralLarge5DecoderLayer(nn.Module):
             ffn_in = self.ffn_wide_residual.read_normed(
                 streams, self.post_attention_layernorm
             )
+            if staged:
+                mx.async_eval(ffn_in)
         return streams, next_topk, ffn_in, shortcut_in, routes
 
     def _forward(
-        self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
+        self,
+        streams,
+        mask,
+        cache,
+        shared_topk_idx,
+        gdn_sink,
+        expert_reads=None,
+        staged=False,
     ):
         streams, next_topk, ffn_in, shortcut_in, routes = self._prepare_ffn(
-            streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads
+            streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads, staged
         )
         if self.mlp is not None:
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
-                ffn_out = self.mlp(ffn_in, shortcut_in, routes)
+                ffn_out = self.mlp(ffn_in, shortcut_in, routes, staged)
             else:
                 ffn_out = self.mlp(ffn_in)
             streams = self.ffn_wide_residual.write(streams, ffn_out)
@@ -268,7 +304,11 @@ class MistralLarge5Model(nn.Module):
             mx.expand_dims(h, axis=-2),
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
-        if expert_batch_step:
+        if expert_batch_step and all(
+            hasattr(layer.mlp.switch_mlp, "prefill")
+            for layer in self.layers
+            if layer.spec.is_moe
+        ):
             return self._wide_prefill(streams, layer_caches, expert_batch_step)
 
         fa_mask: Any | None = None
@@ -389,6 +429,17 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)
 
+    def configure_kv_affine8(self, enabled: bool) -> None:
+        """Cache the trunk's sparse-attention K/V as 8-bit rows (``kv_affine8``)."""
+        if self.config.head_dim % kv_affine8.GROUP or (
+            self.config.v_head_dim % kv_affine8.GROUP
+        ):
+            raise ValueError("8-bit K/V rows need head dims that are multiples of 64")
+        self.config.kv_affine8 = enabled
+        for layer in self.model.layers:
+            if not layer.is_linear_attention:
+                layer.self_attn.kv_affine8 = enabled
+
     def get_mtp_module(self) -> MistralLarge5MTP | None:
         if self._omlx_mtp_decode_enabled and "mtp" in self:
             return self.mtp
@@ -495,14 +546,65 @@ class LanguageModel(nn.Module):
         object.__setattr__(self, "_mtp_draft_lm_head", (head, bundle))
         return bundle
 
-    def _project_mtp_draft_logits(self, h: mx.array) -> mx.array:
+    def _get_mtp_draft_scan(self, width: int) -> tuple[mx.array, mx.array] | None:
+        head = self.lm_head
+        cached = self.__dict__.get("_mtp_draft_scan")
+        if cached is not None and cached[0] is head:
+            return cached[1]
+        scan = None
+        if (
+            type(head) is nn.QuantizedLinear
+            and head.mode == "affine"
+            and head.bits == 8
+            and head.group_size == 64
+            and head.weight.shape[0] >= 65536
+            and head.weight.shape[1] == width // 4
+            and head.scales.shape == (head.weight.shape[0], width // 64)
+            and head.biases.shape == head.scales.shape
+            and head.weight.dtype == mx.uint32
+            and head.scales.dtype == head.biases.dtype == mx.bfloat16
+            and "bias" not in head
+            and width % 512 == 0
+            and head.weight.shape[0] % DRAFT_SCAN_BLOCK == 0
+        ):
+            chunks = []
+            for start in range(0, head.weight.shape[0], 4096):
+                rows = slice(start, start + 4096)
+                weight = mx.dequantize(
+                    head.weight[rows],
+                    head.scales[rows],
+                    head.biases[rows],
+                    group_size=head.group_size,
+                    bits=head.bits,
+                    mode=head.mode,
+                )
+                chunks.append(draft_scan_rows(weight))
+                mx.eval(chunks[-1])
+            scan = tuple(
+                mx.concatenate([chunk[i] for chunk in chunks], axis=0)
+                for i in range(2)
+            )
+            mx.eval(scan)
+        object.__setattr__(self, "_mtp_draft_scan", (head, scan))
+        return scan
+
+    def _project_mtp_draft_logits(
+        self, h: mx.array, candidates: bool = False
+    ) -> mx.array:
         if (
             not self.training
             and h.ndim == 3
             and 1 <= h.shape[0] * h.shape[1] <= 8
-            and h.shape[2] == 3072
             and mx.default_device() == mx.gpu
         ):
+            if candidates:
+                scan = self._get_mtp_draft_scan(h.shape[2])
+                if scan is not None:
+                    head = self.lm_head
+                    x = h.astype(mx.float32).reshape(1, -1, h.shape[2])
+                    return draft_candidate_head(
+                        x, head.weight, head.scales, head.biases, *scan
+                    ).reshape(*h.shape[:2], -1)
             draft_head = self._get_mtp_draft_lm_head()
             if draft_head is not None:
                 x = h.astype(mx.float32).reshape(1, -1, 3072)
@@ -516,8 +618,15 @@ class LanguageModel(nn.Module):
         cache: list[Any] | None = None,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        candidates: bool = False,
     ) -> Any:
-        """Run one sequential MTP draft step and project logits via shared lm_head."""
+        """Run one sequential MTP draft step and project logits via shared lm_head.
+
+        ``candidates`` lets a step score only the head's likeliest rows for each
+        draft row and return ``-inf`` for the rest. A caller that draws the draft
+        from those logits as they are asks for it; one that masks or reweights
+        logits must not.
+        """
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
         out_h = self.mtp(h, input_ids, self.model.embed_tokens, cache)
@@ -526,8 +635,17 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_mtp_draft_logits(logits_src)
+        logits = self._project_mtp_draft_logits(logits_src, candidates)
         return (logits, out_h) if return_hidden else logits
+
+    mtp_forward._omlx_draft_candidates = True
+
+    def mtp_chain_caches(self, cache: list[KVCache]) -> list[ChainKVCache] | None:
+        """Return tails that keep draft-chain rows out of the head cache."""
+        indexer = self.mtp.layers[0].self_attn.indexer
+        if indexer is None or cache[0].offset < indexer.index_topk:
+            return None
+        return [ChainKVCache(c) for c in cache]
 
     def rollback_speculative_cache(
         self,

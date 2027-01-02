@@ -40,6 +40,7 @@ from .patches.mistral_large5.release import (
     MQA_FUSIONS,
     rename,
 )
+from .patches.qwen35_verify_qmm import is_row_exact_armed
 
 CONFIG_FILE = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -53,6 +54,9 @@ _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
 _LM_HEAD = re.compile(r"^(?:language_model\.)?lm_head$")
 # Containers whose "layers.N" is not the language-model decoder stack.
 _NON_DECODER = re.compile(r"vision|visual|audio|image|encoder|projector|mtp")
+
+# mlx: rank 1 and rank 256 batches take another gemv kernel than a single row.
+_BATCHED_GEMV_MAX_RANK = 128
 
 # PEFT options that change the forward beyond base(x) + scale * B(A(x)).
 _PEFT_UNSUPPORTED = {
@@ -129,21 +133,6 @@ class InklingLoRASegment(nn.Module):
         return out if out.dtype == base.dtype else out.astype(base.dtype)
 
 
-class MultiInklingLoRASegment(nn.Module):
-    def __init__(self, adapters: dict[str, tuple[mx.array, mx.array] | None]):
-        super().__init__()
-        self.adapters = adapters
-        self.active: str | None = None
-        self.freeze()
-
-    def __call__(self, x: mx.array, base: mx.array) -> mx.array:
-        pair = self.adapters.get(self.active)
-        if pair is None:
-            return base
-        out = mx.addmm(base, x @ pair[0].T, pair[1])
-        return out if out.dtype == base.dtype else out.astype(base.dtype)
-
-
 class LoRALinear(nn.Module):
     """base(x) + x @ lora_a.T @ lora_b, with the LoRA scale folded into lora_b.
 
@@ -162,49 +151,34 @@ class LoRALinear(nn.Module):
         return self.add_delta(x, self.base(x))
 
     def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
+        if x.ndim > 1 and x.shape[-2] > 1 and is_row_exact_armed():
+            return self._add_row_deltas(x, y)
         # One kernel for the up-projection and the add: decode is launch-bound.
         out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
 
-
-class MultiLoRALinear(nn.Module):
-    """``LoRALinear`` for the adapter named by ``active`` out of several.
-
-    ``adapters`` maps each adapter path to its (lora_a, lora_b), or to None when
-    that adapter leaves this projection alone. ``active`` None runs the base.
-    """
-
-    def __init__(
-        self, base: nn.Module, adapters: dict[str, tuple[mx.array, mx.array] | None]
-    ):
-        super().__init__()
-        self.base = base
-        self.adapters = adapters
-        self.active: str | None = None
-        self.freeze()
-
-    def __call__(self, x: mx.array) -> mx.array:
-        return self.add_delta(x, self.base(x))
-
-    def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
-        pair = self.adapters.get(self.active)
-        if pair is None:
-            return y
-        out = mx.addmm(y, x @ pair[0].T, pair[1])
-        return out if out.dtype == y.dtype else out.astype(y.dtype)
-
-
-_LINEAR_WRAPPERS = (LoRALinear, MultiLoRALinear)
+    def _add_row_deltas(self, x: mx.array, y: mx.array) -> mx.array:
+        one_request = x.size == x.shape[-2] * x.shape[-1]
+        if one_request and 1 < self.lora_a.shape[0] <= _BATCHED_GEMV_MAX_RANK:
+            # mlx: a batch of matrix-vector products keeps the bits of one-row matmuls.
+            up = self.lora_a @ x[..., None]
+            out = mx.addmm(y[..., None], self.lora_b.T, up).squeeze(-1)
+            return out if out.dtype == y.dtype else out.astype(y.dtype)
+        rows = range(x.shape[-2])
+        return mx.concatenate(
+            [self.add_delta(x[..., i : i + 1, :], y[..., i : i + 1, :]) for i in rows],
+            axis=-2,
+        )
 
 
 def lora_base(module: nn.Module) -> nn.Module:
     """The projection a LoRA wrapper wraps, else ``module`` itself."""
-    return module.base if isinstance(module, _LINEAR_WRAPPERS) else module
+    return module.base if isinstance(module, LoRALinear) else module
 
 
 def lora_add(module: nn.Module, x: mx.array, y: mx.array) -> mx.array:
     """``y = lora_base(module)(x)`` plus ``module``'s adapter term, if it has one."""
-    return module.add_delta(x, y) if isinstance(module, _LINEAR_WRAPPERS) else y
+    return module.add_delta(x, y) if isinstance(module, LoRALinear) else y
 
 
 def is_adapter_dir(path: Path) -> bool:
@@ -711,18 +685,95 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     return len(plan) + len(sidecars)
 
 
+_KIMI_STATE = ("_step", "_attn_res_w_eff", "_mlp_res_w_eff", "_output_res_w_eff")
+
+
+def _holds(module: nn.Module, name: str) -> bool:
+    return name in module or name in module.__dict__
+
+
+class AdapterSwitch:
+    """Exchanges the projections that several loaded adapters change.
+
+    A base request runs the original modules and an adapter request the modules
+    ``apply_adapter`` would install, so no request pays for another's adapter.
+    The first ``select`` wraps the projections the load-time packers left, so a
+    base request keeps their speed.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        paths: list[str],
+        updates: list[tuple[nn.Module, str, dict[str, tuple[mx.array, mx.array]]]],
+        segments: list[tuple[nn.Module, str, dict[str, nn.Module]]],
+    ):
+        self.paths = paths
+        self._updates = updates
+        self._linears: list[tuple[nn.Module, str, nn.Module, dict]] = []
+        self._segments = segments
+        self._model = model
+        self._selected: str | None = ""
+        self._derived: list[nn.Module] = []
+        self._released: list[tuple[nn.Module, type]] = []
+
+    def __len__(self) -> int:
+        return len(self._updates) + len(self._segments)
+
+    def _wrap_loaded_projections(self) -> None:
+        targets = {id(attn) for attn, *_ in self._segments}
+        for layer, name, pairs in self._updates:
+            base = _target(layer, name)
+            targets.add(id(base))
+            wrapped = {path: LoRALinear(base, a, b) for path, (a, b) in pairs.items()}
+            self._linears.append((layer, name, base, wrapped))
+        self._derived = [
+            module
+            for module in self._model.modules()
+            if (
+                hasattr(module, "reset_projection_state")
+                or any(_holds(module, name) for name in _KIMI_STATE)
+            )
+            and any(id(child) in targets for child in module.modules())
+        ]
+
+    def select(self, adapter: str | None) -> None:
+        """Run ``adapter`` from the next forward on; None: the base model."""
+        if adapter == self._selected:
+            return
+        if adapter is not None and adapter not in self.paths:
+            raise AdapterError(f"LoRA adapter {adapter} is not loaded in this model")
+        if self._selected == "":
+            self._wrap_loaded_projections()
+        for module, fused in self._released:
+            module.__class__ = fused
+        for layer, name, base, wrapped in self._linears:
+            module = wrapped.get(adapter, base)
+            layer.update_modules(tree_unflatten([(name, module)]))
+        for attn, name, wrapped in self._segments:
+            setattr(attn, name, wrapped.get(adapter))
+        self._released = oqh_runtime.release_wrapped(self._model)
+        for module in self._derived:
+            if hasattr(module, "reset_projection_state"):
+                module.reset_projection_state()
+            for state in _KIMI_STATE:
+                if _holds(module, state):
+                    setattr(module, state, None)
+        self._selected = adapter
+
+
 def apply_adapter_set(
     model: nn.Module, paths: list[str | None]
-) -> tuple[list[nn.Module], dict[str, str]]:
-    """Wrap each targeted projection once for every adapter in ``paths``.
+) -> tuple[AdapterSwitch, dict[str, str]]:
+    """Load every adapter in ``paths`` and return the switch between them.
 
     None in ``paths`` is the base model alone. An adapter that cannot be applied
-    is left out. Returns the switchable wrappers and, by path, why each
-    left-out adapter was refused.
+    is left out; the second value says, by path, why it was refused.
     """
     errors: dict[str, str] = {}
     signatures: list[tuple[str, str]] = []
-    linears: dict[tuple[int, str], tuple[nn.Module, str, nn.Module, dict]] = {}
+    owners: list[nn.Module] = []
+    updates: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
     segments: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
     for path in filter(None, paths):
         try:
@@ -731,35 +782,26 @@ def apply_adapter_set(
         except AdapterError as e:
             errors[path] = str(e)
             continue
-        for layer, name, base, a, b in plan:
-            entry = linears.setdefault((id(layer), name), (layer, name, base, {}))
-            entry[3][path] = (a, b)
-        for _, attn, segment, a, b in sidecars:
-            entry = segments.setdefault((id(attn), segment), (attn, segment, {}))
+        for layer, name, _, a, b in plan:
+            entry = updates.setdefault((id(layer), name), (layer, name, {}))
             entry[2][path] = (a, b)
+            if name != "lm_head":
+                owners.append(layer)
+        for _, attn, segment, a, b in sidecars:
+            entry = segments.setdefault(
+                (id(attn), segment), (attn, "lora_" + segment, {})
+            )
+            entry[2][path] = InklingLoRASegment(a, b)
+            owners.append(attn)
+        mx.eval([entry[3:] for entry in plan + sidecars])
 
-    loaded = [path for path, _ in signatures]
     signature = hashlib.blake2b(json.dumps(signatures).encode(), digest_size=8)
-    wrappers: list[nn.Module] = []
-    for layer, name, base, pairs in linears.values():
-        wrapper = MultiLoRALinear(base, {path: pairs.get(path) for path in loaded})
-        if name != "lm_head":
-            object.__setattr__(wrapper, "_omlx_lora_signature", signature.hexdigest())
-        layer.update_modules(tree_unflatten([(name, wrapper)]))
-        wrappers.append(wrapper)
-    for attn, segment, pairs in segments.values():
-        wrapper = MultiInklingLoRASegment({path: pairs.get(path) for path in loaded})
-        object.__setattr__(wrapper, "_omlx_lora_signature", signature.hexdigest())
-        setattr(attn, "lora_" + segment, wrapper)
-        wrappers.append(wrapper)
-    oqh_runtime.release_wrapped(model)
-    mx.eval([p for w in wrappers for p in w.adapters.values() if p is not None])
-    return wrappers, errors
-
-
-def set_adapter(wrappers: list[nn.Module], adapter: str | None) -> None:
-    """Point the wrappers from ``apply_adapter_set`` at ``adapter``; None: no adapter."""
-    if adapter is not None and (not wrappers or adapter not in wrappers[0].adapters):
-        raise AdapterError(f"LoRA adapter {adapter} is not loaded in this model")
-    for wrapper in wrappers:
-        wrapper.active = adapter
+    for owner in owners:
+        object.__setattr__(owner, "_omlx_lora_signature", signature.hexdigest())
+    switch = AdapterSwitch(
+        model,
+        [path for path, _ in signatures],
+        list(updates.values()),
+        list(segments.values()),
+    )
+    return switch, errors

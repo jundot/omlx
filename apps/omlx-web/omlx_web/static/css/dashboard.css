@@ -1,23 +1,6 @@
     :root { accent-color: rgb(var(--palette-neutral-900)); }
     [data-theme="dark"] { accent-color: rgb(var(--palette-neutral-200)); }
 
-    /* Dark neutral channels. Not in theme.css: chat loads it without this file. */
-    [data-theme="dark"] {
-        --text-scale-300: var(--palette-zinc-450);
-        --text-scale-400: var(--palette-zinc-450);
-        --text-scale-500: var(--palette-zinc-450);
-        --text-scale-600: var(--palette-zinc-400);
-        --text-scale-700: var(--palette-zinc-400);
-        --text-scale-800: var(--palette-night-50);
-        --text-scale-900: var(--palette-night-50);
-        --surface-scale-white: var(--palette-night-850);
-        --surface-scale-50: var(--palette-night-800);
-        --surface-scale-100: var(--palette-night-700);
-        --surface-scale-200: var(--palette-night-700);
-        --border-scale-100: var(--palette-zinc-700);
-        --border-scale-200: var(--palette-zinc-700);
-        --border-scale-300: var(--palette-zinc-600);
-    }
 
     body {
         background-color: var(--bg-primary) !important;
@@ -27,8 +10,6 @@
     /* === Page-level backgrounds === */
     /* A 20% white overlay highlights a dark card, so it stays white. */
     [data-theme="dark"] .bg-white\/20 { background-color: rgb(var(--palette-white) / 0.2) !important; }
-    /* The 100 and 200 surface channels share night-700, so step the hover up. */
-    [data-theme="dark"] .hover\:bg-neutral-200:hover { background-color: rgb(var(--palette-zinc-700)) !important; }
 
     /* Cluster status is operational data, not decorative helper copy. Keep
        its cache/fabric labels and request metrics readable in dark mode even
@@ -45,24 +26,11 @@
     /* Row dividers that skip x-show rows (inline display: none), unlike divide-y. */
     .settings-rows > :not(template):not([style*="display: none"]) ~ :not(template):not([style*="display: none"]) { border-top: 1px solid rgb(var(--border-scale-200)); }
 
-    /* === Hover states ===
-       In dark the 700 step equals 600, so lift its hover to the primary text. */
-    [data-theme="dark"] .hover\:text-neutral-700:hover { color: var(--text-primary) !important; }
 
-    /* === Gauge track (visible in both themes) === */
-    .gauge-track { background-color: rgb(var(--palette-neutral-200)); }
-    [data-theme="dark"] .gauge-track { background-color: rgb(var(--palette-zinc-700)) !important; }
-
-    /* === Active nav tab (bg-white with shadow inside dark nav) === */
-    [data-theme="dark"] .shadow-sm { box-shadow: 0 1px 2px 0 rgb(var(--palette-black) / 0.3) !important; }
-
-    /* === Settings dropdown === */
-    [data-theme="dark"] .shadow-lg { box-shadow: 0 4px 12px 0 rgb(var(--palette-black) / 0.5) !important; }
 
     /* === Primary buttons and badges: bg-neutral-900 ===
        No !important, so hover and disabled variants still win. */
     :is(button, a, span).bg-neutral-900 { background-color: var(--btn-primary); color: var(--btn-primary-text); }
-    :is(button, a).hover\:bg-neutral-800:hover { background-color: var(--btn-primary-hover); }
     [data-theme="dark"] :is(button, a, span).bg-neutral-900 :is(span, svg, .text-white) {
         color: var(--btn-primary-text);
     }
@@ -95,21 +63,19 @@
 
     /* === Log viewer: keep dark === */
     [data-theme="dark"] div.bg-neutral-900 { background-color: rgb(var(--palette-night-950)) !important; }
-    [data-theme="dark"] textarea.bg-neutral-900 { background-color: rgb(var(--palette-night-950)) !important; color: rgb(var(--palette-green-400)) !important; }
-    [data-theme="dark"] .bg-neutral-800 { background-color: rgb(var(--palette-night-900)) !important; }
-    [data-theme="dark"] .border-neutral-700 { border-color: rgb(var(--palette-zinc-700)) !important; }
+    [data-theme="dark"] textarea.console { background-color: rgb(var(--palette-night-950)) !important; color: rgb(var(--palette-green-400)) !important; }
 
     /* === Input fields === */
-    [data-theme="dark"] input:not([type="range"]),
-    [data-theme="dark"] select,
-    [data-theme="dark"] textarea:not(.bg-neutral-900) {
+    [data-theme="dark"] input:not([type="range"], .field),
+    [data-theme="dark"] select:not(.field),
+    [data-theme="dark"] textarea:not(.console, .field) {
         background-color: var(--bg-secondary) !important;
         color: var(--text-primary) !important;
         border-color: var(--border-faint) !important;
     }
-    [data-theme="dark"] input:not([type="range"]):focus,
-    [data-theme="dark"] select:focus,
-    [data-theme="dark"] textarea:not(.bg-neutral-900):focus {
+    [data-theme="dark"] input:not([type="range"], .field):focus,
+    [data-theme="dark"] select:not(.field):focus,
+    [data-theme="dark"] textarea:not(.console, .field):focus {
         box-shadow: 0 0 0 2px rgb(var(--palette-white) / 0.1) !important;
         border-color: var(--border-normal) !important;
     }
@@ -123,85 +89,19 @@
     [data-theme="dark"] pre:not(.bg-neutral-100) { background-color: var(--code-bg) !important; color: var(--text-primary) !important; }
 
     /* === Focus rings === */
-    .focus\:ring-neutral-900:focus,
-    .focus\:ring-black:focus { --tw-ring-color: var(--focus-ring-color); }
+    .focus\:ring-neutral-900:focus { --tw-ring-color: var(--focus-ring-color); }
 
-    /* === Toggle switches and selected choices (ON state: bg-black) === */
-    button.bg-black { background-color: var(--switch-on); }
-    button.border-black { border-color: var(--switch-on); }
-    [data-theme="dark"] button.bg-black span.bg-white {
-        background-color: rgb(var(--palette-white));
-    }
-    /* Toggle OFF state */
-    [data-theme="dark"] button[role="switch"].bg-neutral-200:not(:focus) {
-        box-shadow: inset 0 0 0 1px rgb(var(--palette-zinc-500));
-    }
-    [data-theme="dark"] button.hover\:border-neutral-400:hover {
-        border-color: var(--text-muted) !important;
-    }
 
-    /* === Range slider === */
-    [data-theme="dark"] input[type="range"] {
-        background-color: var(--border-faint) !important;
-    }
-    input[type="range"]::-webkit-slider-thumb {
-        background-color: var(--switch-on);
-    }
-
-    /* === Decorative tag hues (dark mode adjustments) ===
-       Fixed hues, not theme roles; the status roles are in status.css. */
-    [data-theme="dark"] .bg-orange-50 { background-color: rgb(var(--palette-orange-500) / 0.15) !important; }
-    [data-theme="dark"] .border-orange-200 { border-color: rgb(var(--palette-orange-500) / 0.3) !important; }
-    [data-theme="dark"] .text-orange-700 { color: rgb(var(--palette-orange-300)) !important; }
-    [data-theme="dark"] .bg-purple-50 { background-color: rgb(var(--palette-purple-500) / 0.15) !important; }
-    [data-theme="dark"] .border-purple-200 { border-color: rgb(var(--palette-purple-500) / 0.3) !important; }
-    [data-theme="dark"] .text-purple-700 { color: rgb(var(--palette-violet-300)) !important; }
-    [data-theme="dark"] .bg-emerald-50 { background-color: rgb(var(--palette-emerald-500) / 0.15) !important; }
-    [data-theme="dark"] .hover\:bg-emerald-100:hover { background-color: rgb(var(--palette-emerald-500) / 0.25) !important; }
-    [data-theme="dark"] .border-emerald-200 { border-color: rgb(var(--palette-emerald-500) / 0.3) !important; }
-    [data-theme="dark"] .text-emerald-600 { color: rgb(var(--palette-emerald-400)) !important; }
-    [data-theme="dark"] .text-emerald-700 { color: rgb(var(--palette-emerald-300)) !important; }
-    [data-theme="dark"] .bg-cyan-50 { background-color: rgb(var(--palette-cyan-500) / 0.15) !important; }
-    [data-theme="dark"] .border-cyan-200 { border-color: rgb(var(--palette-cyan-500) / 0.3) !important; }
-    [data-theme="dark"] .text-cyan-700 { color: rgb(var(--palette-cyan-300)) !important; }
-    [data-theme="dark"] .bg-sky-50 { background-color: rgb(var(--palette-sky-500) / 0.15) !important; }
-    [data-theme="dark"] .border-sky-200 { border-color: rgb(var(--palette-sky-500) / 0.3) !important; }
-    [data-theme="dark"] .text-sky-600 { color: rgb(var(--palette-sky-400)) !important; }
-    [data-theme="dark"] .text-sky-700 { color: rgb(var(--palette-sky-300)) !important; }
-    [data-theme="dark"] .bg-indigo-50 { background-color: rgb(var(--palette-indigo-500) / 0.15) !important; }
-    [data-theme="dark"] .border-indigo-200 { border-color: rgb(var(--palette-indigo-500) / 0.3) !important; }
-    [data-theme="dark"] .text-indigo-700 { color: rgb(var(--palette-indigo-300)) !important; }
-    [data-theme="dark"] .bg-violet-50 { background-color: rgb(var(--palette-violet-500) / 0.15) !important; }
-    [data-theme="dark"] .border-violet-200 { border-color: rgb(var(--palette-violet-500) / 0.3) !important; }
-    [data-theme="dark"] .text-violet-600 { color: rgb(var(--palette-violet-400)) !important; }
-    [data-theme="dark"] .text-violet-700 { color: rgb(var(--palette-violet-300)) !important; }
-    [data-theme="dark"] .bg-pink-50 { background-color: rgb(var(--palette-pink-500) / 0.15) !important; }
-    [data-theme="dark"] .border-pink-200 { border-color: rgb(var(--palette-pink-500) / 0.3) !important; }
-    [data-theme="dark"] .text-pink-700 { color: rgb(var(--palette-pink-300)) !important; }
-    [data-theme="dark"] .bg-rose-50 { background-color: rgb(var(--palette-rose-500) / 0.15) !important; }
-    [data-theme="dark"] .border-rose-200 { border-color: rgb(var(--palette-rose-500) / 0.3) !important; }
-    [data-theme="dark"] .text-rose-700 { color: rgb(var(--palette-rose-300)) !important; }
-    [data-theme="dark"] .bg-teal-50 { background-color: rgb(var(--palette-teal-500) / 0.15) !important; }
-    [data-theme="dark"] .border-teal-200 { border-color: rgb(var(--palette-teal-500) / 0.3) !important; }
-    [data-theme="dark"] .text-teal-700 { color: rgb(var(--palette-teal-300)) !important; }
     /* Small "API" tag inside the emerald profile pill. */
     [data-theme="dark"] .bg-white\/70 { background-color: rgb(var(--palette-white) / 0.12) !important; }
 
-    /* === Background grain texture in dark mode === */
-    [data-theme="dark"] .bg-grain { opacity: 0.02; }
-
-    /* === Modal shadow === */
-    [data-theme="dark"] .shadow-2xl { box-shadow: 0 25px 50px -12px rgb(var(--palette-black) / 0.5) !important; }
-
-    /* === Selection text === */
-    [data-theme="dark"] ::selection { background-color: rgb(var(--palette-zinc-700)); color: var(--text-primary); }
 
     /* === Disabled states === */
     [data-theme="dark"] .disabled\:opacity-50:disabled { opacity: 0.5; }
 
     /* === Model card markdown styles === */
-    .model-card-content { font-size: 0.8125rem; line-height: 1.6; color: var(--text-secondary); }
-    .model-card-content h1 { font-size: 1.125rem; font-weight: 700; color: var(--text-primary); margin: 1.25rem 0 0.5rem; }
+    .model-card-content { font-size: 0.875rem; line-height: 1.5; color: var(--text-secondary); }
+    .model-card-content h1 { font-size: 1.125rem; font-weight: 600; color: var(--text-primary); margin: 1.25rem 0 0.5rem; }
     .model-card-content h2 { font-size: 1rem; font-weight: 600; color: var(--text-primary); margin: 1rem 0 0.5rem; border-bottom: 1px solid var(--border-faint); padding-bottom: 0.25rem; }
     .model-card-content h3 { font-size: 0.875rem; font-weight: 600; color: var(--text-secondary); margin: 0.75rem 0 0.375rem; }
     .model-card-content p { margin: 0.5rem 0; }
@@ -209,7 +109,7 @@
     .model-card-content a:hover { text-decoration: underline; }
     .model-card-content code { font-size: 0.75rem; background: var(--code-bg); color: var(--text-primary); padding: 0.125rem 0.375rem; border-radius: 0.25rem; }
     .model-card-content pre { background: var(--bg-secondary); border: 1px solid var(--border-faint); border-radius: 0.75rem; padding: 0.75rem; overflow-x: auto; margin: 0.5rem 0; }
-    .model-card-content pre code { background: none; padding: 0; font-size: 0.6875rem; }
+    .model-card-content pre code { background: none; padding: 0; font-size: 0.75rem; }
     .model-card-content ul, .model-card-content ol { padding-left: 1.25rem; margin: 0.375rem 0; }
     .model-card-content li { margin: 0.125rem 0; }
     .model-card-content table { width: 100%; border-collapse: collapse; font-size: 0.75rem; margin: 0.5rem 0; }
@@ -252,7 +152,7 @@
         outline: 1px dashed var(--border-normal);
         outline-offset: -1px;
     }
-    .dash-grid.dash-editing .dash-block-body { pointer-events: none; opacity: 0.85; }
+    .dash-grid.dash-editing .dash-block-body { pointer-events: none; opacity: 0.5; }
     .dash-grid.dash-editing {
         background-image: repeating-linear-gradient(
             to right,
@@ -286,7 +186,7 @@
     .dash-block-remove {
         display: inline-flex;
         padding: 0.25rem;
-        border-radius: 0.375rem;
+        border-radius: 0.5rem;
         color: var(--text-tertiary);
     }
     .dash-block-remove:hover,
@@ -315,7 +215,7 @@
         cursor: grab;
         overflow: visible;
     }
-    .dash-tray-pill.ui-draggable-dragging { opacity: 0.85; z-index: 100; }
+    .dash-tray-pill.ui-draggable-dragging { opacity: 0.5; z-index: 100; }
 
     .dash-grid .grid-stack-placeholder > .placeholder-content {
         background: rgb(var(--palette-black) / 0.06);
@@ -339,89 +239,10 @@
     .dash-grid .ui-resizable-handle.ui-resizable-e,
     .dash-grid .ui-resizable-handle.ui-resizable-w { width: 12px; }
 
-    /* Instant hover tooltip for navbar icon buttons (native title waits ~1s). */
-    .nav-tooltip { position: relative; }
-    .nav-tooltip::after {
-        content: attr(data-tooltip);
-        position: absolute;
-        top: calc(100% + 6px);
-        left: 50%;
-        transform: translateX(-50%);
-        padding: 0.25rem 0.5rem;
-        border-radius: 0.375rem;
-        background: var(--text-primary);
-        color: var(--bg-primary);
-        font-size: 0.6875rem;
-        font-weight: 500;
-        line-height: 1.2;
-        white-space: nowrap;
-        opacity: 0;
-        pointer-events: none;
-        transition: opacity 0.1s ease-out;
-        z-index: 60;
-    }
-    .nav-tooltip:hover::after,
-    .nav-tooltip:focus-visible::after { opacity: 1; }
-
-    /* === Badge === */
-    /* One shape for every status label. The tone comes from color utilities
-       (bg-{tone}-50 text-{tone}-700 border-{tone}-200); :where keeps this rule
-       at zero specificity so those utilities always win. */
-    :where(.badge) {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.25rem;
-        padding: 0.125rem 0.5rem;
-        font-size: 10px;
-        line-height: 14px;
-        font-weight: 500;
-        border: 1px solid transparent;
-        border-radius: 9999px;
-        white-space: nowrap;
-    }
-
     /* === Sub-tab row === */
-    /* Pins under the sticky navbar. <main> must not clip overflow, or it becomes
-       the scroll container and nothing inside it sticks (see dashboard.html). */
-    :root {
-        --dashboard-topbar-height: 77px;
-        --dashboard-subtabs-height: 57px;
-    }
-    .page-tabs {
-        position: sticky;
-        top: var(--dashboard-topbar-height);
-        z-index: 30;
-        background-color: var(--bg-primary);
-        padding-block: 0.5rem 0.75rem;
-    }
+    :root { --dashboard-topbar-height: 77px; }
+    .page-tabs { padding-block: 0.5rem 0.75rem; }
 
-    /* === Segmented control === */
-    .segmented {
-        display: inline-flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 0.25rem;
-        padding: 0.25rem;
-        background-color: var(--bg-tertiary);
-        border-radius: 0.5rem;
-    }
-    .segmented__item {
-        padding: 0.25rem 0.75rem;
-        font-size: 0.875rem;
-        line-height: 1.5;
-        font-weight: 500;
-        color: var(--text-secondary);
-        background-color: transparent;
-        border: 0;
-        border-radius: 0.375rem;
-        cursor: pointer;
-        transition: background-color 0.15s ease, color 0.15s ease;
-    }
-    .segmented__item:hover { color: var(--text-primary); }
-    .segmented__item--active {
-        background-color: var(--bg-primary);
-        color: var(--text-primary);
-    }
     /* Half-filled smarts dot on the Recommended downloader tab. */
     .rec-dot-half {
         background: linear-gradient(90deg, rgb(var(--palette-neutral-500)) 50%, rgb(var(--palette-neutral-200)) 50%);
@@ -429,35 +250,20 @@
     [data-theme="dark"] .rec-dot-half {
         background: linear-gradient(90deg, rgb(var(--palette-neutral-500)) 50%, var(--bg-tertiary) 50%);
     }
-    /* Compact size for choices inside a card or a table row. */
-    .segmented--sm { padding: 0.125rem; }
-    .segmented--sm .segmented__item {
-        padding: 0.25rem 0.75rem;
-        font-size: 0.75rem;
-        line-height: 1rem;
-    }
-
     /* === Global settings section rail === */
     .settings-layout {
         display: grid;
-        grid-template-columns: 11rem minmax(0, 1fr);
+        grid-template-columns: fit-content(16rem) minmax(0, 1fr);
         gap: 1.5rem;
         align-items: start;
     }
-    /* The sub-tab row is the mask cards scroll under; extend it to the rail's
-       top so the cards and the rail are cut at the same line. The static layout
-       is unchanged: the added padding comes out of the margin (mb-6). */
-    .page-tabs.page-tabs--settings-rail {
-        padding-bottom: 1.5rem;
-        margin-bottom: 0.75rem;
-    }
     .settings-section {
-        scroll-margin-top: calc(var(--dashboard-topbar-height) + var(--dashboard-subtabs-height) + 0.75rem);
+        scroll-margin-top: calc(var(--dashboard-topbar-height) + 0.75rem);
     }
     .settings-rail {
         position: sticky;
-        top: calc(var(--dashboard-topbar-height) + var(--dashboard-subtabs-height) + 0.75rem);
-        max-height: calc(100vh - var(--dashboard-topbar-height) - var(--dashboard-subtabs-height) - 1.5rem);
+        top: calc(var(--dashboard-topbar-height) + 0.75rem);
+        max-height: calc(100vh - var(--dashboard-topbar-height) - 1.5rem);
         overflow-y: auto;
         display: flex;
         flex-direction: column;
@@ -469,13 +275,16 @@
     }
     .settings-rail__item {
         display: block;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
         padding: 0.375rem 0.75rem;
         font-size: 0.875rem;
-        line-height: 1.4;
+        line-height: 1.5;
         color: var(--text-secondary);
         border-radius: 0.5rem;
         text-decoration: none;
-        transition: background-color 0.15s ease, color 0.15s ease;
+        transition: background-color var(--motion), color var(--motion);
     }
     .settings-rail__item:hover {
         color: var(--text-primary);
@@ -490,7 +299,7 @@
     /* Model settings modal: the rail sticks inside the scrolling modal body. */
     .model-settings-layout {
         display: grid;
-        grid-template-columns: 12.5rem minmax(0, 1fr);
+        grid-template-columns: fit-content(16rem) minmax(0, 1fr);
         gap: 1.5rem;
         align-items: start;
     }
@@ -521,6 +330,7 @@
         font-weight: 600;
         color: var(--text-tertiary);
     }
+    .log-head > * { overflow: hidden; text-overflow: ellipsis; }
     .log-viewport {
         position: relative;
         overflow-y: auto;
@@ -589,9 +399,9 @@
         font-size: 0.75rem;
         line-height: 1.25rem;
         font-weight: 600;
-        color: rgb(var(--palette-amber-700));
+        color: rgb(var(--palette-amber-800));
         background-color: rgb(var(--palette-amber-500) / 0.16);
-        border-radius: 0.375rem;
+        border-radius: 0.5rem;
     }
     [data-theme="dark"] .log-count { color: rgb(var(--palette-amber-300)); }
     .log-count--muted,
@@ -614,7 +424,7 @@
         line-height: 1.25rem;
         color: var(--text-secondary);
         background-color: var(--bg-tertiary);
-        border-radius: 0.375rem;
+        border-radius: 0.5rem;
         white-space: nowrap;
     }
     .log-chip__label { color: var(--text-tertiary); }
@@ -650,7 +460,7 @@
         max-height: 30vh;
         overflow: auto;
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.8125rem;
+        font-size: 0.875rem;
         line-height: 1.5;
         color: var(--text-primary);
         background-color: var(--bg-primary);
@@ -711,7 +521,7 @@
         .theme-editor__aside {
             order: 0;
             position: sticky;
-            top: calc(var(--dashboard-topbar-height) + var(--dashboard-subtabs-height) + 1rem);
+            top: calc(var(--dashboard-topbar-height) + 1rem);
             align-self: start;
         }
     }
@@ -723,7 +533,7 @@
         justify-self: center;
         width: max-content;
         padding: 0.25rem 0.75rem;
-        border-radius: 999px;
+        border-radius: 9999px;
         border: 1px solid transparent;
         line-height: 1;
     }

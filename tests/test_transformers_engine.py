@@ -720,17 +720,21 @@ async def test_vlm_keys_cache_blocks_by_image_and_matches_transformers(tmp_path)
 
 @needs_torch
 @pytest.mark.parametrize(
-    "params, history, drawn",
+    "params, history, output, drawn",
     [
-        (SamplingParams(temperature=1.0, top_p=0.7), [], {0, 1}),
-        (SamplingParams(temperature=1.0, top_p=1.0, top_k=1), [], {0}),
-        (SamplingParams(temperature=1.0, top_p=1.0, min_p=0.4), [], {0, 1}),
-        (SamplingParams(temperature=0.0, repetition_penalty=3.0), [0], {1}),
+        (SamplingParams(temperature=1.0, top_p=0.7), [], [], {0, 1}),
+        (SamplingParams(temperature=1.0, top_p=1.0, top_k=1), [], [], {0}),
+        (SamplingParams(temperature=1.0, top_p=1.0, min_p=0.4), [], [], {0, 1}),
+        (SamplingParams(temperature=0.0, repetition_penalty=3.0), [0], [], {1}),
+        (SamplingParams(temperature=0.0, presence_penalty=2.0), [0], [], {0}),
+        (SamplingParams(temperature=0.0, presence_penalty=2.0), [], [0] + [2] * 20, {1}),
     ],
 )
-def test_sampling_filters_follow_the_mlx_sampler(params, history, drawn):
+def test_sampling_filters_follow_the_mlx_sampler(params, history, output, drawn):
     torch = transformers_engine.torch
     logits = torch.tensor([0.6, 0.3, 0.1]).log()
     generator = torch.Generator().manual_seed(0)
 
-    assert {_sample(logits, params, history, generator) for _ in range(200)} == drawn
+    assert {
+        _sample(logits, params, history, output, generator) for _ in range(200)
+    } == drawn

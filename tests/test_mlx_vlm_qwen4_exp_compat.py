@@ -23,6 +23,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from omlx import memory_monitor, oq_sensitivity
+from omlx.custom_kernels.quant_matmul import ane as ane_fast
 from omlx.engine.vlm import (
     _apply_template_thinking_mode,
     _force_qwen4_exp_sanitize_on_load,
@@ -30,8 +31,10 @@ from omlx.engine.vlm import (
     _strip_vision_config_if_orphaned,
 )
 from omlx.lora_adapters import LoRALinear
+from omlx.oq import _streamed_qwen4_exp_state
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import half_products, live_rows, qwen35_yarn, row_exact_qmv
+from omlx.patches import qwen35_ane_prefill as ane_prefill
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -153,6 +156,29 @@ def test_qwen4_moe_resolves_to_vendored_qwen4_exp():
         "qwen4_moe", "inspect", "user", num_images=1, skip_image_token=False
     )
     assert message["content"][0]["type"] == "image"
+
+
+def test_agnes_pro_runs_on_the_vendored_qwen4_exp():
+    module, _ = vlm_utils.get_model_and_args({"model_type": "agnes_pro"})
+    assert module.__name__ == "mlx_vlm.models.qwen4_exp"
+    text = vars(_tiny_config().text_config)
+    layer_types = ["agnes_delta_attention", "agnes_global_attention"]
+    raw = {**text, "model_type": "agnes_pro_text", "layer_types": layer_types}
+    layers = module.LanguageModel(module.TextConfig(**raw)).model.layers
+    assert [layer.is_linear for layer in layers] == [True, False]
+    _, masks, _ = _streamed_qwen4_exp_state(
+        {"text_config": raw}, mx.zeros((1, 4), dtype=mx.int32), mx.zeros((1, 4, 32))
+    )
+    assert [mask is None for mask in masks] == [True, False]
+
+
+def test_qwen4_exp_text_layout_with_ngram_constants_keeps_zero_centered_norms():
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    model = qwen4.Model(_tiny_config())
+    params = dict(tree_flatten(model.language_model.parameters()))
+    norm = "model.layers.0.attn_hyper_connection.hc_norm.weight"
+    sanitized = model.sanitize(dict(params))
+    assert mx.array_equal(sanitized[f"language_model.{norm}"], params[norm])
 
 
 class _SegmentTokenizer:
@@ -2243,19 +2269,23 @@ def test_qwen4_sanitize_dequantizes_and_stacks_fp8_experts(tmp_path, mtp_num_exp
         configure_mtp_runtime(tmp_path, enabled=False)
 
 
-@pytest.mark.parametrize("indexed", [True, False])
-def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
+@pytest.mark.parametrize(
+    "indexed, root",
+    [(True, "model.language_model"), (False, "model.language_model"), (True, "model")],
+)
+def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed, root):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
 
     prefix = (
         "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
     )
+    stored = prefix.replace("model.language_model", root)
     tensors = {
-        f"{prefix}.shard_0.weight": mx.arange(16, dtype=mx.float32)
+        f"{stored}.shard_0.weight": mx.arange(16, dtype=mx.float32)
         .reshape(4, 4)
         .astype(mx.bfloat16),
-        f"{prefix}.shard_1.weight": mx.arange(16, 32, dtype=mx.float32)
+        f"{stored}.shard_1.weight": mx.arange(16, 32, dtype=mx.float32)
         .reshape(4, 4)
         .astype(mx.bfloat16),
     }
@@ -2273,7 +2303,7 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
     )
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
     mx.eval(values)
-    expected = mx.stack([tensors[f"{prefix}.shard_0.weight"][1], tensors[f"{prefix}.shard_1.weight"][2]])[None]
+    expected = mx.stack([tensors[f"{stored}.shard_0.weight"][1], tensors[f"{stored}.shard_1.weight"][2]])[None]
     assert mx.array_equal(values, expected).item()
     assert embedding.last_touched_shards == (0, 1)
     assert embedding.rows_read == 2
@@ -2900,6 +2930,74 @@ def test_short_prefill_tries_the_sorted_expert_route(
     )
     model(mx.zeros((1, rows), dtype=mx.uint32), cache=model.make_cache())
     assert (rows in seen) == routed
+
+
+def test_causal_ane_prefill_matches_the_stock_forward(monkeypatch):
+    config = _tiny_config("qwen_sparse_attention")
+    vars(config.text_config).update(hidden_size=128, head_dim=32, indexer_head_dim=32)
+    config.text_config.rope_parameters["mrope_section"] = [8, 4, 4]
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    model.set_dtype(mx.bfloat16)
+    for layer in model.layers:
+        for owner, name in ane_prefill._qwen4_attention_inputs(layer):
+            quantized = nn.QuantizedLinear.from_linear(getattr(owner, name), 64, 8)
+            setattr(owner, name, quantized)
+
+    class Bank(list):
+        add = list.append
+
+        def compile(self, instance, start, stop):
+            return [
+                SimpleNamespace(weight=weight, sequence_length=1024)
+                for weight in self[start:stop]
+            ]
+
+    launches = []
+
+    def launch(x, model0, model1, *, slot, profile_category):
+        launches.append(slot)
+        return x.astype(mx.float32)
+
+    def consume(x, model0, model1, *, slot, profile_category, output_dtype):
+        weight = mx.concatenate([model0.weight, model1.weight])
+        return (x @ weight.T).astype(output_dtype)
+
+    for name, value in {
+        "ane_available": lambda: True,
+        "ane_fw_events_available": lambda: True,
+        "has_symbol": lambda name: True,
+        "ane_linear_bank_builder": lambda width: Bank(),
+        "ane_dual_launch": launch,
+        "ane_dual_consume": consume,
+    }.items():
+        monkeypatch.setattr(ane_fast, name, value)
+
+    tokens = mx.random.randint(2, 58, (1, 3400))
+
+    def prefill():
+        cache = model.make_cache()
+        parts = [
+            model(tokens[:, at : at + 2048], cache=cache).logits.astype(mx.float32)
+            for at in range(0, 3400, 2048)
+        ]
+        return mx.concatenate(parts, axis=1), cache
+
+    expected, _ = prefill()
+    ane_prefill.enable_qwen35_ane_prefill(
+        model,
+        sequence_length=1024,
+        tail_padding_min_tokens=256,
+        causal_pipeline=True,
+        install_dispatch=False,
+    )
+    actual, cache = prefill()
+
+    assert len(launches) == 8
+    assert cache[1].offset == 3400
+    assert mx.allclose(actual, expected, atol=0.05).item()
+    assert ane_prefill.release_qwen35_ane_prefill(model) == (2, 2)
+    prefill()
+    assert len(launches) == 8
 
 
 def _assert_qwen4_lightning_mtp_hidden_width(model, text_config):

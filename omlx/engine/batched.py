@@ -14,14 +14,16 @@ import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ..adapter.muse_glimmer import MUSE_GLIMMER_MODEL_TYPES
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter, apply_adapter_set
+from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    oq_a8_model_supported,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -85,7 +87,6 @@ class BatchedEngine(BaseEngine):
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
         lora_adapters: list[str | None] | None = None,
-        lora_default: str | None = None,
     ):
         """
         Initialize the batched engine.
@@ -106,8 +107,8 @@ class BatchedEngine(BaseEngine):
         self._model_settings = model_settings
         self._prefill_eviction_callback = prefill_eviction_callback
         self.lora_adapters = lora_adapters
-        self._lora_default = lora_default
-        self._lora_wrappers: list = []
+        self.lora_default: str | None = None
+        self._lora_switch: AdapterSwitch | None = None
         self.lora_errors: dict[str, str] = {}
 
         self._model = None
@@ -376,6 +377,9 @@ class BatchedEngine(BaseEngine):
         # this tokenizer. Repair it here only for MiMo-format templates (#4933).
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
+        if self.model_type in MUSE_GLIMMER_MODEL_TYPES:
+            # mlx-lm: its Muse parser also reads calls quoted in notes and answers.
+            self._tokenizer._tool_call_start = None
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         # Apply post-load transforms (e.g., IndexCache for DSA models)
@@ -462,13 +466,13 @@ class BatchedEngine(BaseEngine):
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
         if self.lora_adapters:
-            self._lora_wrappers, self.lora_errors = await loop.run_in_executor(
+            self._lora_switch, self.lora_errors = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter_set, self._model, self.lora_adapters
             )
             logger.info(
                 "LoRA adapters %s: %d projections",
                 self.lora_adapters,
-                len(self._lora_wrappers),
+                len(self._lora_switch),
             )
             for path, reason in self.lora_errors.items():
                 logger.warning("LoRA adapter %s could not be loaded: %s", path, reason)
@@ -579,7 +583,12 @@ class BatchedEngine(BaseEngine):
         # the patch itself falls through for anything it cannot route.
         oqh = is_oqh_checkpoint(self._model_name)
         a8_on = a8_prefill_on(self._model_settings)
-        if a8_on and not reads_a8(self._model_name, self.model_type):
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+        elif a8_on and not reads_a8(self._model_name, self.model_type):
             logger.warning("A8 prefill does not read this oQh build; it stays off")
         elif a8_on:
             try:
@@ -819,7 +828,7 @@ class BatchedEngine(BaseEngine):
 
         # TurboQuant KV cache: propagate bits to scheduler
         scheduler = self._engine.engine.scheduler
-        scheduler._lora_wrappers = self._lora_wrappers
+        scheduler._lora_switch = self._lora_switch
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release
         scheduler.moe_offload_restore = offload_restore
@@ -944,6 +953,7 @@ class BatchedEngine(BaseEngine):
             none_attrs=(
                 "_engine",
                 "_model",
+                "_lora_switch",
                 "_tokenizer",
                 "_prefix_tokens",
                 "_grammar_compiler",
@@ -1260,7 +1270,7 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
-            adapter=kwargs.get("adapter", self._lora_default),
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -1353,7 +1363,7 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
-            adapter=kwargs.get("adapter", self._lora_default),
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),

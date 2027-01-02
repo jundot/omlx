@@ -206,6 +206,7 @@ class Request:
     output_text: str = ""
     generation_started_at: Optional[float] = None
     prefill_started_at: Optional[float] = None
+    prefill_due: int = 0
     last_activity_at: Optional[float] = None
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()
@@ -280,9 +281,9 @@ class Request:
 
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
+        """LoRA adapter and whole-request image hash wrapped as extra_keys tuple."""
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
+            return (*(self.lora_cache_keys or ()), self.vlm_image_hash)
         return self.lora_cache_keys
 
     @property
@@ -299,9 +300,9 @@ class Request:
         """Segmented VLM cache key ranges for per-image-turn keying."""
         if not self.vlm_cache_key_ranges:
             return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
-        ]
+        lora = self.lora_cache_keys or ()
+        ranges = [(start, (*lora, image)) for start, image in self.vlm_cache_key_ranges]
+        return [(0, lora), *ranges] if lora else ranges
 
     # Metadata
     finish_reason: Optional[str] = None
@@ -345,6 +346,7 @@ class Request:
     )
     prefill_offload_pauses: int = 0  # Pauses that released MoE offload slots
     packed_prefill_excluded: bool = False  # Retries alone after a failed pack
+    join_waited: bool = False
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None

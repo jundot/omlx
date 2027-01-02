@@ -4727,6 +4727,7 @@ async def _recovery_stream(
     *,
     tools=None,
     qwen_parser=True,
+    structured_tool_calls=None,
 ):
     from omlx.api.anthropic_models import MessagesRequest
     from omlx.api.openai_models import ChatCompletionRequest
@@ -4754,7 +4755,14 @@ async def _recovery_stream(
             )
             for i in range(0, len(raw), chunk_size)
         ]
-        + [MockGenerationOutput(text=raw, finished=True, finish_reason=finish_reason)]
+        + [
+            MockGenerationOutput(
+                text=raw,
+                finished=True,
+                finish_reason=finish_reason,
+                tool_calls=structured_tool_calls,
+            )
+        ]
     )
     if closed is not None:
         original_stream = engine.stream_chat
@@ -4968,6 +4976,65 @@ async def test_qwen_length_cut_call_reports_length(api, raw, calls):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize(
+    "plan,values,contents",
+    [
+        ("Plan.", ["a <think>b</think> c"], ["a <think>b</think> c"]),
+        ("Plan.", ["split('</think>')"], ["split('</think>')"]),
+        ("Plan.", ["", "<think></think>"], ["", "<think></think>"]),
+        (_RECOVERY_CALL, ["hel<think>x</think>lo"], ["hel<think>x</think>lo"]),
+        ("Plan.", ["a<think:opensource>b</think:opensource>c"], ["ac"]),
+        ("Plan.", ["a <\ue000 b"], ["a <\ue000 b"]),
+    ],
+    ids=["pair", "lone_close", "same_text", "quoted_call", "variant", "mask_char"],
+)
+async def test_think_tags_in_closed_call_reach_arguments_once(
+    api, plan, values, contents
+):
+    calls = "".join(_RECOVERY_CALL.replace("hello", value) for value in values)
+    events = await _recovery_stream(f"<think>{plan}</think>{calls}", api)
+
+    assert [
+        json.loads(call["arguments"])["content"]
+        for call in _recovery_calls(events, api)
+    ] == contents
+
+
+_CUT_CALL = "<tool_call><function=write><parameter=content>hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tail,deltas",
+    [
+        (
+            "<think>I forgot </parameter></function></tool_call> there.</think>",
+            ["I ", "forgot </parameter>", "</function></tool_cal", "l> there."],
+        ),
+        (
+            "<think>Let me think again about it.",
+            ["Le", "t me think again abo", "ut it."],
+        ),
+        ("</think> I forgot </parameter></function></tool_call> there.", []),
+    ],
+    ids=["quotes_closers", "never_closed", "lone_close"],
+)
+async def test_thinking_in_cut_call_never_sends_a_call(tail, deltas):
+    events = await _recovery_stream(
+        f"{_CUT_CALL}{tail}", chunk_size=20, qwen_parser=False
+    )
+
+    assert not _recovery_calls(events, "chat")
+    assert [
+        choice["delta"]["reasoning_content"]
+        for event in events
+        for choice in event.get("choices", [])
+        if choice["delta"].get("reasoning_content")
+    ] == deltas
+
+
+@pytest.mark.asyncio
 async def test_qwen_closed_envelope_with_unclosed_parameter_never_emits_call():
     events = await _recovery_stream(
         "<tool_call><function=write><parameter=content>cut</function></tool_call>"
@@ -5120,6 +5187,18 @@ async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
     assert _recovery_error_codes(events, api) == []
     assert _recovery_text(events, api) == prose
     assert [c["name"] for c in _recovery_calls(events, api)] == ["write"] * bool(call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+async def test_quoted_tag_survives_a_dropped_structured_call(api):
+    prose = "The marker <tool_call> opens the block. Now calling the tool."
+    cut_call = {"id": "call_0", "name": "write", "arguments": '{"content": "hel'}
+    events = await _recovery_stream(prose, api, structured_tool_calls=[cut_call])
+
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == prose
+    assert not _recovery_calls(events, api)
 
 
 @pytest.mark.asyncio
@@ -5359,6 +5438,20 @@ _NONSTREAM_RECOVERY_REQUESTS = {
         ],
     },
 }
+
+
+def test_nonstream_thinking_after_cut_call_stays_reasoning(monkeypatch):
+    path = "/v1/chat/completions"
+    raw = f"<think>Plan.</think>{_CUT_CALL}<think>Retry.</think>{_RECOVERY_CALL}"
+    client = _nonstream_tool_call_client(monkeypatch, raw)
+    response = client.post(path, json=_NONSTREAM_RECOVERY_REQUESTS[path])
+    client.close()
+
+    message = response.json()["choices"][0]["message"]
+    assert message["reasoning_content"] == "Plan.\nRetry."
+    assert [
+        json.loads(call["function"]["arguments"]) for call in message["tool_calls"]
+    ] == [{"content": f"hello{_CUT_CALL}"}]
 
 
 @pytest.mark.parametrize("path", list(_NONSTREAM_RECOVERY_REQUESTS))

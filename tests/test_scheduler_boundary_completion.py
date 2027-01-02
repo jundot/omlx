@@ -6,7 +6,7 @@ import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import pytest
@@ -151,6 +151,41 @@ def test_completed_hybrid_boundary_reuses_final_response(
                 cold_logits = model(mx.array([extended]), cache=model.make_cache())
                 mx.eval(warm_logits, cold_logits)
             assert mx.allclose(warm_logits[:, -1], cold_logits[:, -1], atol=1e-4)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("hot_cache_only", [True, False], ids=["memory", "ssd"])
+def test_finished_snapshot_metal_error_fails_the_request(
+    mock_tokenizer, tmp_path, hot_cache_only
+):
+    mx.random.seed(7)
+    scheduler = Scheduler(
+        model=_tiny_hybrid_model(),
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(
+            paged_ssd_cache_dir=str(tmp_path),
+            hot_cache_only=hot_cache_only,
+            hot_cache_max_size=1024**2,
+        ),
+    )
+    error = RuntimeError("[METAL] Command buffer execution failed: Out of Memory")
+    capture = scheduler._capture_finished_boundary_snapshot
+
+    def capture_with_error(*args):
+        with patch("mlx.core.eval", side_effect=[error, None]):
+            capture(*args)
+
+    scheduler._capture_finished_boundary_snapshot = capture_with_error
+    prompt = [3] * (scheduler.config.paged_cache_block_size - 1)
+    scheduler.add_request(
+        Request("finished", prompt, sampling_params=SamplingParams(max_tokens=1))
+    )
+    try:
+        with pytest.raises(RuntimeError, match="Command buffer execution failed"):
+            for _ in range(10):
+                scheduler.step()
+        assert scheduler.fail_all_requests() == ["finished"]
     finally:
         scheduler.shutdown()
 
@@ -530,6 +565,13 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, split=False):
         model = LanguageModel(tiny())
         load_reference_weights(model)
         layer_types = ["DeepseekV41Cache"] * len(model.layers)
+    elif kind == "dory2":
+        from test_dory2_patch import small_config
+
+        from omlx.patches.dory2 import dory2_model
+
+        model = dory2_model.Model(dory2_model.ModelArgs.from_dict(small_config()))
+        layer_types = [type(cache).__name__ for cache in model.make_cache()]
     else:
         model = _tiny_rotating_model()
         layer_types = ["RotatingKVCache", "KVCache"]
@@ -871,7 +913,8 @@ def test_client_cancel_keeps_computed_prefix(mock_tokenizer, tmp_path, kind):
 
 
 @pytest.mark.parametrize(
-    "kind,turboquant", [("gdn", False), ("rotating", False), ("gdn", True)]
+    "kind,turboquant",
+    [("gdn", False), ("rotating", False), ("dory2", False), ("gdn", True)],
 )
 def test_client_cancel_keeps_external_prefill_progress(
     mock_tokenizer, tmp_path, kind, turboquant
@@ -947,6 +990,7 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     try:
         _run_through_scheduler(scheduler, document, len(document) - 1, "store")
         assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        scheduler._kept_turn_cache = None
         cached = Request(
             request_id="cached",
             prompt=document[:12] + [30, 31],
@@ -1065,6 +1109,66 @@ def test_ready_prefix_used_during_turboquant_prefill(mock_tokenizer, tmp_path):
         _admit_live_prefix_request(scheduler, "ready", common[:8] + [22])
         scheduler._advance_chunked_prefills([], [])
         assert _admit_live_prefix_request(scheduler, "waiter", common + [25]) == 8
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("packable", [False, True])
+def test_request_does_not_wait_for_a_prefix_queued_behind_a_long_prompt(
+    mock_tokenizer, tmp_path, monkeypatch, packable
+):
+    _, scheduler, _ = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: packable)
+    monkeypatch.setattr(Scheduler, "_packing_fits_contended_cap", lambda self: False)
+    scheduler._packed_min_row_tokens = 1
+    common = [3 + i % 11 for i in range(40)]
+    prompts = {
+        "long": [15 + i % 13 for i in range(100)],
+        "producer": common + [4 + i % 23 for i in range(120)],
+        "waiter": common + list(range(20, 28)),
+    }
+    started = []
+    try:
+        for rid, prompt in prompts.items():
+            if rid == "waiter":
+                scheduler.step()
+            scheduler.add_request(
+                Request(
+                    request_id=rid,
+                    prompt=prompt,
+                    sampling_params=SamplingParams(max_tokens=200, temperature=0),
+                )
+            )
+        for _ in range(200):
+            started += scheduler.step().scheduled_request_ids
+            if len(started) == len(prompts):
+                break
+        assert started == ["waiter", "long", "producer"]
+    finally:
+        scheduler.shutdown()
+
+
+def test_burst_waits_for_a_prefix_it_would_run_after_anyway(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    scheduler._packed_prefill_disabled = "test"
+    common = [3 + i % 11 for i in range(40)]
+    try:
+        for index, prompt in enumerate(
+            ([15] * 60, [16] * 60, common + [17] * 20, common + [18] * 20)
+        ):
+            request = Request(
+                request_id=str(index),
+                prompt=prompt,
+                sampling_params=SamplingParams(max_tokens=8),
+            )
+            scheduler.add_request(request)
+        for _ in range(80):
+            scheduler.step()
+        assert request.cached_tokens == len(common)
     finally:
         scheduler.shutdown()
 

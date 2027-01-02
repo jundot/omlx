@@ -25,6 +25,8 @@ FastAPI TestClient, mirroring the mocking conventions used elsewhere in
 tests/integration/.
 """
 
+import sys
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import Mock
 
@@ -365,6 +367,99 @@ def test_structured_output_prompt(
     assert bool(kwargs.get("tools")) == bool(tools)
     assert kwargs.get("compiled_grammar") is compiled_grammar
     assert ("Warning" in response.headers) == fallback
+
+
+def _setup_muse_glimmer_mock(engine, monkeypatch, *, with_compiler: bool = True):
+    engine._model_type = "muse_glimmer"
+    if with_compiler:
+        monkeypatch.setitem(
+            sys.modules,
+            "xgrammar",
+            SimpleNamespace(CompiledGrammar=type("CompiledGrammar", (), {})),
+        )
+        compiled_grammar = object()
+        compiler = Mock(spec_set=["compile_json_schema", "compile_structural_tag"])
+        compiler.compile_json_schema.return_value = compiled_grammar
+        compiler.compile_structural_tag.return_value = compiled_grammar
+        engine._grammar_compiler = compiler
+
+    async def chat(messages, **kwargs):
+        engine.recorded_chat_kwargs.append(kwargs)
+        return MockGenerationOutput(text='{"answer":"done"}')
+
+    monkeypatch.setattr(engine, "chat", chat)
+
+
+@pytest.mark.parametrize("endpoint", ["chat/completions", "responses"])
+def test_muse_glimmer_forwards_json_schema_response_format_to_template(
+    client_with_mcp, engine, monkeypatch, endpoint
+):
+    _setup_muse_glimmer_mock(engine, monkeypatch)
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    messages = [{"role": "user", "content": "Check the weather."}]
+    format_spec = {"name": "answer", "schema": schema}
+    payload = {"model": "test-model", "tool_choice": "none"}
+    if endpoint == "responses":
+        payload.update(
+            input=messages, text={"format": {"type": "json_schema", **format_spec}}
+        )
+    else:
+        payload.update(
+            messages=messages,
+            response_format={"type": "json_schema", "json_schema": format_spec},
+        )
+    response = client_with_mcp.post(f"/v1/{endpoint}", json=payload)
+    assert response.status_code == 200, response.text
+    expected = {"type": "json_schema", "json_schema": {"schema": schema}}
+    assert (
+        engine.recorded_count_calls[-1]["chat_template_kwargs"]["response_format"]
+        == expected
+    )
+    assert (
+        engine.recorded_chat_kwargs[-1]["chat_template_kwargs"]["response_format"]
+        == expected
+    )
+
+
+def test_muse_glimmer_template_response_format_guards(
+    client_with_mcp, engine, monkeypatch
+):
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    messages = [{"role": "user", "content": "Check the weather."}]
+    json_schema_rf = {
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "schema": schema},
+    }
+    expected = {"type": "json_schema", "json_schema": {"schema": schema}}
+
+    def post(**extra):
+        payload = {"model": "test-model", "tool_choice": "none", "messages": messages}
+        payload.update(extra)
+        resp = client_with_mcp.post("/v1/chat/completions", json=payload)
+        assert resp.status_code == 200, resp.text
+        return (engine.recorded_chat_kwargs[-1].get("chat_template_kwargs") or {}).get(
+            "response_format"
+        )
+
+    _setup_muse_glimmer_mock(engine, monkeypatch, with_compiler=False)
+    assert post(response_format=json_schema_rf) is None
+
+    _setup_muse_glimmer_mock(engine, monkeypatch, with_compiler=True)
+    assert post(structured_outputs={"json_schema": schema}) == expected
+    assert post(tool_choice="auto", response_format=json_schema_rf) == expected
+    assert post(response_format={"type": "json_object"}) is None
+
+    caller_rf = {"type": "json_schema", "json_schema": {"schema": {"type": "boolean"}}}
+    assert (
+        post(
+            response_format=json_schema_rf,
+            chat_template_kwargs={"response_format": caller_rf},
+        )
+        == caller_rf
+    )
+
+    engine._model_type = "llama"
+    assert post(response_format=json_schema_rf) is None
 
 
 class TestToolChoiceNoneSuppressesTemplateExposure:

@@ -47,6 +47,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx_lm.models.switch_layers import (
     SwitchGLU,
+    SwitchMLP,
     _gather_sort,
     _scatter_unsort,
 )
@@ -54,6 +55,7 @@ from mlx_lm.models.switch_layers import (
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging, load_routes
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..custom_kernels.quant_matmul import fast as quant_fast
+from ..model_discovery import is_ernie5_5_release_config
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
@@ -70,11 +72,12 @@ from .mistral_large5.moe import (
     clamped_relu2,
 )
 from .moe_offload_compat import mistral_expert_layout, oqh_switch_layout
-from .moe_slot_cache import SlotCache
+from .moe_slot_cache import SCORE_DECAY, SCORE_DECAY_EVERY, SlotCache
 
 logger = logging.getLogger(__name__)
 
 _PROJS = ("gate_proj", "up_proj", "down_proj")
+_MLP_PROJS = ("fc1", "fc2")
 
 _PER_EXPERT_PROJ_RE = re.compile(
     r"^(?P<parent>.+)\.experts\.(?P<idx>\d+)\."
@@ -96,6 +99,8 @@ _DTYPES = {
     "U32": (np.uint32, None),
     "I32": (np.int32, None),
     "U8": (np.uint8, None),
+    "I8": (np.int8, mx.uint32),
+    "F8_E8M0": (np.uint8, None),
 }
 
 
@@ -277,6 +282,15 @@ class _GLUStoreView:
     def has(self, proj: str, field: str) -> bool:
         return self._store.has(self._name(proj, field, 0))
 
+    def spec(self, proj: str, field: str, expert: int = 0):
+        """Fetched shape and stored dtype."""
+        shape, dtype = self._store.spec(self._name(proj, field, expert))
+        np_dtype, mx_view = _DTYPES.get(dtype, (None, None))
+        if mx_view is not None:
+            ratio = mx_view.size // np.dtype(np_dtype).itemsize
+            shape = (*shape[:-1], shape[-1] // ratio)
+        return shape, dtype
+
     def plan(self, proj: str, field: str, expert: int) -> _ReadPlan:
         if self._per_expert:
             return self._store.plan_tensor(self._name(proj, field, expert))
@@ -329,10 +343,6 @@ def _shutdown_io_pool() -> None:
     if pool is not None:
         pool.shutdown(wait=True)
 
-
-# Eviction score decay (the best setting of a replayed-trace grid).
-_SCORE_DECAY = 0.7
-_SCORE_DECAY_EVERY = 4
 
 # Poll interval while the overlap path waits on reads (see _GpuKeepalive).
 _KEEPALIVE_PERIOD_S = 50e-6
@@ -394,7 +404,7 @@ class ExpertCache:
     """Contiguous resident slots over one layer's experts.
 
     A miss evicts the expert with the lowest decayed routing count (+1 per
-    route, x``_SCORE_DECAY`` every ``_SCORE_DECAY_EVERY`` calls).
+    route, x``SCORE_DECAY`` every ``SCORE_DECAY_EVERY`` calls).
 
     Holds no reference to the wrapped module's expert tensors — only the
     resident slots and the store view. That is the difference between saving
@@ -495,7 +505,7 @@ class ExpertCache:
         index = mx.array(slots, dtype=mx.int32)
 
         def rows(a: mx.array) -> mx.array:
-            if n == capacity and not in_place:
+            if n == capacity:
                 return mx.take(a, index, axis=0)
             out = mx.zeros((capacity,) + a.shape[1:], dtype=a.dtype)
             if n:
@@ -653,8 +663,8 @@ class ExpertCache:
             raise ValueError("Expert cache capacity is smaller than the call's routes")
         np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
         self._calls += 1
-        if self._calls % _SCORE_DECAY_EVERY == 0:
-            self.score *= _SCORE_DECAY
+        if self._calls % SCORE_DECAY_EVERY == 0:
+            self.score *= SCORE_DECAY
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
         if not misses:
@@ -882,6 +892,7 @@ class OffloadSwitchGLU(nn.Module):
         reads = moe_verify_gather.pending_reads.get()
         if (
             reads is not None
+            and self._verify_dtype is not None
             and x.dtype == self._verify_dtype
             and not c.warm
             and not do_sort
@@ -1017,7 +1028,7 @@ class OffloadSwitchGLU(nn.Module):
         if load_routes is None:
             return None
         c = self.cache
-        decay = (c._calls + 1) % _SCORE_DECAY_EVERY == 0
+        decay = (c._calls + 1) % SCORE_DECAY_EVERY == 0
         return load_routes(
             mx.contiguous(indices),
             [c.resident[name][field] for name, field in c.fields],
@@ -1025,7 +1036,7 @@ class OffloadSwitchGLU(nn.Module):
             c.slot_expert.tolist(),
             c.free,
             c.score.tobytes(),
-            _SCORE_DECAY if decay else 1.0,
+            SCORE_DECAY if decay else 1.0,
         )
 
     def _schedule_reads(self, indices, reads):
@@ -1061,23 +1072,22 @@ class OffloadSwitchGLU(nn.Module):
         if error:
             raise OSError(error, os.strerror(error))
 
-    def _gather_slots(self, x, slots):
+    def _project_rows(self, name, inputs, slots, per_row, order):
         c = self.cache
+        group, bits, _ = c.qparams[name]
+        return moe_verify_gather.gather_arrays(
+            *c.resident[name], group, bits, inputs, slots, per_row, order
+        )
+
+    def _gather_slots(self, x, slots):
         flat = slots.reshape(-1)
         order = moe_verify_gather.pair_order(flat)
-
-        def project(name, inputs, per_row):
-            group, bits, _ = c.qparams[name]
-            return moe_verify_gather.gather_arrays(
-                *c.resident[name], group, bits, inputs, flat, per_row, order
-            )
-
         rows = x.reshape(-1, x.shape[-1])
-        up = project("up_proj", rows, slots.shape[-1])
-        gate = project("gate_proj", rows, slots.shape[-1])
-        return project("down_proj", self.activation(up, gate), 1).reshape(
-            *slots.shape, -1
-        )
+        top_k = slots.shape[-1]
+        up = self._project_rows("up_proj", rows, flat, top_k, order)
+        gate = self._project_rows("gate_proj", rows, flat, top_k, order)
+        out = self._project_rows("down_proj", self.activation(up, gate), flat, 1, order)
+        return out.reshape(*slots.shape, -1)
 
     def _masked_gather(self, x, indices, slots):
         c = self.cache
@@ -1100,6 +1110,10 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
+        dtype = mlp.w1["scales"].dtype
+        self._grouped_rows = all(
+            moe_verify_gather.supported(mlp[name], dtype) for name in ("w1", "w2")
+        )
 
     def can_overlap(self, shape, top_k):
         """Check that the entire decode or verify block fits in resident slots."""
@@ -1167,6 +1181,20 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
 
     def _glu(self, x, slots, do_sort=False):
         w, scales, _ = self.cache.resident["w1"]
+        if (
+            not do_sort
+            and self._grouped_rows
+            and x.dtype == scales.dtype
+            and 1 < x.shape[0] * x.shape[1] <= moe_verify_gather.MAX_ROWS
+            and mx.default_device() == mx.gpu
+        ):
+            flat = slots.reshape(-1)
+            order = moe_verify_gather.pair_order(flat)
+            rows = x.reshape(-1, x.shape[-1])
+            h = self._project_rows("w1", rows, flat, slots.shape[-1], order)
+            h = clamped_relu2(h, self.clamp_scale)
+            out = self._project_rows("w2", h, flat, 1, order)
+            return out.reshape(*slots.shape, 1, -1)
         if not do_sort and _can_fuse_relu2(
             x, slots, w, scales, self.cache.qparams["w1"]
         ):
@@ -1205,6 +1233,21 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
                     scores,
                 )
         return _combine_experts(out, scores)
+
+
+class OffloadSwitchMLP(OffloadSwitchGLU):
+    """SwitchMLP (Nemotron-H) with the shared slot and route scheduler."""
+
+    def __init__(self, mlp: SwitchMLP, capacity, disk, floor=1):
+        nn.Module.__init__(self)
+        self.cache = ExpertCache(mlp, capacity, disk, floor, projs=_MLP_PROJS)
+        self.activation = mlp.activation
+        self._overlap = True
+
+    def _glu(self, x, slots, do_sort=False):
+        c = self.cache
+        hidden = self.activation(c.qmm("fc1", x, slots, do_sort))
+        return c.qmm("fc2", hidden, slots, do_sort)
 
 
 def _resolve_model_dir(model_path: str | Path) -> Path | None:
@@ -1265,6 +1308,10 @@ def _is_stock_switch_glu(obj) -> bool:
     )
 
 
+def _switch_projs(module) -> tuple[str, ...]:
+    return _MLP_PROJS if type(module) is SwitchMLP else _PROJS
+
+
 def _is_quantized_switch_linear(lin) -> bool:
     return type(lin).__name__ == "QuantizedSwitchLinear" and all(
         hasattr(lin, a) for a in ("group_size", "bits", "mode")
@@ -1272,20 +1319,13 @@ def _is_quantized_switch_linear(lin) -> bool:
 
 
 def _iter_switch_glus(model):
-    """Yield ``(parent, key, module, tree_path)`` for every stock SwitchGLU.
-
-    mlx ``nn.Module`` subclasses ``dict`` — children are dict items, not
-    attributes — so this walks ``.items()`` and list entries, building the
-    same dotted paths ``tree_flatten`` produces (which is what checkpoint
-    tensor names are matched against at load time).
-    """
     seen = set()
 
     def walk(parent, key, obj, path):
         if id(obj) in seen:
             return
         seen.add(id(obj))
-        if _is_stock_switch_glu(obj):
+        if _is_stock_switch_glu(obj) or type(obj) is SwitchMLP:
             yield (parent, key, obj, path)
             return
         if isinstance(obj, dict):  # includes nn.Module
@@ -1310,7 +1350,7 @@ def _qwen35_checkpoint_prefix(store, path):
 
 
 def _resolve_store_view(
-    glu: SwitchGLU, store: CheckpointExpertStore, path: str
+    glu: SwitchGLU, store: CheckpointExpertStore, path: str, view=None
 ) -> tuple[_GLUStoreView | None, str | None]:
     """Validate coverage and return a view in whichever naming scheme the
     checkpoint uses, or ``(None, reason)``.
@@ -1331,8 +1371,9 @@ def _resolve_store_view(
             "custom weighted expert kernels require a dedicated offload adapter",
         )
     n = None
+    projs = _switch_projs(glu)
     fields_of: dict[str, list[str]] = {}
-    for proj in _PROJS:
+    for proj in projs:
         lin = getattr(glu, proj, None)
         if lin is None or not _is_quantized_switch_linear(lin):
             return None, f"{proj} is not a QuantizedSwitchLinear"
@@ -1346,28 +1387,28 @@ def _resolve_store_view(
             ["biases"] if lin.get("biases") is not None else []
         )
 
-    stacked = _GLUStoreView(store, path)
-    parent = path.rsplit(".", 1)[0] if "." in path else ""
-    view = (
-        stacked
-        if stacked.has("gate_proj", "weight")
-        else _GLUStoreView(store, parent, per_expert=True)
-    )
+    if view is None:
+        stacked = _GLUStoreView(store, path)
+        parent = path.rsplit(".", 1)[0] if "." in path else ""
+        view = (
+            stacked
+            if stacked.has(projs[0], "weight")
+            else _GLUStoreView(store, parent, per_expert=True)
+        )
 
-    for proj in _PROJS:
+    for proj in projs:
         lin = getattr(glu, proj)
         for field in fields_of[proj]:
             module_shape = tuple(lin[field].shape)
-            if view is stacked:
-                checks = [(view._name(proj, field, 0), module_shape)]
+            if view._per_expert:
+                checks = [(e, module_shape[1:]) for e in range(n)]
             else:
-                checks = [
-                    (view._name(proj, field, e), module_shape[1:]) for e in range(n)
-                ]
-            for name, want_shape in checks:
+                checks = [(0, module_shape)]
+            for expert, want_shape in checks:
+                name = view._name(proj, field, expert)
                 if not store.has(name):
                     return None, f"checkpoint has no tensor {name!r}"
-                shape, dtype = store.spec(name)
+                shape, dtype = view.spec(proj, field, expert)
                 if shape != want_shape:
                     return None, f"{name!r} shape {shape} != expected {want_shape}"
                 if dtype not in _DTYPES:
@@ -1435,7 +1476,19 @@ def apply_moe_expert_offload(
         return 0
 
     staging_sizes = Counter()
+    trellis = trellis_offload.is_trellis(config)
     if kind == "mistral_large5":
+        lm = model.language_model
+        for layer in lm.model.layers:
+            if isinstance(layer.self_attn, MistralGDPAttention):
+                layer.self_attn.offloaded_prefill = True
+        if mtp_resident:
+            # mlx: async_eval is illegal inside the captured verify graph.
+            lm._omlx_mtp_row_exact_verify = True
+            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
+            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
+            lm._omlx_mtp_greedy_coarse = True
+    if kind == "mistral_large5" and not trellis:
         count, layout = mistral_expert_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         capacities = _mistral_capacities(layout, count, capacity, minimum)
@@ -1450,20 +1503,11 @@ def apply_moe_expert_offload(
                     plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
                 )
         _configure_staging(store, staging_sizes)
-        lm = model.language_model
-        if mtp_resident:
-            lm._omlx_mtp_row_exact_verify = True
-            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
-            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
-            lm._omlx_mtp_greedy_coarse = True
-        for layer in lm.model.layers:
-            if isinstance(layer.self_attn, MistralGDPAttention):
-                layer.self_attn.offloaded_prefill = True
         return len(layout)
 
     layout = {}
     wrapped = 0
-    if trellis_offload.is_trellis(config):
+    if trellis:
         count, layout = oqh_switch_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         modules = dict(model.named_modules())
@@ -1509,6 +1553,7 @@ def apply_moe_expert_offload(
             model, model_dir, resident_fraction
         )
     total_bytes = resident_bytes = 0
+    ernie_release = is_ernie5_5_release_config(config)
     staging_requested = (
         is_qwen4_exp_model_type(kind)
         and not mtp_resident
@@ -1529,15 +1574,21 @@ def apply_moe_expert_offload(
         )
         if layout and checkpoint_path not in layout:
             continue
-        view, reason = _resolve_store_view(glu, store, checkpoint_path)
+        view = None
+        if ernie_release:
+            from .ernie5_5.moe_offload import ErnieReleaseGluView
+
+            view = ErnieReleaseGluView(store, checkpoint_path)
+        view, reason = _resolve_store_view(glu, store, checkpoint_path, view=view)
         if view is None:
             logger.info("moe expert offload: skipping %s (%s)", path, reason)
             continue
-        n_experts = glu.gate_proj["weight"].shape[0]
+        projs = _switch_projs(glu)
+        n_experts = glu[projs[0]]["weight"].shape[0]
         capacity = min(n_experts, max(minimum, round(n_experts * resident_fraction)))
         layer_bytes = sum(
             int(np.prod(lin[f].shape)) * lin[f].dtype.size
-            for p in _PROJS
+            for p in projs
             for lin in (getattr(glu, p),)
             for f in (
                 ["weight", "scales"]
@@ -1546,11 +1597,12 @@ def apply_moe_expert_offload(
         )
         total_bytes += layer_bytes
         resident_bytes += layer_bytes * capacity // n_experts
-        new = OffloadSwitchGLU(glu, capacity, view, minimum)
+        offloaded = OffloadSwitchMLP if projs is _MLP_PROJS else OffloadSwitchGLU
+        new = offloaded(glu, capacity, view, minimum)
         # Keep children the model reads beside the projections (mlx-lm's Muse
         # Spark holds its post-expert norm on the experts module).
         for name, child in glu.children().items():
-            if name not in (*_PROJS, "activation"):
+            if name not in (*projs, "activation"):
                 setattr(new, name, child)
         if staging_requested:
             staging_sizes |= Counter(p.nbytes for _, _, p in new.cache._plans(0))
@@ -1616,9 +1668,9 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "mistral_large5" or trellis_offload.is_trellis(config):
                 inspect = (
-                    mistral_expert_layout
-                    if kind == "mistral_large5"
-                    else oqh_switch_layout
+                    oqh_switch_layout
+                    if trellis_offload.is_trellis(config)
+                    else mistral_expert_layout
                 )
                 store = CheckpointExpertStore(model_dir)
                 count, layout = inspect(config, store)
@@ -1633,6 +1685,12 @@ def estimate_offload_admission_bytes(
                 return full_size - saved
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
+            if is_ernie5_5_release_config(config):
+                from .ernie5_5.moe_offload import estimate_expert_savings
+
+                return full_size - estimate_expert_savings(model_dir, resident_fraction)
+            if kind == "nemotron_h":
+                projs = _MLP_PROJS
             if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
@@ -1728,13 +1786,8 @@ def materialize_offload_state(model) -> int:
     ``apply_moe_expert_offload``; returns the number of layers materialized.
     """
     caches = moe_offload_caches(model)
-    arrays = []
     for cache in caches:
-        arrays.append(cache.map)
-        for triple in cache.resident.values():
-            arrays.extend(a for a in triple if a is not None)
-    if arrays:
-        mx.eval(*arrays)
+        mx.eval(cache.map, cache.resident)
     return len(caches)
 
 

@@ -430,6 +430,42 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
         row = accepted
 
 
+def test_wide_copy_rolls_back_to_the_accepted_prefix():
+    cache_rollback.apply()
+    config = _with_dfly21(_flash_config())
+    config["text_config"].update(sliding_window=512, index_topk=128)
+    model = _model(config)
+    lm = model.language_model
+    lm.configure_mtp(True, 3)
+    rows = lm._omlx_mtp_wide_copy_rows
+    prompt = 700
+    ids = mx.array(_ids(7, n=prompt + rows + 20)[None])
+    for accepted in (0, rows // 2, rows - 1):
+        cache = model.make_cache()
+        lm(ids[:, :prompt], cache=cache, skip_logits=True)
+        cache_rollback.set_undo_armed(True)
+        try:
+            wide = lm(ids[:, prompt : prompt + rows], cache=cache).logits
+            mx.eval(wide)
+        finally:
+            cache_rollback.set_undo_armed(False)
+        assert lm.mtp_partial_rollback(cache, accepted, rows - 1)
+
+        kept = prompt + accepted + 1
+        clean = model.make_cache()
+        lm(ids[:, :prompt], cache=clean, skip_logits=True)
+        serial = [
+            lm(ids[:, i : i + 1], cache=clean).logits for i in range(prompt, kept)
+        ]
+        want = mx.concatenate(serial, axis=1)
+        assert mx.allclose(wide[:, : accepted + 1], want, atol=2e-3).item()
+        for i in range(kept, kept + 20):
+            token = ids[:, i : i + 1]
+            after = lm(token, cache=cache).logits
+            expected = lm(token, cache=clean).logits
+            assert mx.allclose(after, expected, atol=2e-3).item()
+
+
 def _quantized_model(kind, bits, dfly=False, calm=False, dtype=mx.bfloat16):
     config = _hy4_config() if kind == "hy4" else _flash_config()
     if calm:
@@ -533,6 +569,9 @@ def test_exact_block_kernels_match_one_row_calls():
     one_x = [mxfp8(x[:, i : i + 1]) for i in range(7)]
     one_h = [exact.fp32_head(head, h[:, i : i + 1]) for i in range(7)]
     one_d = [head(h[:, i : i + 1]) for i in range(7)]
+    assert mx.array_equal(
+        exact.fp32_head(head, h), mx.concatenate(one_h, axis=1)
+    ).item()
     exact.set_armed(True)
     try:
         with exact.scope(mx.zeros((1, 7), dtype=mx.int32), [None]):
@@ -982,6 +1021,19 @@ def test_text_decode_leaves_no_unread_position_history():
     graph = io.StringIO()
     mx.export_to_dot(graph, cache[0].caches[2].values)
     assert graph.getvalue().count("SliceUpdate") <= 1
+
+
+@pytest.mark.parametrize("config", [_hy4_config, _flash_config])
+def test_short_context_leaves_no_unread_index_history(config):
+    lm = _model(config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    index = cache[0].caches[1]
+    for array in (index.keys, index.values):
+        graph = io.StringIO()
+        mx.export_to_dot(graph, array)
+        assert graph.getvalue().count("SliceUpdate") <= 1
 
 
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
@@ -1660,3 +1712,32 @@ def test_flash_history_restored_without_positions_still_serves_text():
         np.array(lm(mx.array([[int(t)]]), cache=cache).logits)[0, 0] for t in ids[24:]
     ]
     np.testing.assert_allclose(np.stack(steps), expected[24:], atol=2e-4)
+
+
+def test_refine_slots_releases_engram_embedding_before_writer():
+    cfg = _flash_config()
+    text = ModelConfig.from_dict(cfg).text_config
+    layer_idx = text.engram_layer_ids[0] - 1
+    block = language.DecoderLayer(text, layer_idx)
+    mx.eval(block.parameters())
+    assert block.engram_layer.multi_head_embedding.embedding.weight.size > 0
+    seen_sizes = []
+
+    class DummyWriter:
+        def process(self, collector, modules, stats):
+            seen_sizes.append(
+                block.engram_layer.multi_head_embedding.embedding.weight.size
+            )
+
+        def layer_done(self, idx):
+            pass
+
+    oq._refine_slots(
+        block,
+        f"language_model.model.layers.{layer_idx}.",
+        layer_idx,
+        lambda collector: True,
+        DummyWriter(),
+        {"skipped_layers": 0},
+    )
+    assert seen_sizes == [0]

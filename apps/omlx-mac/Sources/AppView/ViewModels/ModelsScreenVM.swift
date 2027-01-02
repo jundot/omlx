@@ -5,7 +5,9 @@ import SwiftUI
 final class ModelsScreenVM {
     private(set) var allModels: [ModelDTO] = []
     var librarySearch = ""
-    var lastError: String?
+    private var actionError: String?
+    private var refreshError: String?
+    var lastError: String? { refreshError ?? actionError }
     /// Library row the user just clicked "trash" on; non-nil drives the
     /// confirmation dialog. Cleared on cancel or after delete completes.
     var pendingRemoveID: String?
@@ -14,9 +16,10 @@ final class ModelsScreenVM {
     /// double-tap deletes against a model the server is still unloading.
     private(set) var deletingID: String?
 
-    /// Files tab of the model card opened from an update badge.
-    var updateTarget: ModelCardTarget?
+    /// Files tab of the model card opened from an update badge or a row's Files action.
+    var cardTarget: ModelCardTarget?
     private(set) var isCheckingUpdates = false
+    private(set) var isReloading = false
     private(set) var updateStatus: String?
     /// Results of the last update check, keyed by lowercased repo id.
     private var updates: [String: HFModelUpdateDTO] = [:]
@@ -38,7 +41,25 @@ final class ModelsScreenVM {
 
     func showUpdate(for id: String) {
         guard let repo = repoByModel[id] else { return }
-        updateTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
+        showFiles(repo: repo)
+    }
+
+    func showFiles(repo: String) {
+        cardTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
+    }
+
+    func reload(client: OMLXClient) async {
+        guard !isReloading else { return }
+        actionError = nil
+        isReloading = true
+        self.client = client
+        defer { isReloading = false }
+        do {
+            _ = try await client.reloadModels()
+            await refresh()
+        } catch {
+            actionError = error.omlxDescription
+        }
     }
 
     func checkForUpdates(client: OMLXClient) async {
@@ -101,30 +122,33 @@ final class ModelsScreenVM {
     }
 
     func load(id: String, client: OMLXClient) {
+        actionError = nil
         Task { [weak self] in
             do {
                 _ = try await client.loadModel(id: id)
                 await self?.refresh()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
 
     func unload(id: String, client: OMLXClient) {
+        actionError = nil
         Task { [weak self] in
             do {
                 _ = try await client.unloadModel(id: id)
                 await self?.refresh()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
 
     func setFavorite(id: String, favorite: Bool, client: OMLXClient) {
+        actionError = nil
         Task { [weak self] in
             do {
                 var patch = ModelSettingsPatch()
@@ -133,7 +157,7 @@ final class ModelsScreenVM {
                 await self?.refresh()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
@@ -141,15 +165,15 @@ final class ModelsScreenVM {
     func remove(id: String, client: OMLXClient) {
         pendingRemoveID = nil
         deletingID = id
+        actionError = nil
         Task { [weak self] in
             defer { Task { @MainActor [weak self] in self?.deletingID = nil } }
             do {
                 _ = try await client.deleteHFModel(modelName: id)
                 await self?.refresh()
-                self?.lastError = nil
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
@@ -158,9 +182,9 @@ final class ModelsScreenVM {
         guard let client else { return }
         do {
             self.allModels = sortModelsByName(try await client.listModels().models)
-            self.lastError = nil
+            self.refreshError = nil
         } catch {
-            self.lastError = error.omlxDescription
+            self.refreshError = error.omlxDescription
         }
     }
 

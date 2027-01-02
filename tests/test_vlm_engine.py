@@ -32,6 +32,7 @@ from transformers import PreTrainedTokenizerFast
 from transformers.processing_utils import ProcessorMixin
 
 from omlx.exceptions import InvalidRequestError
+from omlx.model_settings import ModelSettings
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.gemma4_audio import apply_gemma4_audio_patch
 from omlx.patches.mlx_vlm_glm5_next_compat import (
@@ -4220,3 +4221,48 @@ class TestNativeVideo:
         assert estimate.call_count == 2
         kwargs = engine._preflight_or_raise_with_eviction.call_args.kwargs
         assert kwargs["num_prompt_tokens"] == 1002
+
+
+class TestVLMBatchedEngineA8ModelGuard:
+    @pytest.mark.asyncio
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self, tmp_path):
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "hy_v4_flash"}))
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="hy_v4_flash"),
+            layers=[],
+            named_modules=lambda: [],
+        )
+        processor = SimpleNamespace(
+            tokenizer=SimpleNamespace(encode=lambda text: [1, 2])
+        )
+        core = SimpleNamespace(
+            engine=SimpleNamespace(start=AsyncMock(), scheduler=MagicMock())
+        )
+        engine = vlm_module.VLMBatchedEngine(
+            model_name=str(tmp_path),
+            model_settings=ModelSettings(a8_prefill_enabled=True),
+        )
+        with (
+            patch("mlx_vlm.utils.load", return_value=(model, processor)),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=None,
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.patches.sdpa256_attention.apply_sdpa256_attention_patch"),
+            patch(
+                "omlx.patches.qwen35_fa256_attention.apply_qwen35_fa256_attention_patch"
+            ),
+            patch("omlx.engine_core.AsyncEngineCore", return_value=core),
+            patch("omlx.engine.vlm.VLMModelAdapter", return_value=model),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch("omlx.engine.vlm.specprefill_draft", side_effect=InterruptedError),
+            pytest.raises(InterruptedError),
+        ):
+            await engine.start()
+
+        apply_a8.assert_not_called()

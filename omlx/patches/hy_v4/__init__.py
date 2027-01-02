@@ -8,8 +8,8 @@ import sys
 
 logger = logging.getLogger(__name__)
 
-_MODEL_TYPES = ("hy_v4_vl", "hy_v4_flash")
-_MODEL_ALIASES = tuple(f"mlx_vlm.models.{t}" for t in _MODEL_TYPES)
+MODEL_TYPES = ("hy_v4_vl", "hy_v4_flash")
+_MODEL_ALIASES = tuple(f"mlx_vlm.models.{t}" for t in MODEL_TYPES)
 _PARSER_ALIASES = ("mlx_vlm.tools.parsers.hy_v4", "mlx_lm.tool_parsers.hy_v4")
 
 _PROCESSOR_INSTALLED = False
@@ -37,9 +37,9 @@ def _register_processor() -> None:
 
     from .processor import HyV4Processor
 
-    install_auto_processor_patch(list(_MODEL_TYPES), HyV4Processor)
+    install_auto_processor_patch(list(MODEL_TYPES), HyV4Processor)
     # Without an entry apply_chat_template drops the image parts of messages.
-    for model_type in _MODEL_TYPES:
+    for model_type in MODEL_TYPES:
         MODEL_CONFIG.setdefault(model_type, MessageFormat.LIST_WITH_IMAGE_FIRST)
     _PROCESSOR_INSTALLED = True
 
