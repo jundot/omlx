@@ -17,12 +17,22 @@ from omlx.model_settings import (
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
+    glimmer_int8_attention_on,
     lora_adapter_conflict,
     merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
 )
+
+
+def test_glimmer_attention_follows_a8_on_the_local_bf16_path():
+    assert not glimmer_int8_attention_on(ModelSettings())
+    saved = ModelSettings(a8_prefill_enabled=True).to_dict()
+    assert glimmer_int8_attention_on(saved)
+    assert not glimmer_int8_attention_on(dict(saved, activation_fp16_enabled=True))
+    assert not glimmer_int8_attention_on(dict(saved, turboquant_kv_enabled=True))
+    assert not glimmer_int8_attention_on(dict(saved, prefill_helper_node_id="helper"))
 
 
 class TestModelSettings:

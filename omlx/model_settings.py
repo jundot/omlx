@@ -294,6 +294,16 @@ def specprefill_draft(settings: Any) -> str | None:
     return _setting(settings, "specprefill_draft_model") or None
 
 
+def glimmer_int8_attention_on(settings: object) -> bool:
+    """A8 prefill reaches Glimmer attention only on the local BF16 path."""
+    return (
+        a8_prefill_on(settings)
+        and not _setting(settings, "activation_fp16_enabled")
+        and not _setting(settings, "turboquant_kv_enabled")
+        and not _setting(settings, "prefill_helper_node_id")
+    )
+
+
 def a8_prefill_on(settings: Any) -> bool:
     """A8 prefill only when it was saved on: it changes numerics."""
     return bool(_setting(settings, "a8_prefill_enabled"))
@@ -477,7 +487,8 @@ class ModelSettings:
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
             on the A16 path), shared expert and dense projections except the
             sparse-attention indexer. Muse Glimmer covers its affine GS64
-            dense attention and MLP projections; the LM head stays on A16.
+            dense attention and MLP projections; the LM head stays on A16. Its
+            global attention also runs in INT8 after 32,768 prompt tokens.
             Mistral Large 5 covers its affine GS64 dense projections (except
             the router gate, decay/beta and sparse-attention indexer) and the
             routed-expert up projection (MXFP4 or affine GS64); the down
