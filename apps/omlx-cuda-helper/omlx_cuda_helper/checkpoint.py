@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_FLOAT_BYTES = {"BF16": 2, "F16": 2, "F32": 4}
 READ_BYTES = 8 << 20
 READ_THREADS = 4
 UPLOAD_BUFFERS = 2
@@ -162,6 +163,35 @@ def quantization(config: dict[str, Any], module: str) -> dict[str, Any] | None:
     if isinstance(override, dict):
         return override
     return {k: v for k, v in quant.items() if not isinstance(v, dict)}
+
+
+def unpacked_plan(
+    model_dir: str | Path, resident: Callable[[str], bool], packed: tuple[str, ...]
+) -> tuple[int, list[int]]:
+    """``memory_plan`` of a stage that unpacks its quantized linears at load,
+    except the tensors with a part of ``packed`` in their name."""
+    found, config = tensors(model_dir), load_config(model_dir)
+
+    def unpacked_bytes(name: str) -> int | None:
+        stem, _, leaf = name.rpartition(".")
+        scales = found.get(f"{stem}.scales")
+        if scales is None or any(mark in name for mark in packed):
+            return None
+        if leaf != "weight":
+            return 0
+        bits = (quantization(config, stem) or {}).get("bits", 4)
+        weights = found[name].nbytes * 8 // bits
+        return weights * _FLOAT_BYTES.get(scales.dtype, 4)
+
+    def loaded(name: str) -> bool:
+        return resident(name) and unpacked_bytes(name) != 0
+
+    shared, per_layer = memory_plan(model_dir, loaded)
+    for name in found:
+        size = unpacked_bytes(name) if resident(name) else None
+        if size:
+            per_layer[layer_of(name)] += size - found[name].nbytes
+    return shared, per_layer
 
 
 def packable(quant: dict[str, Any] | None) -> bool:
