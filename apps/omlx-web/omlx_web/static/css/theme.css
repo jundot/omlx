@@ -1,6 +1,4 @@
 /*
- * Web UI color tokens. The palette and the light semantic values live here;
- * dashboard.css supplies the dark values of the neutral utility channels.
  * Palette entries are "R G B" channels so `rgb(var(--palette-x) / <alpha>)`
  * and Tailwind's opacity modifiers keep working. The semantic tokens below
  * name roles and refer to the palette; stylesheets and templates refer to
@@ -21,7 +19,6 @@
     --palette-neutral-900: 23 23 23;
     --palette-neutral-950: 10 10 10;
 
-    /* Neutral utility channels; the dark values are in dashboard.css. */
     --text-scale-300: var(--palette-neutral-300);
     --text-scale-400: var(--palette-neutral-450);
     --text-scale-500: var(--palette-neutral-450);
@@ -262,20 +259,25 @@
     --bg-primary: rgb(var(--palette-white));
     --bg-secondary: rgb(var(--palette-neutral-50));
     --bg-tertiary: rgb(var(--palette-neutral-100));
-    --text-primary: rgb(var(--palette-slate-900));
-    --text-secondary: rgb(var(--palette-slate-600));
-    --text-tertiary: rgb(var(--palette-slate-500));
-    --text-muted: rgb(var(--palette-slate-400));
-    --border-faint: rgb(var(--palette-slate-200));
-    --border-normal: rgb(var(--palette-slate-300));
+    --text-primary: rgb(var(--palette-neutral-900));
+    --text-secondary: rgb(var(--palette-neutral-600));
+    --text-tertiary: rgb(var(--palette-neutral-450));
+    --text-muted: rgb(var(--palette-neutral-400));
+    --border-faint: rgb(var(--palette-neutral-200));
+    --border-normal: rgb(var(--palette-neutral-300));
     --code-bg: rgb(var(--palette-neutral-100));
     --link-color: rgb(var(--palette-blue-600));
     --btn-primary: rgb(var(--palette-neutral-900));
     --btn-primary-hover: rgb(var(--palette-neutral-800));
     --btn-primary-text: rgb(var(--palette-white));
-    --text-danger: rgb(var(--palette-red-500));
+    --text-danger: rgb(var(--palette-red-700));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.1);
     --overlay: rgb(var(--palette-black) / 0.5);
+    --hover-fill: rgb(var(--palette-black) / 0.06);
+    --shadow-raised: 0 1px 2px rgb(var(--palette-black) / 0.05);
+    --shadow-menu: 0 8px 24px rgb(var(--palette-black) / 0.12);
+    --shadow-dialog: 0 24px 48px rgb(var(--palette-black) / 0.24);
+    --motion: 150ms cubic-bezier(0.4, 0, 0.2, 1);
     --timeline-accent: rgb(var(--palette-blue-500));
     --focus-ring-color: rgb(var(--palette-neutral-900));
     --switch-on: rgb(var(--palette-black));
@@ -319,6 +321,10 @@
     --text-danger: rgb(var(--palette-red-400));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.2);
     --overlay: rgb(var(--palette-black) / 0.6);
+    --hover-fill: rgb(var(--palette-white) / 0.08);
+    --shadow-raised: 0 1px 2px rgb(var(--palette-black) / 0.3);
+    --shadow-menu: 0 8px 24px rgb(var(--palette-black) / 0.5);
+    --shadow-dialog: 0 24px 48px rgb(var(--palette-black) / 0.6);
     --timeline-accent: rgb(var(--palette-blue-400));
     --focus-ring-color: rgb(var(--palette-night-50));
     --switch-on: rgb(var(--palette-zinc-400));
@@ -338,6 +344,20 @@
     --info-soft: rgb(var(--palette-blue-500) / 0.15);
     --info-line: rgb(var(--palette-blue-500) / 0.3);
     --info-text: rgb(var(--palette-blue-300));
+    --text-scale-300: var(--palette-zinc-450);
+    --text-scale-400: var(--palette-zinc-450);
+    --text-scale-500: var(--palette-zinc-450);
+    --text-scale-600: var(--palette-zinc-400);
+    --text-scale-700: var(--palette-zinc-400);
+    --text-scale-800: var(--palette-night-50);
+    --text-scale-900: var(--palette-night-50);
+    --surface-scale-white: var(--palette-night-850);
+    --surface-scale-50: var(--palette-night-800);
+    --surface-scale-100: var(--palette-night-700);
+    --surface-scale-200: var(--palette-night-700);
+    --border-scale-100: var(--palette-zinc-700);
+    --border-scale-200: var(--palette-zinc-700);
+    --border-scale-300: var(--palette-zinc-600);
     color-scheme: dark;
 }
 

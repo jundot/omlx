@@ -908,13 +908,13 @@ dspark_fp32_topk_indices(
   }
 }
 
-template <typename T, int BM, int BN, int BK, int WM, int WN>
+template <typename T, typename Out, int BM, int BN, int BK, int WM, int WN>
 [[kernel, max_total_threads_per_threadgroup(WM* WN * 32)]] void
 dsa_indexer_score(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
     const device T* W [[buffer(2)]],
-    device T* O [[buffer(3)]],
+    device Out* O [[buffer(3)]],
     const constant GEMMParams* params [[buffer(4)]],
     const constant int& H [[buffer(5)]],
     const constant int& unused_causal_prefix_topk [[buffer(6)]],
@@ -972,13 +972,13 @@ dsa_indexer_score(
       if (skip_causal_future_store) {
         return;
       }
-      device T* Dst = O + size_t(tid.z) * M * N + size_t(c_row) * params->ldd +
+      device Out* Dst = O + size_t(tid.z) * M * N + size_t(c_row) * params->ldd +
           c_col;
       for (int e = thread_idx; e < BM * BN; e += THREADS) {
         const int row = e / BN;
         const int col = e - row * BN;
         if (c_row + row < M && c_col + col < N) {
-          Dst[size_t(row) * params->ldd + col] = static_cast<T>(-INFINITY);
+          Dst[size_t(row) * params->ldd + col] = static_cast<Out>(-INFINITY);
         }
       }
       return;
@@ -1058,8 +1058,8 @@ dsa_indexer_score(
     }
   }
 
-  const T pooled_sentinel = dsa_finfo_min<T>();
-  device T* Dst = O + size_t(mma_op.sm) * params->ldd + mma_op.sn;
+  const Out pooled_sentinel = static_cast<Out>(dsa_finfo_min<T>());
+  device Out* Dst = O + size_t(mma_op.sm) * params->ldd + mma_op.sn;
   short ai = 0;
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < decltype(mma_op.Ctile)::kTileRows; ++i) {
@@ -1086,9 +1086,9 @@ dsa_indexer_score(
         // mask_ratio == 0 disables the mode (pmask == None callers).
         const bool pooled_masked = mask_ratio > 0 &&
             col >= (mask_q_offset + row + 1) / mask_ratio;
-        const T value = future ? static_cast<T>(-INFINITY)
-            : pooled_masked  ? pooled_sentinel
-                             : static_cast<T>(accum[ai]);
+        const Out value = future ? static_cast<Out>(-INFINITY)
+            : pooled_masked    ? pooled_sentinel
+                               : static_cast<Out>(accum[ai]);
         if (row < M && col < N) {
           Dst[out_base + e] = value;
         }
