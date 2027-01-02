@@ -16,7 +16,7 @@ import pytest
 from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
-from mlx_lm.models.cache import KVCache
+from mlx_lm.models.cache import ArraysCache, KVCache
 from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -477,7 +477,7 @@ def test_decode_logits_match_fp32_quantized_head(
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((4, 8, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
+    h = mx.random.normal((4, 16, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
     shapes = ((1, 1), (1, 2), (2, 1), (1, 4), (4, 1), (2, 4), (2, 5), (4, 3))
     expected = [lm.lm_head(h[:b, :t].astype(mx.float32)) for b, t in shapes]
     mx.eval(expected)
@@ -499,11 +499,11 @@ def test_decode_logits_match_fp32_quantized_head(
     assert fallback_rows == [12]
     h = h[:1]
     serial = mx.concatenate(
-        [lm._project_logits(h[:, i : i + 1]) for i in range(8)], axis=1
+        [lm._project_logits(h[:, i : i + 1]) for i in range(16)], axis=1
     )
     set_verify_qmm_armed(True, row_exact=True)
     try:
-        for n in range(2, 9):
+        for n in range(2, 17):
             actual = lm._project_logits(h[:, :n])
             assert mx.array_equal(
                 actual.view(mx.uint8), serial[:, :n].view(mx.uint8)
@@ -2249,6 +2249,36 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(
     ref_next = lm(next_tok, cache=ref_cache).logits
 
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
+
+
+@needs_metal
+def test_row_exact_wide_verify_rollback_keeps_the_decode_state() -> None:
+    cfg = _tiny_config()
+    cfg.text_config = dataclasses.replace(cfg.text_config, linear_key_head_dim=128)
+    lm = Model(cfg).language_model
+    attn = lm.model.layers[0].self_attn
+    rows, accepted = 12, 4
+    x = mx.random.normal((1, rows, attn.hidden_size), key=mx.random.key(5))
+    state = mx.random.normal((1, 2, 16, 128), key=mx.random.key(6)) * 0.05
+
+    def cache_at_start() -> ArraysCache:
+        cache = ArraysCache(size=2)
+        cache[0] = mx.zeros((1, attn.conv_kernel_size - 1, attn.conv_dim))
+        cache[1] = state
+        return cache
+
+    spec, sink = cache_at_start(), []
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        attn(x, cache=spec, gdn_sink=sink)
+    finally:
+        set_verify_qmm_armed(False)
+    lm.rollback_speculative_cache([spec], sink, accepted, rows)
+
+    ref = cache_at_start()
+    for i in range(accepted + 1):
+        attn(x[:, i : i + 1], cache=ref)
+    assert mx.array_equal(spec[1].view(mx.uint32), ref[1].view(mx.uint32)).item()
 
 
 def test_context_copies_widen_in_steps() -> None:

@@ -519,14 +519,16 @@ def gdp_recurrence(
     state: mx.array | None = None,
     mask: mx.array | None = None,
     return_all_states: bool = False,
+    serial: bool = False,
 ) -> tuple[mx.array, mx.array]:
     """Run the Gated DeltaProduct recurrence on the GPU.
 
     For two or more tokens whose threadgroups fit in one resident wave, a
     token-step kernel solves each token's Householder substeps together (one
     cross-lane reduction per token); otherwise the 8-lane-per-row
-    register-resident kernel runs. Row-exact verification always uses the
-    serial Householder updates of single-token decode.
+    register-resident kernel runs. Row-exact verification, and a ``serial``
+    replay of its rows, always use the serial Householder updates of
+    single-token decode.
     """
     batch, seq_len, n_heads, head_k = q.shape
     h_steps = k.shape[3]
@@ -543,6 +545,7 @@ def gdp_recurrence(
         state_in = state.astype(mx.float32)
     if (
         _use_wy(batch, seq_len, n_heads, head_k, head_v)
+        and not serial
         and not qwen35_verify_qmm.is_row_exact_armed()
     ):
         return _gdp_wy(q, k, v, g, beta, state_in, mask, return_all_states)
@@ -742,7 +745,18 @@ class MistralGDPAttention(nn.Module):
             new_state = state_out
             if gdn_sink is not None:
                 gdn_sink.append(
-                    (q, k, v, g, beta, state, conv_input, self.conv_kernel_size, mask)
+                    (
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        state,
+                        conv_input,
+                        self.conv_kernel_size,
+                        mask,
+                        qwen35_verify_qmm.is_row_exact_armed(),
+                    )
                 )
         if cache is not None:
             cache[1] = new_state
