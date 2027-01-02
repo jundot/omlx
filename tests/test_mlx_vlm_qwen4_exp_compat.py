@@ -3230,6 +3230,40 @@ def test_disk_backed_ple_small_gathers_copy_the_same_rows(tmp_path, bits, dtype)
     embedding.close()
 
 
+def test_disk_ple_spans_follow_shard_and_family_across_files(tmp_path):
+    mx.random.seed(107)
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    files = [{}, {}, {}]
+    reference = []
+    for shard in range(4):
+        dense = mx.random.normal((10, 320)).astype(mx.bfloat16)
+        packed = mx.quantize(dense, group_size=64, bits=6)
+        reference.append(
+            mx.dequantize(*packed, group_size=64, bits=6).astype(mx.bfloat16)
+        )
+        for j, kind in enumerate(("weight", "scales", "biases")):
+            files[(shard + j) % 3][f"{prefix}.shards.{shard}.{kind}"] = packed[j]
+    index = {}
+    for number, tensors in enumerate(files):
+        name = f"part-{number}.safetensors"
+        mx.save_safetensors(str(tmp_path / name), tensors)
+        index.update(dict.fromkeys(tensors, name))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": index}), encoding="utf-8"
+    )
+    table = mx.concatenate(reference)
+    embedding = qwen4_language.DiskBackedShardedEmbedding(
+        tmp_path, prefix, (10,) * 4, 320
+    )
+    try:
+        ids = np.array([39, 0, 9, 10, 12, 30, 9, 21], dtype=np.int64)
+        got = embedding.gather_host(ids, (2, 4))
+        expected = mx.take(table, mx.array(ids), axis=0).reshape(2, 4, 320)
+        assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
+    finally:
+        embedding.close()
+
+
 def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
     embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=5)
     indices = np.array([[3, 17, 5], [22, 3, 9]], dtype=np.int64)

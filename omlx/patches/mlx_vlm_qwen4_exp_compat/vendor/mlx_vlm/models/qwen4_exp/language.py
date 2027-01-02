@@ -5192,35 +5192,22 @@ class DiskBackedShardedEmbedding(nn.Module):
         return shard, local, touched, specs, families, dtypes, bits, group_size, mode
 
     def _row_table(self, family: int):
-        """Per shard: reader, absolute byte offset of row 0, and row width, for one tensor family."""
         tables = self.__dict__.setdefault("_row_tables", {})
-        table = tables.get(family)
-        if table is None:
-            readers, reader_ids, bases, widths = [], [], [], []
-            for shard_index in range(len(self.shard_sizes)):
-                key = self._shard_specs[shard_index][family]
+        if family not in tables:
+            sources = {}
+            for index, spec in self._shard_specs.items():
+                key = spec[family]
+                if key is None:
+                    continue
                 reader = self._tensor_readers[key]
-                if reader not in readers:
-                    readers.append(reader)
                 entry = reader._header[key]
                 start, end = entry["data_offsets"]
-                reader_ids.append(readers.index(reader))
-                bases.append(reader._data_start + start)
-                widths.append((end - start) // entry["shape"][0])
-            table = (
-                readers,
-                np.asarray(reader_ids, dtype=np.int64),
-                np.asarray(bases, dtype=np.int64),
-                np.asarray(widths, dtype=np.int64),
-            )
-            tables[family] = table
-        return table
+                width = (end - start) // entry["shape"][0]
+                sources[index] = (reader, reader._data_start + start, width)
+            tables[family] = sources
+        return tables[family]
 
     def _assemble_small(self, host: np.ndarray, plan) -> dict[int, np.ndarray] | None:
-        """``_assemble`` for a few rows: one byte gather per tensor family and
-        file instead of one call per row. Every page the rows touch is advised
-        before the copy, as ``_assemble`` advises a decode token's rows, so
-        evicted pages are read together rather than faulted one by one."""
         shard, local, _, _, families, dtypes, _, _, _ = plan
         np_types = {
             "BF16": "<u2",
@@ -5230,49 +5217,46 @@ class DiskBackedShardedEmbedding(nn.Module):
             "U8": "u1",
             "F8_E4M3": "u1",
         }
-        reads = []
+        shards, rows = shard.tolist(), local.tolist()
+        reads = {}
+        buffers = {}
         for family in families:
-            readers, reader_ids, bases, widths = self._row_table(family)
-            row_widths = widths[shard]
-            width = int(row_widths[0])
+            sources = self._row_table(family)
+            width = sources[shards[0]][2]
             np_type = np_types.get(dtypes[family])
-            if np_type is None or (row_widths != width).any() or width % np.dtype(np_type).itemsize:
+            if np_type is None or width % np.dtype(np_type).itemsize:
                 return None
-            offsets = bases[shard] + local * width
-            row_readers = reader_ids[shard]
-            for reader_id in np.unique(row_readers):
-                mask = row_readers == reader_id
-                reads.append((family, readers[int(reader_id)], mask, offsets[mask], width))
-        for _, reader, _, row_offsets, width in reads:
+            buf = bytearray(host.size * width)
+            buffers[family] = np.frombuffer(buf, dtype=np_type).reshape(host.size, -1)
+            for pos, (index, row) in enumerate(zip(shards, rows)):
+                reader, base, nbytes = sources[index]
+                if nbytes != width:
+                    return None
+                offset = base + row * width
+                if reader not in reads:
+                    reads[reader] = (set(), [])
+                pages, spans = reads[reader]
+                pages.add(offset // _PLE_PAGE_SIZE)
+                pages.add((offset + width - 1) // _PLE_PAGE_SIZE)
+                spans.append((offset, width, buf, pos * width))
+
+        # Advise every file before the first potentially blocking page fault.
+        for reader, (pages, _) in reads.items():
             with reader._resource_lock:
                 if reader._mapping is None:
                     raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-                pages = np.unique(
-                    np.concatenate(
-                        (
-                            row_offsets // _PLE_PAGE_SIZE,
-                            (row_offsets + width - 1) // _PLE_PAGE_SIZE,
-                        )
-                    )
-                )
-                for page in pages.tolist():
+                for page in sorted(pages):
                     reader._mapping.madvise(
                         mmap.MADV_WILLNEED, page * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
                     )
-        buffers: dict[int, np.ndarray] = {}
-        for family, reader, mask, row_offsets, width in reads:
-            out = buffers.setdefault(family, np.empty((host.size, width), dtype=np.uint8))
+        for reader, (_, spans) in reads.items():
             with reader._resource_lock:
-                if reader._mapping is None:
+                mapped = reader._mapping
+                if mapped is None:
                     raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-                mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
-                try:
-                    out[mask] = mapped[
-                        row_offsets[:, None] + np.arange(width, dtype=np.int64)
-                    ]
-                finally:
-                    del mapped
-        return {family: out.view(np_types[dtypes[family]]) for family, out in buffers.items()}
+                for offset, width, buf, dst in spans:
+                    buf[dst : dst + width] = mapped[offset : offset + width]
+        return buffers
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
