@@ -66,10 +66,7 @@ def transformers_engine_problem(
     config = json.loads((path / "config.json").read_text())
     quantization = config.get("quantization_config") or config.get("quantization")
     if quantization and "quant_method" not in quantization:
-        return (
-            "The Transformers engine loads Hugging Face weights, and this "
-            "checkpoint is quantized for MLX"
-        )
+        return "Not available for models quantized for MLX"
     for model_type in _config_model_types(config) & _REFUSED_MODEL_TYPES.keys():
         return f"{model_type}: {_REFUSED_MODEL_TYPES[model_type]}"
     if not enabled:

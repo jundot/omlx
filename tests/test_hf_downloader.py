@@ -26,6 +26,7 @@ from huggingface_hub import file_download as hub_file_download
 from huggingface_hub._local_folder import write_download_metadata
 from huggingface_hub.utils import HfHubHTTPError
 
+import omlx.server  # noqa: F401
 from omlx._hf_download_worker import _download_without_xet
 from omlx.admin import hf_downloader as hf_downloader_mod
 from omlx.admin import routes as admin_routes

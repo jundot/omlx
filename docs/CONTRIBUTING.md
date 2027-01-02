@@ -10,7 +10,7 @@ Thank you for contributing! Bug fixes, performance improvements, model support, 
 
 ## Getting Started
 
-oMLX requires Apple Silicon, macOS 15.0+, and Python 3.11–3.13. Fork the repository and create a branch from current `main`:
+oMLX requires Apple Silicon, macOS 15.0+, and Python 3.11–3.14. Fork the repository and create a branch from current `main`:
 
 ```bash
 git clone https://github.com/<your-username>/omlx.git
