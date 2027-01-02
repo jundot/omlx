@@ -250,6 +250,7 @@ from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
     EnginePool,
     build_claude_tier_aliases,
+    client_disconnect_waiter,
 )
 from .exceptions import (
     DecodeMemoryExceededError,
@@ -1574,7 +1575,17 @@ class ClientDisconnectTrackingMiddleware:
                 )
                 signal.disconnect()
 
-        await self.app(scope, tracked_receive, tracked_send)
+        async def wait_for_disconnect():
+            while (await tracked_receive())["type"] != "http.disconnect":
+                pass
+
+        token = client_disconnect_waiter.set(
+            (asyncio.current_task(), wait_for_disconnect)
+        )
+        try:
+            await self.app(scope, tracked_receive, tracked_send)
+        finally:
+            client_disconnect_waiter.reset(token)
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``

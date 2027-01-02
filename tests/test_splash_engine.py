@@ -3393,6 +3393,7 @@ class TestSplashBenchmark:
         pool = MagicMock()
         pool.get_loaded_model_ids.return_value = []
         pool.get_engine = AsyncMock(return_value=_bench_engine(2000))
+        pool.hold_requests = AsyncMock()
         pool._unload_engine = AsyncMock()
         pool.get_entry.return_value = SimpleNamespace(
             model_type="qwen3_5", model_settings=None, model_path=Path("/tmp/model")

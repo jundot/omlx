@@ -153,6 +153,14 @@
                                     </label>
                                     <label class="inline-flex items-start gap-2 cursor-pointer">
                                         <input type="checkbox"
+                                               x-model="benchHoldRequests"
+                                               :disabled="benchExternalEnabled"
+                                               class="mt-0.5 w-4 h-4 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900 disabled:opacity-50">
+                                        <span><span class="flex items-center gap-1"><span class="block text-sm font-medium text-neutral-900">{{ t('bench.config.hold_requests') }}</span>{{ ui.hint(t('bench.config.hold_requests_hint')) }}</span>
+                                        </span>
+                                    </label>
+                                    <label class="inline-flex items-start gap-2 cursor-pointer">
+                                        <input type="checkbox"
                                                x-model="benchAlignPromptToAne"
                                                class="mt-0.5 w-4 h-4 shrink-0 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900 disabled:opacity-50">
                                         <span><span class="flex items-center gap-1"><span class="block text-sm font-medium text-neutral-900">{{ t('bench.config.ane_aligned_prompt') }}</span>{{ ui.hint(t('bench.config.ane_aligned_prompt_hint')) }}</span>
@@ -576,7 +584,7 @@
                             </div>
                             <h4 id="bench-confirm-title" class="text-lg font-semibold tracking-tight text-neutral-900">{{ t('bench.confirm.title') }}</h4>
                             <p id="bench-confirm-body" class="text-sm text-neutral-600 mt-2"
-                               x-text="benchConfirm ? window.t('bench.confirm.body.' + benchConfirm) : ''"></p>
+                               x-text="benchConfirm ? window.t('bench.confirm.body.' + (benchConfirm === 'throughput' && benchHoldRequests ? 'throughput_hold' : benchConfirm)) : ''"></p>
                             <div class="flex justify-center gap-3 mt-6">
                                 <button type="button" @click="benchConfirm = null" autofocus
                                         class="btn">

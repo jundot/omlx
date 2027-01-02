@@ -9763,6 +9763,21 @@ async def add_to_accuracy_queue(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
             )
+        throughput = get_active_throughput_run()
+        if throughput is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A throughput benchmark is already running "
+                    f"(bench_id={throughput.bench_id}, "
+                    f"model_id={throughput.request.model_id})."
+                ),
+            )
+        if get_throughput_queue():
+            raise HTTPException(
+                status_code=409,
+                detail="Throughput benchmarks are waiting in the queue.",
+            )
 
     add_to_queue(bench_request)
 
@@ -10313,6 +10328,7 @@ async def get_active_benchmark(is_admin: bool = Depends(require_admin)):
         "model_id": run.request.model_id,
         "context_profile": run.request.context_profile.value,
         "force_lm_engine": run.request.force_lm_engine,
+        "hold_other_requests": run.request.hold_other_requests,
         # Reconnecting tabs need this to restore the disabled-dropdown UI
         # state. Never expose base_url/api_key here — model_id already
         # carries the external model name.
@@ -10390,6 +10406,17 @@ async def start_benchmark(
             raise HTTPException(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
+            )
+        from .accuracy_benchmark import get_queue_status
+
+        accuracy_status = get_queue_status()
+        if accuracy_status["running"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"An accuracy benchmark is already running "
+                    f"(model_id={accuracy_status['current_model']})."
+                ),
             )
 
     if queue_busy() or get_active_run() is not None:

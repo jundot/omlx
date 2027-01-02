@@ -11899,20 +11899,24 @@ class Scheduler:
             return
         end = len(tokens)
         layers: list[tuple[Any, dict[str, Any] | None]] = []
-        arrays: list[mx.array] = []
+        nbytes = 0
         for cache, state in zip(live, stored_end):
             leaves = list(_iter_leaf_caches([cache]))
-            if all(type(c) in _STEP_GROWN_KV_CACHE_TYPES for c in leaves):
+            if all(
+                type(c) in _STEP_GROWN_KV_CACHE_TYPES
+                or getattr(c, "_omlx_trims_exactly", False)
+                for c in leaves
+            ):
                 if any(c.keys is None or c.offset < end for c in leaves):
                     return
                 layers.append((cache, None))
-                arrays.extend(a for c in leaves for a in (c.keys, c.values))
+                nbytes += sum(c.nbytes for c in leaves)
             elif state.get("class_name") in (
                 "ArraysCache",
                 "SizedArraysCache",
             ) and all(isinstance(a, mx.array) for a in state.get("state") or [None]):
                 layers.append((None, state))
-                arrays.extend(state["state"])
+                nbytes += sum(a.nbytes for a in state["state"])
             else:
                 return
         self._kept_turn_cache = _KeptTurnCache(
@@ -11920,7 +11924,7 @@ class Scheduler:
             tokens=list(tokens),
             keys=_cache_keys(request),
             layers=layers,
-            nbytes=sum(a.nbytes for a in arrays),
+            nbytes=nbytes,
             expires_at=time.monotonic() + _KEPT_TURN_CACHE_S,
         )
 

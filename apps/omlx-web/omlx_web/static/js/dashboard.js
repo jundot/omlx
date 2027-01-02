@@ -713,6 +713,7 @@
             benchPromptLengths: { 1024: true, 4096: true, 8192: false, 16384: false, 32768: false, 65536: false, 131072: false, 200000: false },
             benchBatchSizes: { 2: true, 4: true, 8: false },
             benchForceLmEngine: false,
+            benchHoldRequests: true,
             benchAdvancedOptionsOpen: false,
             benchExternalEnabled: false,
             // Shared external endpoint settings (persisted in localStorage,
@@ -5792,6 +5793,7 @@
                     generation_length: 128,
                     batch_sizes: batchSizes,
                     force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
+                    hold_other_requests: this.benchExternalEnabled ? false : this.benchHoldRequests,
                     external: this.benchExternalEnabled ? this.externalRequestBody() : null,
                 });
 
@@ -6493,6 +6495,7 @@
                             model_id: data.model_id,
                             context_profile: data.context_profile || 'code_python',
                             force_lm_engine: !!data.force_lm_engine,
+                            hold_other_requests: !!data.hold_other_requests,
                             external: !!data.external,
                         };
                         return;
@@ -6534,6 +6537,7 @@
                 } else {
                     this.benchModelId = data.model_id;
                     this.benchForceLmEngine = !!data.force_lm_engine;
+                    this.benchHoldRequests = !!data.hold_other_requests;
                     this.benchExternalEnabled = false;
                 }
             },
