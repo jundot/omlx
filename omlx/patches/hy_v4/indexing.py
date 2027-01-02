@@ -31,14 +31,29 @@ _MIN_KEYS = 64
 # The score kernel computes 64-row tiles; on M3 Ultra MLX's matmul is faster
 # below about 32 rows (verify blocks), except one row on the decode kernel.
 _MIN_ROWS = 32
-# The decode kernel is built for 32 heads and pays off from this many keys.
-_DECODE_HEADS = 32
+_DECODE_HEADS = (16, 32)
 _DECODE_MIN_KEYS = 1024
+_DECODE_16H_SINGLE_MIN_KEYS = 4096
+_DECODE_BATCH_MIN_KEYS = 32768
 
 # Below the kernel's masked value, bf16(-1e30).
 _NAX_MASKED = -1e29
 
 _heads_ok: dict[int, bool] = {}
+_decode_heads_ok: dict[int, bool] = {}
+
+
+def _supports_decode_heads(heads: int, dtype) -> bool:
+    if heads not in _decode_heads_ok:
+        try:
+            q = mx.zeros((1, heads, 1, _DIM), dtype=dtype)
+            k = mx.zeros((1, 1, _DECODE_MIN_KEYS, _DIM), dtype=dtype)
+            w = mx.zeros((1, heads), dtype=dtype)
+            mx.eval(index_fast.dsa_decode_scores(q, k, w))
+            _decode_heads_ok[heads] = True
+        except (RuntimeError, ValueError, TypeError):
+            _decode_heads_ok[heads] = False
+    return _decode_heads_ok[heads]
 
 
 def _supports_heads(heads: int, dtype) -> bool:
@@ -84,11 +99,13 @@ def scores(
         or not _supports_heads(heads, q.dtype)
     ):
         return None
+    min_decode_keys = (
+        _DECODE_16H_SINGLE_MIN_KEYS if heads == 16 and b == 1 else _DECODE_MIN_KEYS
+    )
     decode = (
         length == 1
-        and heads == _DECODE_HEADS
-        and keys.shape[2] >= _DECODE_MIN_KEYS
-        and index_fast.has_symbol("dsa_decode_scores")
+        and keys.shape[2] >= min_decode_keys
+        and decode_rows_ready(heads, keys.shape[2], q.dtype)
     )
     if length < _MIN_ROWS and not decode:
         return None
@@ -144,12 +161,34 @@ def _nax_scores(q, keys, weights, causal):
 def decode_rows_ready(heads: int, keys: int, dtype) -> bool:
     """Whether one-row selections over ``keys`` keys run the decode kernel."""
     return (
-        heads == _DECODE_HEADS
+        heads in _DECODE_HEADS
         and keys >= _DECODE_MIN_KEYS
         and dtype in (mx.bfloat16, mx.float16)
         and available()
         and index_fast.has_symbol("dsa_decode_scores")
+        and _supports_decode_heads(heads, dtype)
     )
+
+
+def decode_batch_scores(
+    q: mx.array, keys: mx.array, weights: mx.array
+) -> mx.array | None:
+    """Unmasked [1, 1, L, T] scores for a short single-sequence block."""
+    b, heads, length, dim = q.shape
+    total = keys.shape[2]
+    if (
+        b != 1
+        or not 2 <= length < _MIN_ROWS
+        or dim != _DIM
+        or total < _DECODE_BATCH_MIN_KEYS
+        or not decode_rows_ready(heads, total, q.dtype)
+    ):
+        return None
+    rows = mx.contiguous(q[0].swapaxes(0, 1)[:, :, None])
+    k = mx.broadcast_to(mx.contiguous(keys.astype(q.dtype)), (length, 1, total, dim))
+    return index_fast.dsa_decode_scores(
+        rows, k, mx.contiguous(weights[0].astype(q.dtype))
+    ).transpose(1, 2, 0, 3)
 
 
 def decode_rows_select(q, keys, weights, totals: list[int], mask, k: int) -> list:
