@@ -117,7 +117,9 @@ from .patches.qwen35_yarn import yarn_factor
 from .prefill_helper.adapters import adapter_for_model as prefill_stage_adapter
 from .prefill_helper.lending import lending_note
 from .prefill_helper.manager import prepare as prepare_prefill_helper
+from .request_pool import RequestPool
 from .scheduler import SchedulerConfig
+from .settings import MaxConcurrentRequestsMode
 from .settings import get_settings as get_global_settings
 from .specprefill.draft import attach_specprefill_draft
 from .speculative.dflash import context_bytes_per_row, load_dflash_drafter
@@ -1726,6 +1728,24 @@ class EnginePool:
 
         async with self._lock:
             _set_concurrency_limits(self._scheduler_config, value)
+            if self._scheduler_config.request_pool is not None:
+                self._scheduler_config.request_pool.limit = value
+            for entry in list(self._entries.values()):
+                self._apply_concurrency_limit(
+                    entry, self._concurrency_limit(entry.model_id)
+                )
+
+    async def apply_max_concurrent_requests_mode(
+        self, mode: MaxConcurrentRequestsMode
+    ) -> None:
+        """Share the request limit between models, or give each model its own."""
+        async with self._lock:
+            config = self._scheduler_config
+            if (config.request_pool is not None) == (mode == "pooled"):
+                return
+            config.request_pool = (
+                RequestPool(config.max_num_seqs) if mode == "pooled" else None
+            )
             for entry in list(self._entries.values()):
                 self._apply_concurrency_limit(
                     entry, self._concurrency_limit(entry.model_id)
@@ -1749,8 +1769,15 @@ class EnginePool:
             limit = settings.max_concurrent_requests
         return limit or self._scheduler_config.max_num_seqs
 
-    @staticmethod
-    def _apply_concurrency_limit(entry: EngineEntry, value: int) -> None:
+    def _request_pool_for(self, model_id: str) -> RequestPool | None:
+        if (
+            self._settings_manager is not None
+            and self._settings_manager.get_settings(model_id).skip_request_pool
+        ):
+            return None
+        return self._scheduler_config.request_pool
+
+    def _apply_concurrency_limit(self, entry: EngineEntry, value: int) -> None:
         engine = entry.engine
         if engine is None or getattr(
             engine, "_prefill_memory_guard_managed_externally", False
@@ -1769,6 +1796,9 @@ class EnginePool:
             return
         with suppress(RuntimeError):
             executor.submit(_set_decode_cap, scheduler, value)
+            executor.submit(
+                scheduler.set_request_pool, self._request_pool_for(entry.model_id)
+            )
 
     def discover_models(
         self,
@@ -4723,6 +4753,7 @@ class EnginePool:
             deployment = deployment if effective_type in _CLUSTER_ENGINE_TYPES else None
             scheduler_config = copy.copy(self._scheduler_config)
             _set_concurrency_limits(scheduler_config, self._concurrency_limit(model_id))
+            scheduler_config.request_pool = self._request_pool_for(model_id)
             # Decision models never decode, so speculative decoding settings
             # saved for the same checkpoint do not apply.
             if (

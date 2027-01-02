@@ -111,6 +111,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "active_profile_name",
         "ttl_seconds",
         "max_concurrent_requests",
+        "skip_request_pool",
         "embedding_query_prompt",
         "embedding_document_prompt",
         # Hardware-specific residency choice; never propagate across models.

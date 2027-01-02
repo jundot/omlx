@@ -48,6 +48,9 @@ class _FakePool:
     def recommended_sampling_settings(self, entry):
         return dict(self.recommended_sampling)
 
+    async def apply_model_concurrency_limit(self, model_id):
+        pass
+
     def get_status(self):
         return {
             "models": [

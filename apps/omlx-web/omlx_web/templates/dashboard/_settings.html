@@ -682,6 +682,20 @@
                                            min="1"
                                            class="field w-full sm:w-48 text-right">
                                 </div>
+                                <!-- Request limit per model or for all models together -->
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div class="flex-1 min-w-0">
+                                        <div class="flex items-center gap-1"><label class="text-sm text-neutral-900">{{ t('settings.resource.max_concurrent_requests_mode') }}</label>{{ ui.hint(t('settings.resource.max_concurrent_requests_mode_hint')) }}</div>
+                                    </div>
+                                    <div class="segmented segmented--sm flex-shrink-0">
+                                        <button type="button" @click="globalSettings.scheduler.max_concurrent_requests_mode = 'per_model'"
+                                                :class="globalSettings.scheduler.max_concurrent_requests_mode === 'per_model' ? 'segmented__item--active' : ''"
+                                                class="segmented__item">{{ t('settings.resource.max_concurrent_requests_mode_per_model') }}</button>
+                                        <button type="button" @click="globalSettings.scheduler.max_concurrent_requests_mode = 'pooled'"
+                                                :class="globalSettings.scheduler.max_concurrent_requests_mode === 'pooled' ? 'segmented__item--active' : ''"
+                                                class="segmented__item">{{ t('settings.resource.max_concurrent_requests_mode_pooled') }}</button>
+                                    </div>
+                                </div>
                                 <!-- Embedding Batch Size -->
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div>

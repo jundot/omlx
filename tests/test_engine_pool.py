@@ -2685,6 +2685,7 @@ class TestEnginePoolAsync:
             batch_generator=SimpleNamespace(
                 completion_batch_size=1, prefill_batch_size=prefill_batch_size
             ),
+            set_request_pool=MagicMock(),
         )
         core = SimpleNamespace(scheduler=scheduler, _mlx_executor=executor)
         return SimpleNamespace(_engine=SimpleNamespace(engine=core)), scheduler
@@ -2791,6 +2792,39 @@ class TestEnginePoolAsync:
             settings["model-a"].max_concurrent_requests = None
             await pool.apply_model_concurrency_limit("model-a")
             assert limits() == [4, 4]
+
+    @pytest.mark.asyncio
+    async def test_pooled_mode_reaches_loaded_models_except_exempt_ones(
+        self, pool_with_mock_engines
+    ):
+        pool = pool_with_mock_engines
+        settings = {
+            "model-a": ModelSettings(),
+            "model-b": ModelSettings(skip_request_pool=True),
+        }
+        pool._settings_manager = MagicMock()
+        pool._settings_manager.get_settings.side_effect = settings.__getitem__
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        schedulers = {}
+        for model_id in settings:
+            pool.get_entry(model_id).engine, schedulers[model_id] = (
+                self._engine_with_scheduler(executor)
+            )
+        await pool.apply_max_concurrent_requests(3)
+
+        async def pools():
+            await asyncio.wrap_future(executor.submit(lambda: None))
+            return [s.set_request_pool.call_args.args[0] for s in schedulers.values()]
+
+        await pool.apply_max_concurrent_requests_mode("pooled")
+        shared, exempt = await pools()
+        assert (shared.limit, exempt) == (3, None)
+        await pool.apply_max_concurrent_requests(5)
+        assert shared.limit == 5
+
+        await pool.apply_max_concurrent_requests_mode("per_model")
+        assert await pools() == [None, None]
+        executor.shutdown()
 
     @pytest.mark.asyncio
     async def test_get_engine_returns_cached(self, pool_with_mock_engines):

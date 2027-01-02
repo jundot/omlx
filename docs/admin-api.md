@@ -69,6 +69,8 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 
 `max_concurrent_requests` in a model's settings limits how many requests that model works on at once, and overrides the global limit for it. `null` (the default) uses the global limit. A change applies to a loaded model right away, and requests that are already generating finish normally. Splash models use the Splash setting instead, and a model served by a cluster uses the decode concurrency of its deployment. The Transformers engine and diffusion models do not use this limit.
 
+The global `max_concurrent_requests_mode` decides what the global limit covers. With `per_model` (the default) each model works on up to `max_concurrent_requests` requests. With `pooled` all language models on this Mac share that number, and requests start in the order they arrived. A model with `skip_request_pool` on starts its requests right away and does not use up the shared limit. Embedding, reranker, audio, diffusion, Splash, Transformers engine and cluster models are not part of the pool.
+
 `POST /v1/models/{model_id}/load` and `/unload` do the same as the admin load and unload, and accept the main key or a sub key. They also accept a model alias, but not an exposed profile, which runs on its base model's engine.
 
 In `GET /admin/api/models` and `GET /v1/models/status`, `source_repo_id` is the Hugging Face repo id (`org/repo`) of a model found in the Hub cache or in an `<org>/<repo>` folder under a model directory, and `null` for a flat local folder.

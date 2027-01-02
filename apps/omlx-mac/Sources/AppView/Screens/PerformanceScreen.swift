@@ -89,6 +89,28 @@ private struct SchedulerSection: View {
                 TextInput(text: $vm.maxConcurrentText, mono: true, width: .controlNarrow)
             }
             Row(
+                label: String(localized: "performance.scheduler.max_concurrent_mode",
+                              defaultValue: "Request Limit Mode",
+                              comment: "Row label for the popup that chooses what the request limit covers"),
+                sublabel: String(localized: "performance.scheduler.max_concurrent_mode.sub",
+                                 defaultValue: "Per Model: every model works on up to this many requests. Shared: all models share the limit, and requests run in the order they arrive.",
+                                 comment: "Sublabel for the popup that chooses what the request limit covers")
+            ) {
+                Segmented(
+                    selection: $vm.maxConcurrentMode,
+                    options: [
+                        ("per_model",
+                         String(localized: "performance.scheduler.max_concurrent_mode.per_model",
+                                defaultValue: "Per Model",
+                                comment: "Request limit option: each model has the limit for itself")),
+                        ("pooled",
+                         String(localized: "performance.scheduler.max_concurrent_mode.pooled",
+                                defaultValue: "Shared",
+                                comment: "Request limit option: all models share the limit")),
+                    ]
+                )
+            }
+            Row(
                 label: String(localized: "performance.scheduler.embedding_batch_size",
                               defaultValue: "Embedding Batch Size",
                               comment: "Row label for embedding batch size"),

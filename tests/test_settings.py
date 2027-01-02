@@ -511,6 +511,7 @@ class TestSchedulerSettings:
         result = settings.to_dict()
         assert result == {
             "max_concurrent_requests": 8,
+            "max_concurrent_requests_mode": "per_model",
             "embedding_batch_size": 32,
             "chunked_prefill": False,
             "prefill_priority": "context",
@@ -531,6 +532,12 @@ class TestSchedulerSettings:
         assert priority({"concurrent_priority": "fast"}) == "balanced"
         legacy_off = SchedulerSettings.from_dict({"decode_fairness": False})
         assert legacy_off.decode_fairness is False
+
+    def test_max_concurrent_requests_mode_from_dict(self):
+        for stored, mode in (("pooled", "pooled"), ("x", "per_model")):
+            data = {"max_concurrent_requests_mode": stored}
+            settings = SchedulerSettings.from_dict(data)
+            assert settings.max_concurrent_requests_mode == mode
 
     def test_prefill_priority_from_dict(self):
         """Valid values pass through; anything else falls back to context."""

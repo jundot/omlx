@@ -127,6 +127,7 @@ from .request import (
     SamplingParams,
     TokenLogprob,
 )
+from .request_pool import RequestPool
 from .speculative.processing_sampler import (
     MTPProcessingSampler,
     MTPProcessorContractError,
@@ -2338,6 +2339,8 @@ class SchedulerConfig:
     policy: SchedulingPolicy = SchedulingPolicy.FCFS
     # BatchGenerator settings (passed directly to mlx-lm)
     completion_batch_size: int = 32
+    # Set when all models share one request limit and this model counts toward it.
+    request_pool: RequestPool | None = None
     # Per-forward embedding input chunk size
     embedding_batch_size: int = 32
     prefill_step_size: int = 2048
@@ -2823,6 +2826,8 @@ class Scheduler:
         self.model._omlx_copy_tokenizer = self.tokenizer
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
+        if self.config.request_pool is not None:
+            self.config.request_pool.join(self)
         serial_model_type = _serial_model_type(model)
         self._serialize_requests = serial_model_type is not None
         if self._serialize_requests and self.config.max_num_seqs > 1:
@@ -5823,7 +5828,7 @@ class Scheduler:
         return (
             request.prefill_eviction_retries >= self._MAX_PREFILL_EVICTION_RETRIES
             and not getattr(request, "_prefill_resumed", False)
-            and self._num_admitted_requests() > 0
+            and self.num_admitted_requests() > 0
             and self._releasable_offload_bytes() > 0
             and self.preflight_eviction_request(
                 num_prompt_tokens=request.num_prompt_tokens,
@@ -14186,7 +14191,15 @@ class Scheduler:
         """Get number of running requests."""
         return len(self.running)
 
-    def _num_admitted_requests(self) -> int:
+    def set_request_pool(self, pool: RequestPool | None) -> None:
+        """Change the shared request limit. Runs on the engine's MLX executor."""
+        if self.config.request_pool is not None:
+            self.config.request_pool.leave(self)
+        self.config.request_pool = pool
+        if pool is not None:
+            pool.join(self)
+
+    def num_admitted_requests(self) -> int:
         """Return requests already occupying scheduler capacity."""
         return len(self.running) + len(self.prefilling)
 
@@ -14745,13 +14758,13 @@ class Scheduler:
 
         while (
             self.waiting
-            and self._num_admitted_requests() < self._effective_max_num_seqs()
+            and self.num_admitted_requests() < self._effective_max_num_seqs()
         ):
             # Admission pause: set by ProcessMemoryEnforcer when phys
             # crosses soft_threshold. New prefills wait; in-flight requests
             # continue. First request always passes (no admitted work yet)
             # so admission can recover by completing the current generation.
-            admitted = self._num_admitted_requests()
+            admitted = self.num_admitted_requests()
             if self._admission_paused and admitted:
                 logger.debug(
                     "Admission paused by memory pressure, %d admitted",
@@ -14860,6 +14873,9 @@ class Scheduler:
                 self._should_defer_for_live_prefix(request)
                 or self._should_defer_for_ssd_prefetch(request)
             ) and not self._promote_past_deferred_head(pinned):
+                break
+            pool = self.config.request_pool
+            if pool is not None and not pool.admit(self, self.waiting[0]):
                 break
 
             request = self.waiting.popleft()
@@ -17632,6 +17648,10 @@ class Scheduler:
                 f"Error in batch generation step: {e}\n" f"{traceback.format_exc()}"
             )
             raise
+
+        finally:
+            if self.config.request_pool is not None:
+                self.config.request_pool.settle(self)
 
         # Clear finished tracking for next step
         self.finished_req_ids = set()

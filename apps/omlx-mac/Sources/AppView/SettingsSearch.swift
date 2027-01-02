@@ -98,6 +98,7 @@ enum SettingsSearch {
         add(.network, ["network.section.tls.title"], [("network.row.ca_bundle.label", "SSL certificate trust")])
         add(.performance, ["performance.section.scheduler"], [
             ("performance.scheduler.max_concurrent", "parallel requests batch concurrency"),
+            ("performance.scheduler.max_concurrent_mode", "shared pooled per model concurrency"),
             ("performance.scheduler.embedding_batch_size", "embeddings batch"),
             ("performance.scheduler.chunked_prefill", "prompt processing chunk size"),
             ("performance.scheduler.prefill_priority", "prompt processing speed max context"),
