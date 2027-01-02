@@ -1486,6 +1486,7 @@ class SplashEngine(BaseEngine):
     _prefill_memory_guard_managed_externally = True
     # Splash validates and enforces response_format in its own engine.
     supports_native_response_format = True
+    # And a required or named tool_choice, with its own grammar.
     handles_tool_choice = True
     enforces_strict_tools = True
 
@@ -1853,6 +1854,7 @@ class SplashEngine(BaseEngine):
             "stop",
             "seed",
             "response_format",
+            "tool_choice",
             "ignore_eos",
         ):
             if kwargs.get(key) is not None:
