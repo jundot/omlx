@@ -89,6 +89,7 @@ from omlx.patches.moe_expert_offload import (
 )
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import batched_head
+from omlx.patches.mlx_lm_mtp import prompt_priming
 from omlx.patches.mlx_lm_mtp.draft_scan import (
     DRAFT_SCAN_GROUP,
     draft_scan,
@@ -1233,6 +1234,22 @@ def test_forward_reports_overlapped_read_failure_before_return(
         model.language_model(mx.array([[11]]))
     assert exc.value.errno == errno.EIO
     assert switch.cache.map.tolist() == [7, 6, 5, 4, 3, 2] + [-1] * 10
+
+
+def test_prefill_with_merged_embeddings_folds_the_head_history():
+    """A prompt with an image is prefilled from embeddings and still primes the head."""
+    mx.random.seed(7)
+    model = Model(_tiny_config())
+    lm = model.language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True)
+    model.eval()
+    tokens = mx.arange(12)[None] % lm.config.vocab_size
+    try:
+        lm(tokens, cache=lm.make_cache(), inputs_embeds=lm.model.embed_tokens(tokens))
+        assert prompt_priming.prime_ctx_stats(lm) == 11
+    finally:
+        prompt_priming.drop_ctx(lm)
 
 
 @pytest.mark.parametrize("hidden", [64, 128])

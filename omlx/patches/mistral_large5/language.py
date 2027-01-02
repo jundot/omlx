@@ -745,7 +745,6 @@ class LanguageModel(nn.Module):
             not return_hidden
             and not n_confirmed
             and inputs is not None
-            and inputs_embeds is None
             and self._omlx_mtp_decode_enabled
             and "mtp" in self
         ):

@@ -114,6 +114,7 @@ class _PrimeCtx:
     extra_keys: Optional[tuple[Any, ...]] = None
     extra_key_token_start: Optional[int] = None
     extra_key_ranges: Optional[list[tuple[int, tuple[Any, ...]]]] = None
+    cached_tokens: int = 0
     snapshot_candidate: Any = None
 
 
@@ -129,6 +130,7 @@ class _PrimePlan:
     extra_key_token_start: Optional[int] = None
     extra_key_ranges: Optional[list[tuple[int, tuple[Any, ...]]]] = None
     decode_boundary: int = 0
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -653,8 +655,8 @@ def _prepare_prefix_context(
     exact-hit trim).  A matching sidecar restores the MTP-head KV at
     ``cached_tokens - 1`` plus the pending trunk hidden at the boundary, so
     the uncached suffix can continue folding without replaying the trunk.
-    Missing, stale, VLM-range-keyed, or shape-incompatible snapshots fail
-    closed to the existing unprimed path.
+    Missing, stale, or shape-incompatible snapshots fail closed to the
+    existing unprimed path.
 
     Returns True only when a warm sidecar was restored.  Repeating the call
     for the same request is idempotent and never double-primes a live suffix.
@@ -691,6 +693,7 @@ def _prepare_prefix_context(
         extra_key_ranges=(
             list(extra_key_ranges) if extra_key_ranges is not None else None
         ),
+        cached_tokens=cached_tokens,
     )
     setattr(host, _PLAN_ATTR, plan)
     if cached_tokens <= 0:
@@ -738,6 +741,7 @@ def _prepare_prefix_context(
         extra_keys=extra_keys,
         extra_key_token_start=extra_key_token_start,
         extra_key_ranges=plan.extra_key_ranges,
+        cached_tokens=cached_tokens,
     )
     setattr(host, _CTX_ATTR, ctx)
     try:
@@ -832,8 +836,12 @@ def _capture_boundary_candidate(
     except Exception as exc:
         logger.debug("MTP prefix boundary capture failed closed: %s", exc)
         return
-    if isinstance(previous, _MtpBoundaryCandidate) and previous.boundary_tokens % block:
-        # An off-grid tail, such as the shared system prefix, is lost on replace.
+    if isinstance(previous, _MtpBoundaryCandidate) and (
+        previous.boundary_tokens % block
+        or (boundary % block and boundary >= len(ctx.prompt_tokens) - 1)
+    ):
+        # An off-grid tail, such as the shared system prefix, is lost on
+        # replace, and so is the grid boundary below the prompt's own tail.
         _publish_boundary_candidate(ctx, previous)
     ctx.snapshot_candidate = candidate
 
@@ -870,6 +878,7 @@ def _publish_boundary_candidate(
             extra_keys=ctx.extra_keys,
             extra_key_token_start=ctx.extra_key_token_start,
             extra_key_ranges=ctx.extra_key_ranges,
+            resumed_from=ctx.cached_tokens,
         )
     except Exception as exc:
         logger.debug("MTP prefix sidecar publish failed closed: %s", exc)
@@ -1214,6 +1223,7 @@ def _capture_single(
                 plan.extra_key_token_start if plan is not None else None
             ),
             extra_key_ranges=(plan.extra_key_ranges if plan is not None else None),
+            cached_tokens=plan.cached_tokens if plan is not None else 0,
         )
         if not ctx.mtp_cache:
             return
