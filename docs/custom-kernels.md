@@ -50,15 +50,15 @@ Some kernels are not in this directory. Small JIT kernels (`mx.fast.metal_kernel
 
 ## Muse Glimmer INT8 prefill attention
 
-On a Mac with NAX tensor units, open **Model Settings → Acceleration → INT8 Prefill Attention**. The setting is off by default and takes effect on reload. It is independent of **INT8 Activation Prefill**, which handles linear projections. No checkpoint conversion is needed.
+On a Mac with NAX tensor units, **Model Settings → Acceleration → INT8 Activation Prefill** also runs Muse Glimmer's global attention in INT8 on long prompts. No checkpoint conversion is needed.
 
 For Muse Glimmer with 32 query heads, 2 KV heads and head dimension 128, the first 32,768 tokens use the existing attention path. Later single-request prefill chunks with two or more rows can use INT8 for both attention products over past blocks. Each layer packs a temporary copy from the BF16 cache. The current 64-token block uses BF16 to preserve causality. The kernel compiles at runtime.
 
-For short continuations, the GPU can process 8,192-key windows in parallel and merge them in the same order in FP32. Very short continuations can still cost more than the default attention path.
+Very short continuations can cost more than the default attention path.
 
-When both settings are on, a multi-token continuation after a cached prefix of at least 32,768 tokens keeps using A8 projections if the prefix already meets the A8 minimum. This keeps a short final chunk on the same path as a longer one.
+A multi-token continuation after a cached prefix of at least 32,768 tokens keeps using A8 projections if the prefix already meets the A8 minimum. This keeps a short final chunk on the same path as a longer one.
 
-This changes numerical results and may affect generated text. Switching the setting separates cached prefixes. Sliding-window layers, decode, speculative verification, padded batches and unsupported masks keep their existing paths. The setting is inactive with Float16 Activations, KV compression or a Prefill Accelerator.
+This changes numerical results and may affect generated text. Cached prefixes from before this attention path are not reused. Sliding-window layers, decode, speculative verification, padded batches and unsupported masks keep their existing paths. With Float16 Activations, KV compression or a Prefill Accelerator, attention stays on the existing path and the projections still use INT8 activations.
 
 ## Build
 

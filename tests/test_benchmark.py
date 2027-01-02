@@ -806,19 +806,6 @@ class TestBenchmarkEngineSelection:
         return run, pool
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("active", [False, True])
-    async def test_glimmer_badge_requires_kernel_activation(self, active):
-        settings = SimpleNamespace(glimmer_int8_attention_enabled=True)
-        engine = _FakeBenchEngine()
-        engine.glimmer_int8_active = active
-        entry = SimpleNamespace(config_model_type="muse_glimmer")
-        with patch.object(_FakeBenchEnginePool, "get_entry", return_value=entry):
-            run, _ = await self._run(settings=settings, engine=engine)
-        assert run.status == "completed"
-        flags = [f["key"] for f in run.feature_flags]
-        assert ("glimmer_int8_attention" in flags) == active
-
-    @pytest.mark.asyncio
     async def test_auto_uses_vlm_engine_for_vlm_mtp_with_drafter(self):
         settings = SimpleNamespace(
             vlm_mtp_enabled=True,

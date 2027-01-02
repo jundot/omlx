@@ -381,7 +381,6 @@ _UPLOADED_SETTING_FIELDS = (
     "turboquant_kv_scheme",
     "turboquant_kv_bits",
     "turboquant_skip_last",
-    "glimmer_int8_attention_enabled",
     "a8_prefill_enabled",
     "a8_prefill_min_tokens",
     "activation_fp16_enabled",
@@ -448,7 +447,6 @@ _MAX_UPLOADED_SETTINGS_BYTES = 6144
 
 # Settings that only one model family reads.
 _FAMILY_SETTING_PREFIXES = {
-    "glimmer_": frozenset({"muse_glimmer"}),
     "deepseek_v41_": frozenset({"deepseek_v41"}),
     "qwen4_": QWEN4_EXP_MODEL_TYPES,
 }
@@ -2268,10 +2266,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 run.model_settings_snapshot["prefill_accelerator"] = {
                     key: value for key, value in helper.items() if key != "a8"
                 }
-            if getattr(engine, "glimmer_int8_active", False) is True:
-                run.feature_flags.append(
-                    {"key": "glimmer_int8_attention", "label": "INT8 Prefill Attention"}
-                )
             run.feature_flags.extend(
                 _setting_feature_flags(
                     model_settings,

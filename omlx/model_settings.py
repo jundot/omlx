@@ -292,9 +292,9 @@ def specprefill_draft(settings: Any) -> str | None:
 
 
 def glimmer_int8_attention_on(settings: object) -> bool:
-    """Only the local BF16 path supports INT8 Glimmer attention."""
+    """A8 prefill reaches Glimmer attention only on the local BF16 path."""
     return (
-        _setting(settings, "glimmer_int8_attention_enabled") is True
+        a8_prefill_on(settings)
         and not _setting(settings, "activation_fp16_enabled")
         and not _setting(settings, "turboquant_kv_enabled")
         and not _setting(settings, "prefill_helper_node_id")
@@ -469,8 +469,6 @@ class ModelSettings:
             (zero lets Accelerate choose).
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
-        glimmer_int8_attention_enabled: Opt in to INT8 global attention after
-            32,768 prompt tokens on Muse Glimmer. Changes prefill numerics.
         a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1,
             MiniMax M3, Muse Glimmer and Mistral Large 5 prefill matmuls
             through the INT8-activation (QxA8) tensor kernels.
@@ -486,7 +484,8 @@ class ModelSettings:
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
             on the A16 path), shared expert and dense projections except the
             sparse-attention indexer. Muse Glimmer covers its affine GS64
-            dense attention and MLP projections; the LM head stays on A16.
+            dense attention and MLP projections; the LM head stays on A16. Its
+            global attention also runs in INT8 after 32,768 prompt tokens.
             Mistral Large 5 covers its affine GS64 dense projections (except
             the router gate, decay/beta and sparse-attention indexer) and the
             routed-expert up projection (MXFP4 or affine GS64); the down
@@ -643,8 +642,6 @@ class ModelSettings:
     qwen35_ane_prefill_causal_pipeline: bool = False
     qwen35_ane_prefill_attn_mlp_fraction: Optional[float] = None
     qwen35_ane_prefill_attn_q_gate: bool = False
-
-    glimmer_int8_attention_enabled: bool | None = None
 
     # oQ mixed-bit QxA8 prefill kernels for Qwen3.5/3.6/3.8 and Qwen3.8 Flash-Next.
     #

@@ -91,32 +91,6 @@ async def _update_settings(
     return result
 
 
-@pytest.mark.asyncio
-async def test_glimmer_int8_attention_needs_a_separate_opt_in(monkeypatch):
-    pool, entry = _failed_pool()
-    entry.config_model_type = "muse_glimmer"
-    settings = ModelSettings()
-    request = admin_routes.ModelSettingsRequest(glimmer_int8_attention_enabled=True)
-    monkeypatch.setattr(admin_routes, "is_nax_available", lambda: False)
-    with pytest.raises(HTTPException, match="NAX"):
-        await _update_settings(pool, settings, request)
-    monkeypatch.setattr(admin_routes, "is_nax_available", lambda: True)
-    off = pool._engine_runtime_signature("ling", settings)
-    await _update_settings(pool, settings, request)
-    assert settings.a8_prefill_enabled is None
-    assert settings.glimmer_int8_attention_enabled is True
-    assert pool._engine_runtime_signature("ling", settings) != off
-    await _update_settings(
-        pool,
-        settings,
-        admin_routes.ModelSettingsRequest(glimmer_int8_attention_enabled=False),
-    )
-    assert pool._engine_runtime_signature("ling", settings) == off
-    entry.config_model_type = "qwen3_5"
-    with pytest.raises(HTTPException, match="Glimmer"):
-        await _update_settings(pool, settings, request)
-
-
 def _write_lora_adapter(path):
     """An mlx-format adapter; only its config and safetensors header are read."""
     path.mkdir()

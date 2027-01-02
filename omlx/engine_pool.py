@@ -1430,8 +1430,6 @@ class EnginePool:
                 entry, settings
             )
             add("deepseek_v41_engram_ssd_offload", v41_offload)
-            if entry.config_model_type == "muse_glimmer":
-                add("glimmer_int8_attention_enabled", glimmer_int8_attention_on(data))
             if entry.config_model_type == "hy_v4_flash":
                 add(
                     "hy4_engram_ssd_offload",
@@ -1475,6 +1473,8 @@ class EnginePool:
         add("a8_prefill_enabled", oq_a8_active)
         if oq_a8_active:
             add("a8_prefill_min_tokens", data.get("a8_prefill_min_tokens", 128))
+            if entry is not None and entry.config_model_type == "muse_glimmer":
+                add("glimmer_int8_attention", glimmer_int8_attention_on(data))
 
         ane_active = bool(data.get("qwen35_ane_prefill_enabled", False))
         model_type = entry.config_model_type if entry else None

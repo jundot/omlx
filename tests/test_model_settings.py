@@ -26,12 +26,10 @@ from omlx.model_settings import (
 )
 
 
-def test_glimmer_attention_settings_stay_local_to_bf16_models():
-    assert not glimmer_int8_attention_on(ModelSettings(a8_prefill_enabled=True))
-    settings = ModelSettings(glimmer_int8_attention_enabled=True)
-    saved = settings.to_dict()
-    assert glimmer_int8_attention_on(ModelSettings.from_dict(saved))
-    assert "glimmer_int8_attention_enabled" not in filter_profile_fields(saved)
+def test_glimmer_attention_follows_a8_on_the_local_bf16_path():
+    assert not glimmer_int8_attention_on(ModelSettings())
+    saved = ModelSettings(a8_prefill_enabled=True).to_dict()
+    assert glimmer_int8_attention_on(saved)
     assert not glimmer_int8_attention_on(dict(saved, activation_fp16_enabled=True))
     assert not glimmer_int8_attention_on(dict(saved, turboquant_kv_enabled=True))
     assert not glimmer_int8_attention_on(dict(saved, prefill_helper_node_id="helper"))

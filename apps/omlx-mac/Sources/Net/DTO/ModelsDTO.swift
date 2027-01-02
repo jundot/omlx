@@ -81,7 +81,6 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var activationFp16Supported: Bool? = nil
     /// True for families whose MTP draft head stays resident while experts stream.
     var moeOffloadAllowsMtp: Bool? = nil
-    var glimmerInt8AttentionSupported: Bool? = nil
     /// True when this Mac can run the Qwen INT8 activation prefill kernels.
     var a8PrefillSupported: Bool? = nil
     /// True when this Mac's GPU accepts a power cap.
@@ -144,7 +143,6 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let qwen4PleSsdOffload: Bool?
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
-    var glimmerInt8AttentionEnabled: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
     var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String? = nil
@@ -252,7 +250,6 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var qwen4PleSsdOffload: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
-    var glimmerInt8AttentionEnabled: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
     var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String?? = nil // .some(nil) sends JSON null (off).

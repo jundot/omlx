@@ -152,7 +152,7 @@ def _layout_for_bits(bits: int) -> int:
 # window per row and prefers a smaller tile.
 _DEFAULT_VARIANT_Q4 = 806
 _DEFAULT_VARIANT_Q5 = 800
-_GLIMMER_Q6_TAIL = 806  # 32 rows with the same 64-column tile as variant 800.
+_GLIMMER_Q6_TAIL = 806
 
 _VARIANT_MIN = 800
 

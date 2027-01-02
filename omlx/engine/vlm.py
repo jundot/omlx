@@ -2781,16 +2781,6 @@ class VLMBatchedEngine(BaseEngine):
                 self._model_name,
             )
 
-        self.glimmer_int8_active = False
-        if self.model_type == "muse_glimmer" and glimmer_int8_attention_on(
-            self._model_settings
-        ):
-            count = await loop.run_in_executor(
-                get_mlx_executor(), int8_prefill.enable, self._vlm_model
-            )
-            self.glimmer_int8_active = count > 0
-            logger.info("Glimmer INT8 prefill attention active on %d layers", count)
-
         # Initialize vision feature cache
         vision_ssd_dir = None
         if not self.is_diffusion_model:
@@ -3138,12 +3128,21 @@ class VLMBatchedEngine(BaseEngine):
                 # The model itself is what gets opted in: the patch tags its
                 # modules, so a model loaded with the setting off is never
                 # routed even though the class wrapper is process-wide.
-                apply_qwen35_oq_a8_patch(
+                applied = apply_qwen35_oq_a8_patch(
                     self._vlm_model,
                     min_tokens=int(
                         getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                     ),
                 )
+                if (
+                    applied
+                    and self.model_type == "muse_glimmer"
+                    and glimmer_int8_attention_on(self._model_settings)
+                ):
+                    count = await loop.run_in_executor(
+                        get_mlx_executor(), int8_prefill.enable, self._vlm_model
+                    )
+                    logger.info("Glimmer INT8 prefill attention on %d layers", count)
             except Exception:
                 logger.debug("oQ A8 prefill patch not applied", exc_info=True)
 

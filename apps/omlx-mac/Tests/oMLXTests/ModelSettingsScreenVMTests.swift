@@ -1062,21 +1062,6 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(vm.model?.settings?.gpuPowerLimitW, 20)
     }
 
-    func testGlimmerAttentionHasItsOwnPrecisionSetting() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let vm = ModelSettingsScreenVM()
-        vm.model = try decoder.decode(ModelDTO.self, from: Data(#"{"id":"m","loaded":false,"is_loading":false,"estimated_size":0,"glimmer_int8_attention_supported":true,"settings":{"a8_prefill_enabled":true}}"#.utf8))
-        XCTAssertTrue(vm.showsGlimmerInt8Attention)
-        XCTAssertFalse(vm.glimmerInt8AttentionEnabled)
-        var patch = ModelSettingsPatch()
-        patch.glimmerInt8AttentionEnabled = true
-        let encoder = JSONEncoder()
-        encoder.keyEncodingStrategy = .convertToSnakeCase
-        let payload = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Bool]
-        XCTAssertEqual(payload?["glimmer_int8_attention_enabled"], true)
-    }
-
     func testQwenInt8RowNeedsSupportedHardwareUnlessAlreadyOn() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

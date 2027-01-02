@@ -47,7 +47,6 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
-from ..custom_kernels.nax import is_nax_available
 from ..custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from ..engine.splash import (
     EXTERNAL_ENGINES,
@@ -538,7 +537,6 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_causal_pipeline: bool | None = None
     qwen35_ane_prefill_attn_mlp_fraction: float | None = None
     qwen35_ane_prefill_attn_q_gate: bool | None = None
-    glimmer_int8_attention_enabled: bool | None = None
     # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
@@ -2604,8 +2602,6 @@ def _model_options(model_info: dict, settings) -> dict:
         "embedding_audio_supported": model_type == "embedding_gemma2"
         or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
-        "glimmer_int8_attention_supported": model_type == "muse_glimmer"
-        and is_nax_available(),
         "a8_prefill_supported": (
             reads_a8(model_info.get("model_path") or "", model_type)
             and _oq_a8_model_supported(model_type)
@@ -3633,10 +3629,6 @@ async def update_model_settings(
         current_settings.qwen35_ane_prefill_attn_q_gate = bool(
             request.qwen35_ane_prefill_attn_q_gate
         )
-    if "glimmer_int8_attention_enabled" in sent:
-        current_settings.glimmer_int8_attention_enabled = (
-            request.glimmer_int8_attention_enabled
-        )
     # INT8-activation (A8) prefill. Load-time like the ANE controls above: the
     # runtime signature re-creates a loaded model when this changes.
     if "a8_prefill_enabled" in sent:
@@ -4184,14 +4176,6 @@ def _validate_model_settings(entry, settings):
                 raise ValueError(reason)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-
-    if settings.get("glimmer_int8_attention_enabled") and (
-        entry.config_model_type != "muse_glimmer" or not is_nax_available()
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="INT8 prefill attention requires Muse Glimmer and a NAX GPU.",
-        )
 
     if "a8_prefill_min_tokens" in settings:
         value = settings["a8_prefill_min_tokens"]

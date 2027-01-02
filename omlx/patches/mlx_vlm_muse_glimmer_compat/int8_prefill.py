@@ -10,8 +10,6 @@ from contextlib import nullcontext
 import mlx.core as mx
 
 from omlx.custom_kernels.launch import launches
-from omlx.custom_kernels.nax import is_nax_available
-from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp.qwen35_verify_linear import verify_is_armed
 
 from .int8_kernels import kernels
@@ -27,18 +25,15 @@ _MAX_PARTIAL_BYTES = 128 << 20
 
 
 def attend(q, k, v, scale):
-    """Attend to the complete history and the current causal block."""
     query, pack, history, diagonal = kernels()
     n = k.shape[2]
     heads, rows = q.shape[1:3]
     kv_heads = k.shape[1]
     offset = n - rows
-    # Keep every 16-row tile within one 64-token causal block, even after a prefix hit.
     left, right = offset % _BQ, -n % _BQ
     if left or right:
         q = mx.pad(q, [(0, 0), (0, 0), (left, right), (0, 0)])
     factor = mx.array([_LOG2E * scale], mx.float32)
-    # Two heads can share a history tile when every row sees the same completed blocks.
     pair = rows <= _BQ // 2 and offset % _BK + rows <= _BK
     per_head = _BQ // 2 if pair else q.shape[2]
     skip = min(left, q.shape[2] - per_head)
@@ -65,8 +60,6 @@ def attend(q, k, v, scale):
     )
     tile = [("BQ", _BQ), ("BK", _BK), ("D", _D)]
     windows = (end + _SPAN - 1) // _SPAN
-    # Short tails have too few query tiles to occupy the GPU. Both schedules
-    # merge windows in key order, so the last chunk's length cannot change a row.
     partial_bytes = windows * heads * per_head * _D * 4
     parts = windows if q.shape[2] <= 256 and partial_bytes <= _MAX_PARTIAL_BYTES else 1
     shape = (parts, heads, per_head, _D)
@@ -106,8 +99,6 @@ def _probe():
 
 def enable(model) -> int:
     """Opt the loaded Glimmer model's supported global layers into INT8 prefill."""
-    if not is_nax_available():
-        return 0
     blocks = model.language_model.layers
     layers = [layer.self_attn for layer in blocks if not layer.is_sliding]
     shapes = {(a.n_heads, a.n_kv_heads, a.head_dim) for a in layers}
@@ -119,9 +110,9 @@ def enable(model) -> int:
 
 
 def _prefill(batch, rows, dtype, mask, end):
-    if batch != 1 or rows <= 1 or dtype != mx.bfloat16 or end <= START or rows > end:
+    if batch != 1 or rows <= 1 or dtype != mx.bfloat16 or end <= START:
         return False
-    if verify_is_armed() or packed_rows.sharing():
+    if verify_is_armed():
         return False
     if isinstance(mask, list):
         return mask == [(0, end)]
@@ -135,12 +126,9 @@ def prefill_window(attn, x, cache, mask):
     if not attn.glimmer_int8_prefill or config is None or rows >= config.min_tokens:
         return nullcontext()
     offset = getattr(cache, "_idx", cache.offset) if cache is not None else 0
-    keys = getattr(cache, "keys", None)
     if (
         isinstance(offset, int)
         and offset >= max(START, config.min_tokens)
-        and isinstance(keys, mx.array)
-        and keys.dtype == x.dtype
         and _prefill(batch, rows, x.dtype, mask, offset + rows)
     ):
         return config.continuation()

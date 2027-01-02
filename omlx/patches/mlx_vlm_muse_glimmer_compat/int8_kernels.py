@@ -329,7 +329,6 @@ _DIAGONAL = """
 
 @functools.cache
 def kernels():
-    """Build the four kernels lazily, sharing the QK and softmax helpers."""
     kernel = mx.fast.metal_kernel
     history = ["Q", "QS", "K", "KS", "V", "VS", "Pos", "Prev", "State"]
     diagonal = ["Q", "K", "V", "KM", "VM", "Hist", "Stats", "Pos", "Scale"]

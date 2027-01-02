@@ -2420,17 +2420,6 @@ private struct AccelerationSection: View {
                     }))
                 }
             }
-            if vm.showsGlimmerInt8Attention {
-                Row(label: String(localized: "settings.acceleration.glimmer_int8_attention.label",
-                                  defaultValue: "INT8 Prefill Attention"),
-                    sublabel: String(localized: "settings.acceleration.glimmer_int8_attention.sub",
-                                     defaultValue: "Uses INT8 for global attention after 32,768 tokens on a single request. Requires local BF16 activations and uncompressed KV. Output quality may change."),
-                    isLast: !vm.showsA8Prefill) {
-                    RowSwitch(isOn: vm.bind($vm.glimmerInt8AttentionEnabled, save: {
-                        Task { await vm.save(.glimmerInt8Attention, client: client) }
-                    }))
-                }
-            }
             // The A8 rows do not depend on an ANE backend, which several A8 families lack.
             if vm.showsA8Prefill {
                 Row(label: String(localized: "settings.experimental.qwen_oq_a8.label",
@@ -2464,13 +2453,13 @@ private struct AccelerationSection: View {
     }
 
     private var hasFamilyRows: Bool {
-        vm.isDeepseekV41 || vm.showsGlimmerInt8Attention || vm.showsA8Prefill
+        vm.isDeepseekV41 || vm.showsA8Prefill
     }
 
     private var a8PrefillSublabel: String {
         if let reason = vm.a8PrefillConflictReason { return reason }
         let text = String(localized: "settings.experimental.qwen_oq_a8.sub",
-                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
+                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. On some models, long prompts also use INT8 attention. Cannot be combined with ANE prefill. Applies after the model reloads.",
                       comment: "Sublabel describing the oQ INT8-activation prefill kernels")
         guard vm.model?.a8PrefillSupported != true, !vm.prefillHelperNodeID.isEmpty else {
             return text

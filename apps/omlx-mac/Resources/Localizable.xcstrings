@@ -37913,64 +37913,6 @@
         }
       }
     },
-    "settings.acceleration.glimmer_int8_attention.label" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "INT8-Aufmerksamkeit beim Prefill"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "INT8 Prefill Attention"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "INT8 프리필 어텐션"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "INT8 预填充注意力"
-          }
-        }
-      }
-    },
-    "settings.acceleration.glimmer_int8_attention.sub" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verwendet bei einzelnen Anfragen ab dem 32.769. Token INT8 für die globale Aufmerksamkeit. Erfordert lokale BF16-Aktivierungen und einen unkomprimierten KV-Cache. Die Ausgabequalität kann sich ändern."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Uses INT8 for global attention after 32,768 tokens on a single request. Requires local BF16 activations and uncompressed KV. Output quality may change."
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "단일 요청에서 32,768토큰 이후 전역 어텐션에 INT8을 사용합니다. 로컬 BF16 활성화와 비압축 KV 캐시가 필요합니다. 출력 품질이 달라질 수 있습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "单个请求超过 32,768 个词元后，全局注意力使用 INT8。需要本地 BF16 激活和未压缩的 KV 缓存。输出质量可能会变化。"
-          }
-        }
-      }
-    },
     "settings.acceleration.ced_prefill.label" : {
       "comment" : "Row label for the DeepSeek V4.1 CED prefill toggle",
       "extractionState" : "manual",
@@ -64904,7 +64846,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1 and MiniMax M3. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads."
+            "value" : "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. On some models, long prompts also use INT8 attention. Cannot be combined with ANE prefill. Applies after the model reloads."
           }
         },
         "zh-Hans" : {
