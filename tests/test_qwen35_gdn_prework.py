@@ -1090,9 +1090,6 @@ def test_gdn_kernels_decay_every_input_like_mlx(dtype):
 def test_fused_verify_replays_committed_rows_in_the_next_block(
     monkeypatch, batch, retained, dtype, seq
 ):
-    """The fused verify stores no per-row states: a commit leaves a lazy replay
-    that the next block applies in its own launch. Outputs and committed states
-    stay bit-exact to the stock recording path across two blocks."""
     import copy
 
     from mlx_vlm.models.cache import ArraysCache
@@ -1152,19 +1149,16 @@ def test_fused_verify_replays_committed_rows_in_the_next_block(
     monkeypatch.setattr(fused_mod, "_mega_kernel", record_mega)
     monkeypatch.setattr(fused_mod, "gpu_cores", lambda: 4)
 
-    def same(actual, reference):
-        return mx.array_equal(actual, reference).item()
-
     for index, inputs in enumerate(blocks):
         out, transaction = run(cache, inputs)
-        assert same(out, expected[index])
+        assert mx.array_equal(out, expected[index]).item()
         transaction.commit(retained)
     # The second block folded the first block's commit into its own launch.
     assert (True, True) in replays
     if get_apple_gpu_generation() >= 17:
         assert bool(megas) == (batch * 4 >= 6)
     for actual, reference in zip(cache.state, reference_cache.state):
-        assert same(actual, reference)
+        assert mx.array_equal(actual, reference).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
