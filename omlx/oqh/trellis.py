@@ -23,6 +23,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_unflatten
+from mlx_vlm.models.qwen3_5.language import LanguageModel
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
@@ -855,6 +856,9 @@ def install(model: nn.Module) -> int:
         ):
             _rebase(module, _ResidualLayer)
             count += 1
+    language = getattr(model, "language_model", model)
+    if type(language) is LanguageModel:
+        language._omlx_mtp_row_exact_verify = True
     verifier = Qwen3_5BatchInvariantForward
     if not getattr(verifier.__call__, "_omlx_oqh", False):
         verifier.__call__ = _exact_forward(verifier.__call__)
