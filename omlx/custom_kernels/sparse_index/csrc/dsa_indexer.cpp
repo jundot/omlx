@@ -991,9 +991,7 @@ class DSADecodeScoresPrimitive : public Primitive {
     if (q.ndim() != 4 || k.ndim() != 4 || w.ndim() != 2) {
       return true;
     }
-    // q [B,16|32,1,128] contiguous; k [B,1,S,128] with contiguous rows only
-    // (capacity-backed slices allowed); rows must stay 16B-aligned for the
-    // vec4 loads: row stride % 8 elements == 0.
+    // Metal: vec4 loads need 16-byte aligned rows (row stride % 8 == 0).
     const int heads = q.shape(1);
     if ((heads != 16 && heads != 32) || q.shape(2) != 1 || q.shape(3) != 128) {
       return true;

@@ -31,7 +31,6 @@ _MIN_KEYS = 64
 # The score kernel computes 64-row tiles; on M3 Ultra MLX's matmul is faster
 # below about 32 rows (verify blocks), except one row on the decode kernel.
 _MIN_ROWS = 32
-# The decode kernel is built for 16 or 32 heads and pays off from this many keys.
 _DECODE_HEADS = (16, 32)
 _DECODE_MIN_KEYS = 1024
 _DECODE_16H_SINGLE_MIN_KEYS = 4096
@@ -105,10 +104,8 @@ def scores(
     )
     decode = (
         length == 1
-        and heads in _DECODE_HEADS
         and keys.shape[2] >= min_decode_keys
-        and index_fast.has_symbol("dsa_decode_scores")
-        and _supports_decode_heads(heads, q.dtype)
+        and decode_rows_ready(heads, keys.shape[2], q.dtype)
     )
     if length < _MIN_ROWS and not decode:
         return None
