@@ -1118,8 +1118,8 @@ async def _run_vlm_engine(tmp_path, hot_cache_only):
         ):
             outputs.append(chunk)
         assert outputs and outputs[-1].finished
-        # V4.1 assembles image embeddings directly, so exercise the shared
-        # feature cache created at startup with a representative MLX tensor.
+        # Exercise the shared feature cache created at startup with a
+        # representative MLX tensor.
         cache = engine._vision_cache
         features = mx.ones((4, 32))
         cache.put("test-image", str(target), features)
@@ -1131,7 +1131,8 @@ async def _run_vlm_engine(tmp_path, hot_cache_only):
     if hot_cache_only:
         assert not vision_cache_dir.exists()
     else:
-        assert len(list(vision_cache_dir.rglob("*.safetensors"))) == 1
+        # The request image and the representative tensor.
+        assert len(list(vision_cache_dir.rglob("*.safetensors"))) == 2
 
 
 def raw_safetensors(path, tensors):
