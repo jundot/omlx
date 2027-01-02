@@ -346,6 +346,10 @@ final class OMLXClient: ObservableObject {
         ])
     }
 
+    func getHFRecommendations() async throws -> HFRecommendationsResponse {
+        try await get(AdminAPI.hfRecommendations, timeout: 120)
+    }
+
     /// Search HF Hub for repos matching a free-text query. Same endpoint the
     /// browser admin panel uses for its model picker (dashboard.js:3879).
     /// Defaults match the JS caller: trending sort, MLX-only filter, cap 20
@@ -653,8 +657,10 @@ final class OMLXClient: ObservableObject {
 
     // MARK: - Core request
 
-    private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
-        try await request("GET", path: path, query: query, body: nil)
+    private func get<T: Decodable>(
+        _ path: String, query: [URLQueryItem] = [], timeout: TimeInterval? = nil
+    ) async throws -> T {
+        try await request("GET", path: path, query: query, body: nil, timeout: timeout)
     }
 
     private func post<U: Encodable, T: Decodable>(

@@ -121,6 +121,82 @@ struct HFRecommendedResponse: Codable, Sendable {
     let popular: [HFModelInfo]
 }
 
+/// Response shape for GET /admin/api/hf/recommendations: oQ builds that fit this Mac.
+struct HFRecommendationsResponse: Decodable, Sendable {
+    let device: Device
+    let memory: Memory
+    let sections: Sections
+    let disk: Disk
+    let authors: [String]
+    let stale: Bool
+
+    struct Device: Decodable, Sendable {
+        let chip: String
+        let gpuCores: Int?
+        let bandwidthGbps: Double
+    }
+
+    struct Memory: Decodable, Sendable {
+        let totalBytes: Int64
+        let tier: String
+        let reserveBytes: Int64
+        let staticCeilingBytes: Int64
+        let wiredLimitSet: Bool
+        let binding: String
+        let scenarios: Scenarios
+    }
+
+    struct Scenarios: Decodable, Sendable {
+        let now: Budget
+    }
+
+    struct Budget: Decodable, Sendable {
+        let metalCapBytes: Int64
+        let ceilingBytes: Int64
+        let usableBytes: Int64
+    }
+
+    struct Sections: Decodable, Sendable {
+        let best: [HFRecommendedBuild]
+        let bigger: [HFRecommendedBuild]
+        let precise: [HFRecommendedBuild]
+        let faster: [HFRecommendedBuild]
+        let unlock: [HFRecommendedBuild]
+    }
+
+    struct Disk: Decodable, Sendable {
+        let freeBytes: Int64
+    }
+}
+
+struct HFRecommendedBuild: Decodable, Sendable, Identifiable {
+    let repoId: String
+    let name: String
+    let level: Double
+    let mtp: Bool
+    let vision: Bool
+    let audio: Bool
+    let moe: Bool
+    let totalParams: Int64
+    let activeParams: Int64
+    let downloads: Int
+    let downloadBytes: Int64
+    let residentBytes: Int64
+    let tableOnSsd: Bool
+    let tableBytes: Int64
+    let maxContext: Int
+    let modelMaxContext: Int
+    let smarts: Double
+    let smartsLevel: Double
+    let speedLevel: Int
+    let baseName: String
+    let relativeSpeed: Double
+    /// Only on `unlock` rows: "fits" or "table_in_memory".
+    let kind: String?
+
+    var id: String { repoId }
+}
+
 /// Response shape for GET /admin/api/hf/search?q=<query>. Backed by the same
 /// HFModelInfo rows that /recommended returns, plus an optional `total`
 /// count that the server populates when paginating.
