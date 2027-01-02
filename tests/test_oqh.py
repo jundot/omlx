@@ -1017,6 +1017,22 @@ def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     assert mx.array_equal(linear(x3), linear._decoded(x3, decode).astype(x3.dtype))
     with exact_rows():
         assert mx.array_equal(linear(x4), linear._decoded(x4, decode).astype(x4.dtype))
+        set_verify_qmm_armed(True)
+        try:
+            assert mx.array_equal(linear(x4), mx.full((1, 4, 256), 7.0, mx.bfloat16))
+            with live_rows.window(_live(4), 16):
+                assert mx.array_equal(
+                    linear(x16), mx.full((1, 16, 256), 7.0, mx.bfloat16)
+                )
+        finally:
+            set_verify_qmm_armed(False)
+        set_verify_qmm_armed(True, row_exact=True)
+        try:
+            assert mx.array_equal(
+                linear(x4), linear._decoded(x4, decode).astype(x4.dtype)
+            )
+        finally:
+            set_verify_qmm_armed(False)
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="needs tensor units")

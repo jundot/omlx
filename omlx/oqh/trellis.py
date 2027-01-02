@@ -26,7 +26,6 @@ from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
-from ..patches import live_rows
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -34,7 +33,7 @@ from ..patches.qwen35_moe_router import (
     softmax_topk_rows,
 )
 from ..patches.qwen35_oq_a8 import _config_for, _shape_eligible
-from ..patches.qwen35_verify_qmm import is_row_exact_armed
+from ..patches.qwen35_verify_qmm import _is_armed, is_row_exact_armed
 from .modules import _EXACT, QMV_MAX_ROWS, _recall, remember
 from .runtime import _KEYS, _exact_forward, _rebase
 
@@ -115,13 +114,10 @@ class TrellisLinear(_Tensors):
         if rows < gemv.MAX_ROWS:
             return self._decoded(x, decode).astype(x.dtype)
         if rows <= QMV_MAX_ROWS:
-            exact = _EXACT.depth or is_row_exact_armed()
-            if (
-                prefill.nax
-                and rows <= nax_rows.ROWS
-                and not exact
-                and not live_rows.active(rows)
-            ):
+            # Invariant: Qwen3_5BatchInvariantForward enters exact_rows(), while fast verify
+            # (row_exact=False) arms _is_armed() to permit tensor-unit verify kernels.
+            exact = (_EXACT.depth and not _is_armed()) or is_row_exact_armed()
+            if prefill.nax and rows <= nax_rows.ROWS and not exact:
                 return self.nax_rows(x)
             if (
                 rows == gemv.MAX_ROWS
