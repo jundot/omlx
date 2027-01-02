@@ -128,6 +128,40 @@ class TestConvertResponsesInput:
         assert messages[0]["content"] == "Be concise"
         assert messages[1]["role"] == "user"
 
+    def test_mistral5_codex_session_status_after_tool(self):
+        running = "<command_sessions>running 12345</command_sessions>"
+        idle = "<command_sessions>none</command_sessions>"
+        items = [
+            InputItem(role="user", content=idle),
+            InputItem(type="function_call_output", call_id="a", output=running),
+            InputItem(
+                role="developer", content=[{"type": "input_text", "text": running}]
+            ),
+            InputItem(type="function_call_output", call_id="b", output="done"),
+            InputItem(role="developer", content=idle),
+            InputItem(type="function_call_output", call_id="c", output="done"),
+            InputItem(role="developer", content="Example: " + idle),
+            InputItem(role="developer", content=idle),
+        ]
+        messages = convert_responses_input_to_messages(
+            items, consolidate_system_messages=False, model_type="mistral_large5"
+        )
+        assert [(m["role"], m["content"]) for m in messages] == [
+            ("user", idle),
+            ("tool", running),
+            ("system", "Command sessions: running 12345"),
+            ("tool", "done"),
+            ("system", "Command sessions: none"),
+            ("tool", "done"),
+            ("system", "Example: " + idle),
+            ("system", idle),
+        ]
+        original = convert_responses_input_to_messages(
+            items, consolidate_system_messages=False, model_type="llama"
+        )
+        assert original[2] == {"role": "system", "content": running}
+        assert original[4] == {"role": "system", "content": idle}
+
     def test_developer_role_no_type(self):
         """EasyInputMessage with developer role (no type field)."""
         items = [InputItem(role="developer", content="Be brief")]
