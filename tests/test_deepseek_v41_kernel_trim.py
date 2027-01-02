@@ -42,3 +42,47 @@ def test_trim_header_keeps_only_reachable_chunks():
     assert "dead_helper" not in trimmed
     assert "LOOKUP" not in trimmed
     assert "unused" not in trimmed
+
+
+def test_trim_header_names_templated_struct_after_its_class_parameter():
+    header = """\
+struct BaseFrag {
+    float f;
+};
+
+template <typename T, short kCols, class Frag_ = BaseFrag>
+struct Tile {
+    using frag_type = Frag_;
+    frag_type frags[kCols];
+};
+
+inline void unused() {}
+"""
+    source = "kernel void k(device float *out) {\n    Tile<float, 2> tile;\n}\n"
+    trimmed = trim_header(header, source)
+
+    assert "struct BaseFrag" in trimmed
+    assert "struct Tile" in trimmed
+    assert "class Frag_ = BaseFrag" in trimmed
+    assert "frag_type" in trimmed
+
+
+def test_trim_header_names_function_templates_after_their_class_parameter():
+    header = """\
+struct BaseFrag {};
+
+template <class Frag = BaseFrag>
+inline float templated(float x) {
+    return x;
+}
+
+inline float unused(float x) {
+    return x * 2.0f;
+}
+"""
+    source = "kernel void k(device float *out) {\n    out[0] = templated(1.0f);\n}\n"
+    trimmed = trim_header(header, source)
+
+    assert "struct BaseFrag" in trimmed
+    assert "inline float templated(float x)" in trimmed
+    assert "unused" not in trimmed

@@ -127,6 +127,33 @@ def _scan_balanced(text: str, start: int, open_ch: str, close_ch: str) -> int:
     return n
 
 
+def _drop_template_prefix(code: str) -> str:
+    """Return code without a leading template parameter list."""
+    s = code.lstrip()
+    while True:
+        m = re.match(r"template\s*<", s)
+        if not m:
+            return s
+        i = m.end() - 1
+        depth = 0
+        n = len(s)
+        while i < n:
+            c = s[i]
+            if c == "<":
+                depth += 1
+            elif c == ">":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            elif c == '"':
+                i += 1
+                while i < n and s[i] != '"':
+                    i += 1 if s[i] != "\\" else 2
+            i += 1
+        s = s[i:].lstrip()
+
+
 def _chunk_name(code: str) -> tuple[str | None, str]:
     """Name and kind of a chunk's comment-stripped code."""
     c = code.strip()
@@ -139,6 +166,11 @@ def _chunk_name(code: str) -> tuple[str | None, str]:
         return None, "namespace"
     if c == "}" or c.startswith("} //"):
         return None, "close"
+    if re.match(r"using\s+namespace\b", c):
+        return None, "using_ns"
+    c = _drop_template_prefix(c)
+    if re.match(r"namespace\b", c):
+        return None, "namespace"
     if re.match(r"using\s+namespace\b", c):
         return None, "using_ns"
     m = re.match(r"using\s+(\w+)\s*=", c)
