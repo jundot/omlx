@@ -13,7 +13,9 @@ import inspect
 import io
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -31,6 +33,7 @@ from ..patches.modernbert_attention import patch_modernbert_attention
 from ..utils.image import _decode_input_audio_data, load_image, validate_image_data_uri
 from ..utils.video import _decode_video_frames
 from .base_model import (
+    ENCODER_BATCH_LAUNCH_OVERHEAD_TOKENS,
     ENCODER_BATCH_TOKEN_BUDGET,
     check_media_input_length,
     last_token_pool,
@@ -208,6 +211,24 @@ def sentence_transformers_prompts(model_path: Path) -> dict[str, str]:
     if not config_path.is_file():
         return {}
     return json.loads(config_path.read_text()).get("prompts") or {}
+
+
+def _pad_encoded_texts(
+    tokenizer,
+    encoded: Mapping[str, list[list[int]]],
+    batch: list[int],
+    _texts: list[str],
+    *,
+    return_tensors: str,
+    **_tokenizer_options,
+):
+    rows = {key: [values[i] for i in batch] for key, values in encoded.items()}
+    return tokenizer.pad(
+        rows,
+        padding="max_length",
+        max_length=max(1, *map(len, rows["input_ids"])),
+        return_tensors=return_tensors,
+    )
 
 
 class MLXEmbeddingModel:
@@ -1163,16 +1184,29 @@ class MLXEmbeddingModel:
             )
 
         batches = [list(range(len(normalized_inputs)))]
+        encoded = None
         if isinstance(processor, _SiglipEmbeddingInputs):
             batches = processor.split_by_modality(normalized_inputs)
         elif (
             not uses_custom_embedding_inputs
             and 1 < len(input_texts) == len(normalized_inputs)
-            and len(input_texts) * max_length > ENCODER_BATCH_TOKEN_BUDGET
-        ):
-            lengths = self._text_token_lengths(
-                processor, input_texts, max_length, truncation
+            and (
+                not truncation
+                or len(input_texts) * max_length > ENCODER_BATCH_LAUNCH_OVERHEAD_TOKENS
             )
+        ):
+            if callable(processor):
+                encoded = processor(
+                    input_texts,
+                    padding=False,
+                    truncation=truncation,
+                    max_length=max_length,
+                )
+                lengths = [len(ids) for ids in encoded["input_ids"]]
+            else:
+                lengths = self._text_token_lengths(
+                    processor, input_texts, max_length, truncation
+                )
             batches = token_budget_batches(lengths, ENCODER_BATCH_TOKEN_BUDGET)
 
         positions: list[int] = []
@@ -1180,7 +1214,11 @@ class MLXEmbeddingModel:
         total_tokens: int | None = 0
         for batch in batches:
             batch_rows, batch_tokens = self._embed_batch(
-                processor,
+                (
+                    processor
+                    if encoded is None
+                    else partial(_pad_encoded_texts, processor, encoded, batch)
+                ),
                 [normalized_inputs[i] for i in batch],
                 max_length,
                 padding,
@@ -1237,11 +1275,6 @@ class MLXEmbeddingModel:
         self, processor, texts: list[str], max_length: int, truncation: bool
     ) -> list[int]:
         """Return the token count of each text as the batch tokenizer sees it."""
-        if callable(processor):
-            encoded = processor(
-                texts, padding=False, truncation=truncation, max_length=max_length
-            )
-            return [len(ids) for ids in encoded["input_ids"]]
         lengths = [
             len(processor.encode(text, add_special_tokens=True).ids) for text in texts
         ]
