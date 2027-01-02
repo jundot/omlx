@@ -4,6 +4,7 @@ import json
 import os
 import plistlib
 import shlex
+import stat
 import sys
 import time
 from pathlib import Path
@@ -2540,6 +2541,122 @@ class TestClaudeDesktopConfigWriter:
         assert configure_omlx_gateway(8000, "k", home=tmp_path) is False
         assert restore(home=tmp_path) is False
         assert not (tmp_path / "Library").exists()
+
+    def test_read_json_does_not_modify_invalid_file(self, tmp_path):
+        path = claude_desktop._paths(tmp_path)["claude_config"]
+        path.parent.mkdir(parents=True)
+        path.write_text("{bad")
+
+        assert claude_desktop._read_json(path) == {}
+        assert path.read_text() == "{bad"
+        assert list(path.parent.iterdir()) == [path]
+
+    def test_invalid_config_is_preserved_not_overwritten(self, tmp_path):
+        paths = claude_desktop._paths(tmp_path)
+        first = {"mcpServers": {"first": {"command": "a"}}}
+        self._write(paths["claude_config"], first)
+        configure_omlx_gateway(8000, home=tmp_path)
+        restore(home=tmp_path)
+        corrupt = '{"mcpServers": {"first": {"command": "a"}, "second": {"command": "b"},}}'
+        paths["claude_config"].write_text(corrupt)
+
+        configure_omlx_gateway(8000, home=tmp_path)
+
+        assert self._read(paths["claude_config"]) == {"deploymentMode": "3p"}
+        preserved = list(
+            paths["claude_config"].parent.glob("claude_desktop_config.json.corrupt-*")
+        )
+        assert len(preserved) == 1
+        assert preserved[0].read_text() == corrupt
+        assert self._read(paths["claude_config"].with_suffix(".json.bak")) == first
+        assert not list(paths["claude_config"].parent.glob("*.tmp"))
+
+    def test_non_object_config_is_preserved(self, tmp_path):
+        path = claude_desktop._paths(tmp_path)["claude_config"]
+        path.parent.mkdir(parents=True)
+        path.write_text('["first", "second"]')
+
+        configure_omlx_gateway(8000, home=tmp_path)
+
+        preserved = list(path.parent.glob("claude_desktop_config.json.corrupt-*"))
+        assert len(preserved) == 1
+        assert preserved[0].read_text() == '["first", "second"]'
+
+    def test_invalid_config_not_overwritten_when_quarantine_fails(
+        self, tmp_path, monkeypatch
+    ):
+        path = claude_desktop._paths(tmp_path)["claude_config"]
+        path.parent.mkdir(parents=True)
+        path.write_text("{bad")
+
+        def fail(path):
+            raise OSError("denied")
+
+        monkeypatch.setattr(claude_desktop, "quarantine_corrupt_file", fail)
+        with pytest.raises(OSError, match="denied"):
+            configure_omlx_gateway(8000, home=tmp_path)
+        assert path.read_text() == "{bad"
+
+    def test_valid_symlink_config_is_followed_and_kept(self, tmp_path):
+        paths = claude_desktop._paths(tmp_path)
+        target = tmp_path / "real_claude_config.json"
+        initial = {"deploymentMode": "1p", "theme": "dark"}
+        self._write(target, initial)
+        paths["claude_config"].parent.mkdir(parents=True)
+        paths["claude_config"].symlink_to(target)
+
+        configure_omlx_gateway(8000, home=tmp_path)
+
+        assert paths["claude_config"].is_symlink()
+        assert self._read(target) == {"deploymentMode": "3p", "theme": "dark"}
+        assert self._read(paths["claude_config"]) == {
+            "deploymentMode": "3p",
+            "theme": "dark",
+        }
+        assert self._read(paths["claude_config"].with_suffix(".json.bak")) == initial
+        assert not list(paths["claude_config"].parent.glob("*.corrupt-*"))
+
+    def test_invalid_symlink_config_is_quarantined(self, tmp_path):
+        paths = claude_desktop._paths(tmp_path)
+        target = tmp_path / "real_claude_config.json"
+        corrupt = '{"mcpServers": {"second": {"command": "b"},}}'
+        target.write_text(corrupt)
+        paths["claude_config"].parent.mkdir(parents=True)
+        paths["claude_config"].symlink_to(target)
+
+        configure_omlx_gateway(8000, home=tmp_path)
+
+        preserved = list(
+            paths["claude_config"].parent.glob("claude_desktop_config.json.corrupt-*")
+        )
+        assert len(preserved) == 1
+        assert preserved[0].is_symlink()
+        assert preserved[0].read_text() == corrupt
+        assert target.read_text() == corrupt
+        assert self._read(paths["claude_config"]) == {"deploymentMode": "3p"}
+
+    @pytest.mark.parametrize("use_symlink", [False, True])
+    def test_private_file_mode_is_preserved(self, tmp_path, use_symlink):
+        old_umask = os.umask(0o22)
+        try:
+            paths = claude_desktop._paths(tmp_path)
+            target = paths["claude_config"]
+            if use_symlink:
+                target = tmp_path / "real_claude_config.json"
+            self._write(target, {"deploymentMode": "1p"})
+            os.chmod(target, 0o600)
+            if use_symlink:
+                paths["claude_config"].parent.mkdir(parents=True)
+                paths["claude_config"].symlink_to(target)
+
+            configure_omlx_gateway(8000, home=tmp_path)
+
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+            assert self._read(paths["claude_config"]) == {"deploymentMode": "3p"}
+            if use_symlink:
+                assert paths["claude_config"].is_symlink()
+        finally:
+            os.umask(old_umask)
 
 
 class TestCopilotIntegration:

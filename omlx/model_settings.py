@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .config import quarantine_corrupt_file
 from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
@@ -915,6 +916,12 @@ class ModelSettingsManager:
         self._unloaded: dict[str, dict[str, Any]] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
+        # Unreadable originals are left untouched during load; the first save
+        # to each file moves the original aside before replacing it.
+        self._corrupt_files: set[Path] = set()
+        # Hash of the bytes read when a file was marked corrupt, so an
+        # externally modified file is never quarantined as our own bad read.
+        self._corrupt_hashes: dict[Path, str] = {}
 
         # Ensure base directory exists
         self.base_path.mkdir(parents=True, exist_ok=True)
@@ -924,6 +931,42 @@ class ModelSettingsManager:
         self._load()
         self._load_profiles()
         self._load_templates()
+
+    def _mark_corrupt(self, path: Path, raw: bytes | None) -> None:
+        self._corrupt_files.add(path)
+        if raw is None:
+            self._corrupt_hashes.pop(path, None)
+        else:
+            self._corrupt_hashes[path] = hashlib.sha256(raw).hexdigest()
+
+    def _quarantine_if_corrupt(self, path: Path) -> None:
+        """Preserve an unreadable original before the first write replaces it."""
+        if path not in self._corrupt_files:
+            return
+        recorded = self._corrupt_hashes.get(path)
+        if recorded is not None and path.exists():
+            try:
+                current = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                pass
+            else:
+                # The bytes changed since load, so an external process has
+                # already handled or replaced the file; never quarantine it.
+                if current != recorded:
+                    self._corrupt_files.discard(path)
+                    self._corrupt_hashes.pop(path, None)
+                    return
+        try:
+            quarantine_corrupt_file(path)
+        except OSError as exc:
+            logger.error(
+                "Refusing to overwrite corrupt config %s; could not move it aside: %s",
+                path,
+                exc,
+            )
+            raise
+        self._corrupt_files.discard(path)
+        self._corrupt_hashes.pop(path, None)
 
     def _repair_profile_references(self) -> None:
         """Detach missing references without changing saved settings or IDs."""
@@ -1045,12 +1088,16 @@ class ModelSettingsManager:
         self._unloaded = {}
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
+            self._corrupt_files.discard(self.settings_file)
+            self._corrupt_hashes.pop(self.settings_file, None)
             self._settings = {}
             return
 
+        raw: bytes | None = None
         try:
-            with open(self.settings_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(self.settings_file, "rb") as f:
+                raw = f.read()
+            data = json.loads(raw.decode("utf-8"))
 
             # Check version
             version = data.get("version", 1)
@@ -1114,12 +1161,16 @@ class ModelSettingsManager:
                     self._unloaded[model_id] = record
 
             logger.info(f"Loaded settings for {len(self._settings)} models")
+            self._corrupt_files.discard(self.settings_file)
+            self._corrupt_hashes.pop(self.settings_file, None)
 
         except json.JSONDecodeError as e:
             logger.error(f"Invalid JSON in settings file: {e}")
+            self._mark_corrupt(self.settings_file, raw)
             self._settings = {}
         except Exception as e:
             logger.error(f"Failed to load settings file: {e}")
+            self._mark_corrupt(self.settings_file, raw)
             self._settings = {}
 
     def _save(
@@ -1159,6 +1210,7 @@ class ModelSettingsManager:
                 f.flush()
                 os.fsync(f.fileno())
 
+            self._quarantine_if_corrupt(self.settings_file)
             temp_file.replace(self.settings_file)
 
         except Exception as e:
@@ -1376,11 +1428,16 @@ class ModelSettingsManager:
 
     def _load_profiles(self) -> None:
         if not self.profiles_file.exists():
+            self._corrupt_files.discard(self.profiles_file)
+            self._corrupt_hashes.pop(self.profiles_file, None)
             self._profiles = {}
             return
+        changed = False
+        raw: bytes | None = None
         try:
-            with open(self.profiles_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(self.profiles_file, "rb") as f:
+                raw = f.read()
+            data = json.loads(raw.decode("utf-8"))
             version = data.get("version", 1)
             if version != PROFILES_VERSION:
                 logger.warning(
@@ -1391,7 +1448,6 @@ class ModelSettingsManager:
             dflash_ui_values = isinstance(version, int) and version < 3
             # Migration: strip ttl_seconds from existing profile settings and
             # add api_name for exposed-model IDs without changing internal keys.
-            changed = False
             for model_id, profiles in self._profiles.items():
                 model_changed = False
                 used_api_names: set[str] = set()
@@ -1449,11 +1505,19 @@ class ModelSettingsManager:
                         model_changed = True
                 if model_changed:
                     logger.info(f"Migrated profile api names for model '{model_id}'")
-            if changed:
-                self._save_profiles()
         except Exception as e:
             logger.error(f"Failed to load profiles file: {e}")
+            self._mark_corrupt(self.profiles_file, raw)
             self._profiles = {}
+            return
+        self._corrupt_files.discard(self.profiles_file)
+        self._corrupt_hashes.pop(self.profiles_file, None)
+        if changed:
+            try:
+                self._save_profiles()
+            except Exception as e:
+                # A transient write failure must not mark a valid file corrupt.
+                logger.error(f"Failed to save migrated profiles file: {e}")
 
     def _save_profiles(self) -> None:
         """Write profiles to disk atomically (temp file + rename)."""
@@ -1466,6 +1530,7 @@ class ModelSettingsManager:
                 json.dump(data, f, indent=2, ensure_ascii=False, default=str)
                 f.flush()
                 os.fsync(f.fileno())
+            self._quarantine_if_corrupt(self.profiles_file)
             temp_file.replace(self.profiles_file)
         except Exception as e:
             logger.error(f"Failed to save profiles file: {e}")
@@ -2058,11 +2123,15 @@ class ModelSettingsManager:
         # ONLY user-created templates; a missing/empty file is the legitimate
         # initial state.
         if not self.templates_file.exists():
+            self._corrupt_files.discard(self.templates_file)
+            self._corrupt_hashes.pop(self.templates_file, None)
             self._templates = {}
             return
+        raw: bytes | None = None
         try:
-            with open(self.templates_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(self.templates_file, "rb") as f:
+                raw = f.read()
+            data = json.loads(raw.decode("utf-8"))
             version = data.get("version", 1)
             if version != TEMPLATES_VERSION:
                 logger.warning(
@@ -2080,8 +2149,11 @@ class ModelSettingsManager:
                     _drop_ui_default_mtp_depth(settings)
                 if settings and dflash_ui_values:
                     _drop_dflash_ui_values(settings)
+            self._corrupt_files.discard(self.templates_file)
+            self._corrupt_hashes.pop(self.templates_file, None)
         except Exception as e:
             logger.error(f"Failed to load templates file: {e}")
+            self._mark_corrupt(self.templates_file, raw)
             self._templates = {}
 
     def _save_templates(self) -> None:
@@ -2095,6 +2167,7 @@ class ModelSettingsManager:
                 json.dump(data, f, indent=2, ensure_ascii=False, default=str)
                 f.flush()
                 os.fsync(f.fileno())
+            self._quarantine_if_corrupt(self.templates_file)
             temp_file.replace(self.templates_file)
         except Exception as e:
             logger.error(f"Failed to save templates file: {e}")

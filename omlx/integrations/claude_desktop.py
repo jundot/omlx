@@ -47,10 +47,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
+
+from ..config import quarantine_corrupt_file
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +114,8 @@ def _paths(home: Path) -> dict[str, Path]:
 def _read_json(path: Path) -> dict:
     """Read a JSON object; missing files (or invalid JSON) yield ``{}``.
 
-    Corrupt files are backed up first so no user data is ever lost.
+    Reading never modifies disk; unreadable originals are preserved when the
+    next write replaces them.
     """
     if not path.exists():
         return {}
@@ -118,7 +123,6 @@ def _read_json(path: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Claude Desktop config %s is not valid JSON: %s", path, exc)
-        _backup(path)
         return {}
     if not isinstance(data, dict):
         logger.warning("Claude Desktop config %s is not a JSON object; ignoring", path)
@@ -141,10 +145,37 @@ def _backup(path: Path) -> None:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    """Write *data* as pretty JSON, backing up the previous file first."""
+    """Write *data* as pretty JSON, preserving the previous file first."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    _backup(path)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if path.exists() or path.is_symlink():
+        source = path.resolve() if path.is_symlink() else path
+        try:
+            current = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Claude Desktop config %s is not valid JSON: %s", path, exc)
+            quarantine_corrupt_file(path)
+        else:
+            if isinstance(current, dict):
+                _backup(path)
+            else:
+                logger.warning(
+                    "Claude Desktop config %s is not a JSON object; preserving", path
+                )
+                quarantine_corrupt_file(path)
+    # Follow symlinks so the config target is updated and the link stays put.
+    target = path.resolve() if path.is_symlink() else path
+    temp_file = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        with open(temp_file, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if target.exists():
+            os.chmod(temp_file, stat.S_IMODE(target.stat().st_mode))
+        temp_file.replace(target)
+    except BaseException:
+        temp_file.unlink(missing_ok=True)
+        raise
 
 
 def _set_deployment_mode(path: Path, mode: str) -> None:
