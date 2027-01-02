@@ -5612,6 +5612,16 @@ def _run_verify_cycle_chain(
         # A shared verify was already built from the drafts it was given. A
         # copy longer than the block is not the drafter's block to clip.
         limit = state.controller.cur if state.controller is not None else state.depth
+        # A zero-depth probe times the drafter. Copies skip that controller's
+        # observation, so clipping one to zero would repeat the empty probe.
+        if (
+            state.copy_drafts
+            and limit == 0
+            and state.verifies_alone
+            and is_greedy
+            and sync is None
+        ):
+            limit = int(state.drafts.shape[0])
         if reads:
             sizer.interrupt()
         elif sizer is not None:

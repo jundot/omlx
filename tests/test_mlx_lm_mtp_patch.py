@@ -4398,6 +4398,46 @@ def test_first_token_streams_before_mtp_init(monkeypatch, limit, align, fail, se
     assert actual == expected
 
 
+@pytest.mark.parametrize("miss", [False, True])
+def test_block_copy_survives_zero_depth_probe(monkeypatch, miss):
+    from omlx.patches.mlx_lm_mtp import context_copy
+
+    prompt, limit = [1, 2], 30
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, [prompt], [limit])
+    model = _drafted_counting_model(5, adaptive=True)
+    drafter = model._omlx_drafter
+    drafter.context_copy = True
+    observed = []
+    verify = bg._run_verify_cycle_chain
+
+    def propose(self, limit):
+        done = len(self._ids) - len(prompt)
+        copied = list(expected[0][done : done + limit])
+        if miss and copied:
+            copied[0] = (copied[0] + 7) % 64
+        return copied
+
+    def probe(batch, state, **kwargs):
+        if state.copy_drafts:
+            state.controller.cur = 0
+        return verify(batch, state, **kwargs)
+
+    def observe(self, accepted, drafted):
+        observed.append((accepted, drafted))
+
+    monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(context_copy.ContextCopy, "observe", observe)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", probe)
+    actual, ended = generate(model, [prompt], [limit])
+    assert actual == expected
+    assert observed and all(n == 5 for _, n in observed)
+    assert all(accepted == (0 if miss else 5) for accepted, _ in observed)
+    for uid in ended:
+        assert drafter.fed[uid] == len(actual[uid])
+
+
 @pytest.mark.parametrize("wrong", [None, 0, 3])
 def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     from omlx.patches.mlx_lm_mtp import context_copy
