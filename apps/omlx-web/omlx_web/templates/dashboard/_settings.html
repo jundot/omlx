@@ -967,6 +967,17 @@
                                             role="switch"
                                             class="switch"></button>
                                 </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <div class="flex items-center gap-1"><label class="text-sm text-neutral-900">{{ t('settings.usage.upload_benchmarks') }}</label>{{ ui.hint(t('settings.usage.upload_benchmarks_hint')) }}</div>
+                                    </div>
+                                    <button type="button"
+                                            @click="globalSettings.usage.upload_benchmarks = !globalSettings.usage.upload_benchmarks"
+                                            :aria-checked="globalSettings.usage.upload_benchmarks.toString()"
+                                            aria-label="{{ t('settings.usage.upload_benchmarks') }}"
+                                            role="switch"
+                                            class="switch"></button>
+                                </div>
                             </div>
                         </div>
 

@@ -1016,7 +1016,7 @@ class TestUsageSettings:
     def test_to_dict_from_dict_round_trip(self):
         settings = UsageSettings.from_dict({"usage_history": False})
         assert settings.usage_history is False
-        assert settings.to_dict() == {"usage_history": False}
+        assert settings.to_dict() == {"usage_history": False, "upload_benchmarks": True}
         assert UsageSettings.from_dict({}).usage_history is True
 
     def test_global_settings_save_load_round_trip(self, tmp_path):
@@ -1024,8 +1024,8 @@ class TestUsageSettings:
         gs.usage.usage_history = False
         gs.save()
         data = json.loads((tmp_path / "settings.json").read_text())
-        assert data["usage"] == {"usage_history": False}
-        assert gs.to_dict()["usage"] == {"usage_history": False}
+        assert data["usage"] == {"usage_history": False, "upload_benchmarks": True}
+        assert gs.to_dict()["usage"] == data["usage"]
         restored = GlobalSettings.load(base_path=tmp_path)
         assert restored.usage.usage_history is False
 

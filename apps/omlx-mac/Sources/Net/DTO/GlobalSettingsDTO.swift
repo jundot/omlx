@@ -296,6 +296,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     /// the existing usage.sqlite3 when it is turned off.
     struct UsageSettings: Codable, Equatable, Sendable {
         let usageHistory: Bool?
+        let uploadBenchmarks: Bool?
     }
 
     /// Mirrors `omlx.settings.LoggingSettings`. Patched via the flat
@@ -406,6 +407,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// runtime; turning it off keeps the existing usage.sqlite3 so turning
     /// it back on resumes the same history.
     var usageHistory: Bool? = nil
+    var uploadBenchmarks: Bool? = nil
 
     /// Write server logs to disk. Takes effect after a server restart.
     var saveLogsToDisk: Bool? = nil

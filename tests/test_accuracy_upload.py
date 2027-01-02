@@ -15,6 +15,8 @@ from omlx.admin.accuracy_upload import (
     upload_intelligence_result,
 )
 
+pytestmark = pytest.mark.usefixtures("global_settings")
+
 
 def _question(i: int = 0, raw: str = "B", **overrides) -> dict:
     q = {
@@ -352,6 +354,19 @@ class TestUploadIntelligenceResult:
             )
 
         assert outcome == {"skipped": "min_questions"}
+        mock_to_thread.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_uploaded_when_uploads_are_off(self, global_settings):
+        global_settings.usage.upload_benchmarks = False
+        mock_to_thread = AsyncMock()
+
+        with patch("asyncio.to_thread", mock_to_thread):
+            outcome = await upload_intelligence_result(
+                MagicMock(), _ctx(), _result_data()
+            )
+
+        assert outcome == {"skipped": "disabled"}
         mock_to_thread.assert_not_awaited()
 
     @pytest.mark.asyncio

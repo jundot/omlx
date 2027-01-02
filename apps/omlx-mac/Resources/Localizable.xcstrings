@@ -4151,6 +4151,18 @@
         }
       }
     },
+    "bench.accuracy.upload.skipped_disabled" : {
+      "comment" : "Accuracy result card status when the user turned benchmark uploads off",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not uploaded (turned off in Server settings)"
+          }
+        }
+      }
+    },
     "bench.accuracy.upload.skipped_min" : {
       "comment" : "Accuracy result card status when the run was below the community upload minimum",
       "extractionState" : "manual",
@@ -11703,6 +11715,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加速标志"
+          }
+        }
+      }
+    },
+    "bench.throughput.upload.skipped.disabled" : {
+      "comment" : "Skipped-upload reason when the user turned benchmark uploads off",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Benchmark uploads are turned off in Server settings."
           }
         }
       }
@@ -37837,6 +37861,30 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "关闭：不写入任何日志文件，服务器输出会被丢弃。现有日志会保留。重启服务器后生效。"
+          }
+        }
+      }
+    },
+    "server.row.upload_benchmarks" : {
+      "comment" : "Row label for the switch that uploads benchmark results to omlx.ai",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Upload benchmark results"
+          }
+        }
+      }
+    },
+    "server.row.upload_benchmarks.sub" : {
+      "comment" : "Sublabel explaining the switch that uploads benchmark results to omlx.ai",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sends results to omlx.ai with your Mac's hardware details, the model name and an ID based on your hardware. Intelligence results include the model's answers."
           }
         }
       }

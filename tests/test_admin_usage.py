@@ -170,18 +170,23 @@ def test_global_settings_toggle_applies_at_runtime(client, tmp_path, monkeypatch
     monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
 
     current = asyncio.run(admin_routes.get_global_settings(is_admin=True))
-    assert current["usage"] == {"usage_history": True}
+    assert current["usage"] == {"usage_history": True, "upload_benchmarks": True}
 
     result = asyncio.run(
         admin_routes.update_global_settings(
-            request=admin_routes.GlobalSettingsRequest(usage_history=False),
+            request=admin_routes.GlobalSettingsRequest(
+                usage_history=False, upload_benchmarks=False
+            ),
             is_admin=True,
         )
     )
     assert result["success"] is True
     assert "usage_history" in result["runtime_applied"]
     assert gs.usage.usage_history is False
-    assert GlobalSettings.load(base_path=base_path).usage.usage_history is False
+    assert GlobalSettings.load(base_path=base_path).usage.to_dict() == {
+        "usage_history": False,
+        "upload_benchmarks": False,
+    }
     assert metrics.usage_history.enabled is False
 
     # Serving statistics keep counting; history does not.

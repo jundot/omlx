@@ -1010,20 +1010,27 @@ class UISettings:
 
 @dataclass
 class UsageSettings:
-    """Local usage history settings."""
+    """Usage history and benchmark sharing settings."""
 
     # Record hourly per-model serving aggregates to <base_path>/usage.sqlite3.
     # Turning this off stops recording; existing history is kept on disk.
     usage_history: bool = True
+    upload_benchmarks: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
-        return {"usage_history": self.usage_history}
+        return {
+            "usage_history": self.usage_history,
+            "upload_benchmarks": self.upload_benchmarks,
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UsageSettings:
         """Create from dictionary."""
-        return cls(usage_history=data.get("usage_history", True))
+        return cls(
+            usage_history=data.get("usage_history", True),
+            upload_benchmarks=data.get("upload_benchmarks", True),
+        )
 
 
 @dataclass
