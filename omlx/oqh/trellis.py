@@ -568,6 +568,8 @@ def _activation(experts: nn.Module) -> tuple:
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
         return ("situ", float(module.beta), float(module.linear_beta))
     if hasattr(module, "limit"):
+        if getattr(module, "clamp_after_silu", False):
+            return ("silu_post_clamp", float(module.limit))
         return ("silu",) if module.limit is None else ("silu", float(module.limit))
     raise ValueError(
         f"oQh trellis experts do not support the activation {type(module).__name__}"
