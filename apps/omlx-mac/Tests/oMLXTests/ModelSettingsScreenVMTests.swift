@@ -985,6 +985,23 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(object?["deepseek_v41_ced_prefill_enabled"] as? Bool, true)
     }
 
+    func testHy4SsdNgramOffloadLoadsAndSaves() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+
+        await vm.load(modelID: "hy4", client: client)
+        XCTAssertTrue(vm.ssdNgramOffloadSupported)
+        XCTAssertTrue(vm.ssdNgramOffload)
+
+        vm.ssdNgramOffload = false
+        await vm.save(.ssdNgramOffload, client: client)
+        XCTAssertNil(vm.lastError)
+    }
+
     func testUndoingAnEditClearsTheUnsavedState() {
         let vm = ModelSettingsScreenVM()
         vm.resetWorkingBaseline()
@@ -1189,8 +1206,8 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
             let body: Data
             switch path {
             case "/admin/api/models":
-                body = Data(#"{"models":[{"id":"m","loaded":false,"is_loading":false,"estimated_size":0,"config_model_type":"qwen3_5","settings":{"mtp_enabled":true}}]}"#.utf8)
-            case "/admin/api/models/m/profiles":
+                body = Data(#"{"models":[{"id":"m","loaded":false,"is_loading":false,"estimated_size":0,"config_model_type":"qwen3_5","settings":{"mtp_enabled":true}},{"id":"hy4","loaded":false,"is_loading":false,"estimated_size":0,"config_model_type":"hy_v4_flash","hy4_engram_ssd_offload_supported":true,"settings":{"hy4_engram_ssd_offload":true}}]}"#.utf8)
+            case "/admin/api/models/m/profiles", "/admin/api/models/hy4/profiles":
                 body = Data(#"{"profiles":[]}"#.utf8)
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
@@ -1213,6 +1230,13 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
                 defer { stream.close() }
                 let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: stream) as? [String: Any])
                 XCTAssertTrue(!settings.isEmpty && settings.values.allSatisfy { $0 is NSNull })
+                body = Data(#"{"status":"ok"}"#.utf8)
+            case "/admin/api/models/hy4/settings":
+                let stream = try XCTUnwrap(request.httpBodyStream)
+                stream.open()
+                defer { stream.close() }
+                let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: stream) as? [String: Any])
+                XCTAssertEqual(settings as? [String: Bool], ["hy4_engram_ssd_offload": false])
                 body = Data(#"{"status":"ok"}"#.utf8)
             case "/admin/api/models/m/settings":
                 status = 400
