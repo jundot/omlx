@@ -67,6 +67,29 @@ def find_lone_surrogate(value: Any, path: str = "") -> str | None:
     return None
 
 
+def find_invalid_text_part(value: Any, path: str = "") -> str | None:
+    """Return the path of the first text part whose text key is not a string."""
+    if isinstance(value, dict):
+        if (
+            value.get("type") == "text"
+            and "text" in value
+            and not isinstance(value["text"], str)
+        ):
+            return path or "body"
+        for key, item in value.items():
+            found = find_invalid_text_part(
+                item, f"{path}.{key}" if path else str(key)
+            )
+            if found:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            found = find_invalid_text_part(item, f"{path}[{i}]")
+            if found:
+                return found
+    return None
+
+
 def uses_native_reasoning_content(
     model_name: str | None = None,
     *,

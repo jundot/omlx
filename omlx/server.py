@@ -229,6 +229,7 @@ from .api.utils import (
     detect_and_strip_partial,
     extract_multimodal_content,
     extract_text_content,
+    find_invalid_text_part,
     find_lone_surrogate,
     has_nonleading_system_message,
     merge_reasoning_effort_chat_template_kwargs,
@@ -1829,6 +1830,18 @@ def _reject_lone_surrogates(request: BaseModel) -> None:
         raise InvalidRequestError(
             f"Invalid string in '{field}': unpaired UTF-16 surrogate "
             "(text was likely truncated through an emoji)",
+            field=field,
+        )
+
+
+def _reject_invalid_text_parts(request: BaseModel) -> None:
+    # A text part without a string text value reaches content extraction as
+    # None and crashes the join there, so reject it at the request boundary.
+    field = find_invalid_text_part(request.model_dump())
+    if field:
+        raise InvalidRequestError(
+            f"Invalid content part in '{field}': "
+            "text parts must include a string 'text' value",
             field=field,
         )
 
@@ -4890,6 +4903,7 @@ async def create_systemone(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
 
     # Tokenize and preprocess images before the keepalive response starts, so
     # request errors keep their real status codes.
@@ -5018,6 +5032,7 @@ async def create_decisions(
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
 
     # The lease keeps the model loaded until the response is sent.
     lease = _LLMEngineLease(http_request=http_request)
@@ -5148,6 +5163,7 @@ async def create_completion(
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
     unsupported = [
         name
         for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
@@ -5627,6 +5643,7 @@ async def create_chat_completion(
     ```
     """
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
     # Log incoming request summary at debug, message content at trace
     logger.debug(
         f"Chat completion request received: model={request.model}, "
@@ -8867,6 +8884,7 @@ async def create_anthropic_message(
     Streaming is supported with `stream: true`.
     """
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
     logger.debug(
         f"Anthropic Messages request: model={request.model}, "
         f"messages={len(request.messages)}, stream={request.stream}, "
@@ -9163,6 +9181,7 @@ async def count_anthropic_tokens(
     This is compatible with Anthropic's token counting API.
     """
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -9356,6 +9375,7 @@ async def tokenize(
     ``max_model_len`` is the per-input limit /v1/embeddings truncates at.
     """
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
     if isinstance(request, TokenizeChatRequest):
         if request.chat_template is not None:
             raise InvalidRequestError(
@@ -9507,6 +9527,7 @@ async def create_response(
 ):
     """Create a response (OpenAI Responses API)."""
     _reject_lone_surrogates(request)
+    _reject_invalid_text_parts(request)
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
