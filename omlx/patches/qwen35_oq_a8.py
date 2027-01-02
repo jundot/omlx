@@ -362,13 +362,12 @@ def oq_a8_linear(linear: Any, x: mx.array) -> mx.array:
 
 
 def _shape_eligible(x: mx.array, config: OqA8Config) -> bool:
-    # Decode is out of scope for version 1; the kernel is built for
-    # prefill and the tiles start at 32 rows.
     if x.ndim < 2 or x.dtype not in (mx.float16, mx.bfloat16):
         return False
     if verify_is_armed():
         return False
-    if x.shape[-2] <= 1 or x.shape[-2] < config.min_tokens:
+    # Invariant: x.shape[-2] <= 1 keeps single-token batched decode on decode kernels.
+    if x.shape[-2] <= 1 or (x.size // x.shape[-1]) < config.min_tokens:
         return False
     return x.shape[-1] % _GROUP_SIZE == 0
 
@@ -464,6 +463,7 @@ _MLP_TARGETS = (
     ("mlx_vlm.models.qwen3_5.language", "Qwen3_5MLP"),
     ("mlx_vlm.models.qwen3_5_moe.language", "Qwen3_5MLP"),
     ("mlx_lm.models.qwen3_5", "MLP"),
+    ("mlx_lm.models.qwen3_next", "Qwen3NextMLP"),
 )
 
 
@@ -494,7 +494,7 @@ def _make_patched_mlp(orig_call):
             config is None
             or x.ndim < 3
             or x.shape[-2] <= 1
-            or x.shape[-2] < config.min_tokens
+            or (x.size // x.shape[-1]) < config.min_tokens
         ):
             return orig_call(self, x, *args, **kwargs)
         target_verify = bool(kwargs.get("target_verify", False))
@@ -592,7 +592,7 @@ def _make_patched_muse_attention(orig_call):
             config is None
             or x.ndim < 3
             or x.shape[-2] <= 1
-            or x.shape[-2] < config.min_tokens
+            or (x.size // x.shape[-1]) < config.min_tokens
         ):
             return orig_call(self, x, mask=mask, cache=cache)
         o_plan = classify_linear(self.o_proj)
