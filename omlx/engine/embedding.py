@@ -19,6 +19,7 @@ import mlx.core as mx
 
 from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from ..patches.trusted_remote_code import remote_code_trust
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
 from .transformers_engine import TorchEmbeddingModel
@@ -148,7 +149,8 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             audio_max_seconds=self._audio_max_seconds,
         )
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._executor(), self._model.load)
+        load = remote_code_trust(self._trust_remote_code)(self._model.load)
+        await loop.run_in_executor(self._executor(), load)
         logger.info(f"Embedding engine started: {self._model_name}")
 
     async def stop(self) -> None:

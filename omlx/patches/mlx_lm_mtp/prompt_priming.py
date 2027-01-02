@@ -1028,12 +1028,13 @@ def retain_batch_head_history(batch, owner):
 
 
 def retain_parked_head_history(
-    model, uid, mtp_cache, folded, pending_hidden, cache, plan
+    model, uid, mtp_cache, folded, pending_hidden, cache, plan, fail_closed=False
 ):
-    """Keep a parked singleton's committed head history for its re-entry probe.
+    """Keep a singleton's committed head history across a handoff.
 
-    ``pending_hidden`` is the head input of the token the park handoff just
-    fed, so the next ordinary decode token continues the same timeline.
+    ``pending_hidden`` is the head input of the token the handoff just fed,
+    or None when that token is still the next ordinary input. ``fail_closed``
+    drops the history on a broken timeline instead of stopping decode.
     """
     host, registry = _owned(model, create=True)
     anchor = _anchor(cache)
@@ -1045,6 +1046,7 @@ def retain_parked_head_history(
         folded=folded,
         expected_offset=anchor.offset,
         deferred_pairs=[],
+        decode_deferred=fail_closed,
     )
     registry.uids[uid] = (ctx, plan)
 

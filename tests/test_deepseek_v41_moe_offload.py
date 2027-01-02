@@ -166,6 +166,7 @@ def test_lightning_mtp_offload_conflict_is_family_aware():
     validate_moe_expert_offload(settings, model_type="qwen4_exp")
     validate_moe_expert_offload(settings, model_type="inkling2_loop")
     validate_moe_expert_offload(settings, model_type="mistral_large5")
+    validate_moe_expert_offload(settings, model_type="bailing_moe_v3_vl")
     validate_moe_expert_offload(settings, model_type=None)
     with pytest.raises(ValueError, match="MoE expert offload cannot"):
         validate_moe_expert_offload(settings, model_type="qwen3_5")
@@ -535,6 +536,24 @@ def test_restore_slots_grows_back_and_refills_on_misses(tmp_path):
             reference(x, idx, weights).view(mx.uint16),
         )
         assert set(slots.slot_of) == {0, 1, 2, 3, 4, 5}
+    finally:
+        plan.close()
+
+
+def test_in_place_release_after_restore_frees_active_memory(tmp_path):
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.75)
+    slots = disk.slots
+    try:
+        slots.ensure_ids([0, 1, 2, 3, 4, 5])
+        slots.release_slots(3)
+        slots.restore_slots()
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        freed = slots.release_slots(3)
+        mx.synchronize()
+        mx.clear_cache()
+        assert before - mx.get_active_memory() >= freed
     finally:
         plan.close()
 

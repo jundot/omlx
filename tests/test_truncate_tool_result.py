@@ -15,6 +15,7 @@ from omlx.api.anthropic_utils import (
     _extract_tool_result_content,
     truncate_tool_result,
 )
+from omlx.api.utils import extract_harmony_messages
 
 
 # =============================================================================
@@ -194,6 +195,27 @@ class TestExtractToolResultContent:
         ]
         result = _extract_tool_result_content(content)
         assert result == "hello\nworld"
+
+    @pytest.mark.parametrize(
+        "source,expected",
+        [
+            (
+                {"type": "text", "media_type": "text/plain", "data": "hello"},
+                "[Document: notes]\nhello\ndone",
+            ),
+            (
+                {"type": "text", "media_type": "text/plain", "data": ""},
+                "[Document: notes (empty)]\ndone",
+            ),
+            (None, "done"),
+        ],
+    )
+    def test_list_content_document(self, source, expected):
+        content = [
+            {"type": "document", "source": source, "title": "notes"},
+            {"type": "text", "text": "done"},
+        ]
+        assert _extract_tool_result_content(content) == expected
 
     def test_list_content_with_truncation(self, tokenizer):
         """List content exceeding limit is truncated after extraction."""
@@ -399,6 +421,14 @@ class TestOpenAITruncation:
         # Non-JSON content stays as string
         assert isinstance(content, str)
         assert "<truncated " in content
+
+    def test_extract_harmony_messages_keeps_parsed_number(self, tokenizer):
+        result = extract_harmony_messages(
+            [{"role": "tool", "tool_call_id": "c1", "content": 42}],
+            max_tool_result_tokens=5,
+            tokenizer=tokenizer,
+        )
+        assert result[0]["content"] == 42
 
     def test_extract_harmony_messages_json_truncation_wrapped(self, tokenizer):
         """JSON tool results should be wrapped in dict when truncated (Harmony)."""

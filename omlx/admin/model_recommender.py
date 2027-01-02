@@ -23,7 +23,11 @@ from huggingface_hub.utils import build_hf_headers, hf_raise_for_status
 
 from .. import settings as _settings
 from ..cluster.planner import _config_int, _kv_bytes_per_token_per_layer
-from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from ..model_settings import (
+    LINEAR_ATTENTION_LAYER_TYPES,
+    QWEN4_EXP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
+)
 from ..process_memory_enforcer import (
     _PREFILL_HEADROOM_SAFETY,
     _wired_limit_suggestion_bytes,
@@ -735,7 +739,7 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
     per_token = 0
     fixed = 0
     for layer_type in layer_types:
-        if layer_type == "linear_attention":
+        if layer_type in LINEAR_ATTENTION_LAYER_TYPES:
             continue
         if layer_type == "sliding_attention" and window > 0:
             fixed += window * sliding_heads * sliding_dim * 4

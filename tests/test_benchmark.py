@@ -964,6 +964,23 @@ class TestBenchmarkEngineSelection:
         assert [r["test_type"] for r in run.results] == ["single"]
 
     @pytest.mark.asyncio
+    async def test_cluster_run_completes_without_uploading(self):
+        engine = _FakeBenchEngine()
+        engine.deployment = object()
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(model_id="test-model", prompt_lengths=[1024]),
+        )
+        upload = AsyncMock()
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", upload):
+            await run_benchmark(run, _FakeBenchEnginePool(engine=engine))
+
+        assert run.status == "completed"
+        upload.assert_not_awaited()
+        assert run.upload_state["skipped_reason"] == "cluster"
+
+    @pytest.mark.asyncio
     async def test_diffusion_warmup_uses_benchmark_generation_length(self):
         class FakeDiffusionEngine(_FakeBenchEngine):
             is_diffusion_model = True

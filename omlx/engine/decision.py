@@ -29,6 +29,7 @@ from ..models.hindsight import HindsightModel
 from ..models.nemotron_decision import NemotronDecisionModel
 from ..models.openjev import OpenJevModel
 from ..models.pplx_decider import PplxDeciderModel
+from ..patches.trusted_remote_code import remote_code_trust
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
@@ -111,7 +112,8 @@ class DecisionEngine(BaseNonStreamingEngine):
             self._model_name, trust_remote_code=self._trust_remote_code
         )
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(get_mlx_executor(), model.load)
+        load = remote_code_trust(self._trust_remote_code)(model.load)
+        await loop.run_in_executor(get_mlx_executor(), load)
         if self._prefix_cache_enabled and isinstance(model, ClefModel | OpenJevModel):
             model.backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
         self._model = model

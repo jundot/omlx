@@ -28,7 +28,7 @@ DEFAULT_MAX_VIDEO_FRAMES = 16
 # torch-free Qwen3-VL video processor turns a clip into pixel_values_videos +
 # video_grid_thw and renders the per-patch timestamps into the prompt.
 NATIVE_VIDEO_MODEL_TYPES = frozenset(
-    {"qwen3_5", "qwen3_5_moe", "qwen4_moe", "muse_glimmer"}
+    {"qwen3_5", "qwen3_5_moe", "qwen4_moe", "agnes_moe", "muse_glimmer"}
 )
 # Upper bound on sampled frames per clip (default sampling is 2 fps). Frames are
 # decoded at source resolution before resizing, so this bounds host memory

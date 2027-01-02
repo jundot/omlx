@@ -554,6 +554,8 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
         "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
         "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
         "Jundot/gemma-4-26B-A4B-it-oQ6e-mtp",
+        "rbourgeat/Agnes-3.1-Pro-oQ4e",
+        "Agnes-AI/Agnes-3.1-Flash",
     ],
 )
 def test_leading_models_keep_quoted_think_tags_in_the_answer(name):

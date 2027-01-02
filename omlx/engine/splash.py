@@ -47,6 +47,7 @@ from transformers import AutoTokenizer
 from ..api.utils import _consolidate_system_messages, has_nonleading_system_message
 from ..exceptions import InvalidRequestError, RequestAbortedError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
+from ..model_discovery import _vision_weight_bytes
 from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
 from ..oqh.format import TRELLIS_VERSION, is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
@@ -296,7 +297,7 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "head_dim": 128,
     },
     _NEMOCHONK_FAMILY: {
-        "model_type": "nemochonk",
+        "model_type": frozenset({"nemochonk", "mistral_large5"}),
         "max_position_embeddings": _NEMOCHONK_CONTEXT,
         "hidden_size": 3072,
         "num_hidden_layers": 40,
@@ -320,7 +321,7 @@ _FAMILY_VERSIONS = {
 }
 _MLX_FAMILY_VERSIONS = {"Flint": (1, 7, 1)}
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
-_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _NEMOCHONK_FAMILY})
+_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset(
@@ -621,6 +622,8 @@ def _experts_problem(family: str, text: dict, gguf: bool, binary: SplashBinary) 
     count, or ""."""
     full = SPLASH_FAMILIES[family].get("num_experts")
     experts = text.get("num_experts")
+    if experts is None:
+        experts = text.get("n_routed_experts")
     if full is None or experts in (None, full):
         return ""
     if not gguf:
@@ -726,11 +729,12 @@ def _quantization_problem(config: dict, binary: SplashBinary, family: str) -> st
 def _is_splash_draft(draft: dict, text: dict) -> bool:
     architectures = draft.get("architectures") or []
     target_layers = text.get("num_hidden_layers")
+    family = splash_family({"text_config": text})
     if text.get("model_type") == _INKLING2_TEXT_TYPE:
         target_layers = _INKLING2_LAYER_VISITS
-    elif splash_family({"text_config": text}) == _QWEN4_FAMILY:
+    elif family == _QWEN4_FAMILY:
         target_layers = None
-    elif text.get("model_type") == "nemochonk":
+    elif family == _NEMOCHONK_FAMILY:
         target_layers = _NEMOCHONK_DRAFT_TARGET_LAYERS
     return (
         "DFlash2DraftModel" in architectures
@@ -815,8 +819,7 @@ def _check_model(
         return "failed to read config.json"
     family = splash_family(config)
     if family is None:
-        *others, last = SPLASH_FAMILIES
-        return f"Splash serves {', '.join(others)} and {last} only"
+        return "Available only for models Splash supports"
     text = _text_config(config) or {}
     source = _gguf_source(config)
     minimum = _FAMILY_VERSIONS.get(family)
@@ -933,7 +936,9 @@ def _splash_projector_rank(name: str) -> int:
     return len(_SPLASH_PROJECTOR_ORDER)
 
 
-def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
+def _weight_bytes(
+    path: Path, splash_version: str | None = None, language_only: bool = False
+) -> int:
     """Bytes of the weights Splash loads: the safetensors, or for a GGUF its
     file and the projector Splash pairs it with."""
     config = _read_config(path) or {}
@@ -947,10 +952,13 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     if source is None:
         nested = sum((path / name).stat().st_size for name in _nested_shards(path))
         size = _safetensors_bytes(path) + nested
+        if language_only:
+            size -= _vision_weight_bytes(path, config.get("model_type", ""))
         table = qwen4_exp_residency_estimate(path).ple_bytes if streams_ple else 0
     else:
         projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
-        loaded = projectors[:1] if splash_has_vision(config) else []
+        vision = splash_has_vision(config) and not language_only
+        loaded = projectors[:1] if vision else []
         parts = source.get("parts") or []
         size = sum((path / name).stat().st_size for name in [*parts, *loaded])
         table = (
@@ -985,6 +993,7 @@ def splash_memory_estimate(
     max_context: int | None,
     kv_format: str,
     splash_version: str | None = None,
+    language_only: bool = False,
 ) -> int:
     """Memory for Splash to hold ``max_context`` tokens of context.
 
@@ -993,13 +1002,15 @@ def splash_memory_estimate(
     for image input. Splash's context limit is its whole KV pool, and
     concurrent requests that outgrow the pool wait for pages, so one window
     is enough. Splash spends a larger budget on its prefix cache.
+    ``language_only`` leaves the vision tower out.
     """
     path = Path(model_path)
     text = _text_config(_read_config(path) or {}) or {}
     context = max_context or SPLASH_NATIVE_CONTEXT
     kv = _kv_bytes_per_token(text, kv_format) * context
     draft = int(_safetensors_bytes(draft_path) * _DRAFT_LOAD_RATIO)
-    return _weight_bytes(path, splash_version) + draft + _RUNTIME_RESERVE_BYTES + kv
+    weights = _weight_bytes(path, splash_version, language_only)
+    return weights + draft + _RUNTIME_RESERVE_BYTES + kv
 
 
 # -- model staging -------------------------------------------------------------
@@ -1460,6 +1471,7 @@ class SplashOptions:
     sparse_kv_memory_bytes: int = 0
     strict_thinking: bool = False
     exact_cached_states: bool = False
+    language_only: bool = False
     lora_adapter: str | None = None
 
 
@@ -1509,7 +1521,9 @@ class SplashEngine(BaseEngine):
         self._status: dict[str, Any] | None = None
         self._status_task: asyncio.Task | None = None
         self._status_refresh: asyncio.Task | None = None
-        self._vision = splash_has_vision(_read_config(self._path) or {})
+        self._vision = not options.language_only and splash_has_vision(
+            _read_config(self._path) or {}
+        )
 
     # -- identity ------------------------------------------------------------------
 
@@ -1631,7 +1645,6 @@ class SplashEngine(BaseEngine):
         if model != self._repo_id:
             command += ["--served-model-name", self._repo_id]
         if not self._vision:
-            # Text-only checkpoint: skip Splash's vision preparation.
             command.append("--language-only")
         # Without a limit Splash fits its context to the memory budget; a
         # limit the budget cannot hold makes it refuse to start.
@@ -2098,6 +2111,13 @@ class SplashEngine(BaseEngine):
             )
         return ids
 
+    def prepare_chat_prompt(
+        self, messages, tools=None, chat_template_kwargs=None
+    ) -> tuple[str, list[int]] | None:
+        """The rendered prompt ids, or None when the template cannot render."""
+        ids = self._chat_prompt_ids(messages, tools, chat_template_kwargs)
+        return None if ids is None else ("", ids)
+
     def count_chat_tokens(
         self, messages, tools=None, chat_template_kwargs=None, is_partial=None
     ) -> int:
@@ -2265,7 +2285,9 @@ class SplashEngine(BaseEngine):
 
     def _weights_bytes(self) -> int:
         if self._weights_size is None:
-            self._weights_size = _weight_bytes(self._path, self._target.binary.version)
+            self._weights_size = _weight_bytes(
+                self._path, self._target.binary.version, self._options.language_only
+            )
         return self._weights_size
 
     def _reported_memory(self, key: str) -> int:

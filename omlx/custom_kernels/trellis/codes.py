@@ -307,6 +307,7 @@ inline uint f2bf(float f) {
     return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
 }
 
+template <int Width = 128>
 inline void fwht128_simd(thread float* z, uint lane) {
     float a, b;
     a = z[0]; b = z[1]; z[0] = a + b; z[1] = a - b;
@@ -314,7 +315,7 @@ inline void fwht128_simd(thread float* z, uint lane) {
     a = z[0]; b = z[2]; z[0] = a + b; z[2] = a - b;
     a = z[1]; b = z[3]; z[1] = a + b; z[3] = a - b;
     #pragma unroll
-    for (uint dl = 1; dl < 32u; dl <<= 1) {
+    for (uint dl = 1; dl < 32u && dl * 4 < Width; dl <<= 1) {
         const bool up = (lane & dl) != 0u;
         #pragma unroll
         for (int q = 0; q < 4; ++q) {

@@ -28,9 +28,11 @@ from .kernels import (
     packed_index_scores_rows,
     packed_index_topk,
 )
+from ...custom_kernels.trellis.moe import MoEBlock
 from ...oqh.modules import exact_rows
 from ...oqh.trellis import TrellisExperts, TrellisLinear
 from .activation import rope_activation
+from .packed_kv import normed_kv_rows
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
 
@@ -231,6 +233,8 @@ def _trellis_proj(proj, x, exact):
 
 def _trellis_q(att, qr, cos, sin, c, exact=False):
     r_n = qr.shape[0]
+    if exact and DN.nax_enabled():
+        return att.wq_b.nax_rope_rows(qr, cos, sin, c.head_dim)
     q = _trellis_proj(att.wq_b, qr, exact).reshape(1, r_n, c.n_heads, c.head_dim)
     return rope_activation(q, cos.reshape(r_n, -1), sin.reshape(r_n, -1)).reshape(r_n, -1)
 
@@ -258,7 +262,7 @@ def _rows_exact(exact):
     return exact_rows() if exact else contextlib.nullcontext()
 
 
-def _q_kv_nb(att, x, xq, cos, sin, c, mma, exact):
+def _q_kv_nb(att, x, xq, cos, sin, c, mma, exact, beside):
     if isinstance(att.wq_a, TrellisLinear):
         with _rows_exact(exact):
             qa, kv_in, sums = att.wq_a(x), att.wkv(x), None
@@ -266,6 +270,8 @@ def _q_kv_nb(att, x, xq, cos, sin, c, mma, exact):
         qa, kv_in, *sums = DN.gemv_pair_nax(xq, att.wq_a, att.wkv, sums=True)
     else:
         (qa, kv_in), sums = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma), None
+    # mlx: what an output needs is launched by its distance to it, so these run beside wq_a.
+    qa, kv_in = mx.depends([qa, kv_in], beside)
     if sums is None:
         return attn_mid_nb(att, qa, kv_in, cos, sin, c)
     packed = DL.kernel("kv_row_b")(
@@ -293,15 +299,17 @@ def _out_nb(att, oq, c, tiles, mma, exact):
     return _trellis_out(att, oq, c, tiles, exact)
 
 
-def _ffn_nb(blk, normed, c, tiles, beside=()):
+def _ffn_nb(blk, normed, c, tiles, coef, sums):
     x, xq = _norm_quant(*normed)
     if isinstance(blk.ffn.experts, TrellisExperts):
-        idx, w = DM.route(blk.ffn, x, c)
-        f, routed = blk.ffn.trellis_block()(x, idx, w), None
+        block, (idx, w) = blk.ffn.trellis_block(), DM.route(blk.ffn, normed, c)
+        if blk._tensor_group is None and isinstance(block, MoEBlock):
+            return None, block.contributions(x, idx, w.astype(x.dtype), sums)
+        f, routed = block(x, idx, w), None
     else:
         # mlx: a launch waits for the whole command buffer that made its input.
         own_xq = _norm_quant(*normed)[1]
-        f, routed, *_ = DM.decode_moe_parts(blk.ffn, x, c, mma=tiles, xq=xq, normed=normed, own_xq=own_xq, beside=beside)
+        f, routed, *_ = DM.decode_moe_parts(blk.ffn, x, c, mma=tiles, xq=xq, normed=normed, own_xq=own_xq, beside=(coef,))
     if blk._tensor_group is None:
         return f, routed
     return blk.sum_ranks(DM.whole_output(f, routed)), None
@@ -470,6 +478,8 @@ def _index_queries(idx, x, qr, positions):
     scale = c.index_head_dim**-0.5 * c.index_n_heads**-0.5
     cos, sin = _cos_sin_nb(c, True, positions)
     q = q_proj.reshape(1, r_n, c.index_n_heads, c.index_head_dim)
+    if mx.default_device() == mx.gpu and q.dtype == w_proj.dtype == x.dtype == mx.bfloat16:
+        return index_rows_nax.index_query(q, w_proj.reshape(1, r_n, -1), cos, sin, scale)
     q = quantize_activation(rope_activation(q, cos, sin), bits=4)
     weights = (w_proj * mx.array(scale, mx.float32)).astype(x.dtype).astype(mx.float32)
     return q, weights
@@ -551,14 +561,21 @@ def _cached_rows(att, kv, gate, first, dtype):
     r = comp.ratio
     positions = range(first * r, first * r + kv.shape[1], r)
     cos, sin = _cos_sin_nb(c, True, positions)
-    if gate is not None:
-        shape = (1, -1, r, kv.shape[-1])
-        kv = mx.sum(kv.reshape(shape) * mx.softmax(gate.reshape(shape), axis=2), axis=2).astype(dtype)
-    latent = comp.norm(kv)
-    rows = pack_activation(rope_activation(latent, cos, sin), bits=4, group_size=16, e4m3_scale=True)
+    latent, rows = _normed_rows(kv, gate, r, comp.norm, cos, sin, dtype, 16, True)
     if idx is None:
         return rows, None
-    return rows, pack_activation(rope_activation(idx.k_norm(_index_wk(idx, latent)), cos, sin), bits=4)
+    return rows, _normed_rows(_index_wk(idx, latent), None, 1, idx.k_norm, cos, sin, dtype, 32, False)[1]
+
+
+def _normed_rows(kv, gate, ratio, norm, cos, sin, dtype, group_size, e4m3_scale):
+    width, normed = kv.shape[-1], kv.dtype if gate is None else dtype
+    if mx.default_device() == mx.gpu and normed == mx.bfloat16 and width % 128 == 0:
+        return normed_kv_rows(kv, gate, ratio, norm, cos, sin, group_size, e4m3_scale)
+    if gate is not None:
+        shape = (1, -1, ratio, width)
+        kv = mx.sum(kv.reshape(shape) * mx.softmax(gate.reshape(shape), axis=2), axis=2).astype(dtype)
+    latent = norm(kv)
+    return latent, pack_activation(rope_activation(latent, cos, sin), 4, group_size, e4m3_scale)
 
 
 def tensor_unit_rows(p, x):
@@ -607,9 +624,9 @@ def _index_block(idx, x, qr, keys, cache, shared, start, ratio):
         if layer == c.candidate_source_layer:
             # A token that sees fewer blocks than the block gets leading -1 slots; they
             # only add -inf candidates and keep the order of the others.
-            shared["block_candidates"] = blocks
+            shared["block_candidates"] = idx.candidate_rows(blocks)
         return ids
-    candidates = idx.candidate_rows(shared["block_candidates"])
+    candidates = shared["block_candidates"]
     scores = packed_index_scores(q, key, weights, start, ratio, candidates)
     return index_select(scores, c.index_topk, candidates)
 
@@ -708,6 +725,8 @@ def compress_index_block(att, x, qr, cache, shared, start, c):
         shared["block_kv"] = cache[2] = growth.append(cache, 2, shared["block_kv"], rows, start // ratio)
     kv, idx = shared["block_kv"], shared["block_idx"]
     mx.async_eval(kv, idx)
+    if layer == c.candidate_source_layer:
+        mx.async_eval(shared["block_candidates"])
     shared["block_parts"] = [(kv, idx[:, j : j + 1]) for j in range(r_n)]
     return shared["block_parts"]
 
@@ -751,16 +770,13 @@ def decode_attention(att, x, xq, cache, shared, start, c):
 MAX_BATCH = DN.MAX_ROWS
 
 
-def _slots(out, routed):
-    return 0 if routed is None else routed.size // out.size
-
-
 def _expand(residual, c):
     res, coef, out, routed = residual
-    n, hc, dim, posted = res.shape[0], c.hc_mult, c.dim, out is not None
+    n, hc, dim, posted = res.shape[0], c.hc_mult, c.dim, out is not None or routed is not None
     h, y, sums = DL.kernel("expand_b")(
-        inputs=[res, coef, out if posted else _dummy(mx.bfloat16), _dummy(mx.float32) if routed is None else routed],
-        template=[("HC", hc), ("DIM", dim), ("MIX", (2 + hc) * hc), ("POST", posted), ("PART", _slots(out, routed))],
+        inputs=[res, coef, _dummy(mx.bfloat16) if out is None else out, _dummy(mx.float32) if routed is None else routed],
+        template=[("HC", hc), ("DIM", dim), ("MIX", (2 + hc) * hc), ("POST", posted), ("SUB", out is not None),
+                  ("PART", 0 if routed is None else routed.size // (n * dim))],
         grid=(dim // 4, n, 1), threadgroup=(64, 1, 1),
         output_shapes=[(n, hc * dim) if posted else (1,), (n, dim), (n, dim // 32)],
         output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
@@ -785,9 +801,8 @@ def _turn(norm, residual, c):
 
 
 def _q_kv_mixes(blk, x, xq, h, cos, sin, c, mma, exact):
-    sums, (qr, qrq, packed) = _mix_sums(blk, "attn", c, h), _q_kv_nb(blk.attn, x, xq, cos, sin, c, mma, exact)
-    # mlx: what an output needs is launched by its distance to it, so these run beside wq_a and wq_b.
-    qr, qrq = mx.depends([qr, qrq], sums)
+    sums = _mix_sums(blk, "attn", c, h)
+    qr, qrq, packed = _q_kv_nb(blk.attn, x, xq, cos, sin, c, mma, exact, sums)
     coef = _mix_coef(blk, "attn", c, sums)
     q = mx.depends(_q_nb(blk.attn, qr, qrq, cos, sin, c, mma, exact), coef)
     return q, qr, packed, coef
@@ -1089,8 +1104,9 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
 
 
 def _ffn_half(blk, normed, h, c, tiles, shape, shared):
-    coef = _mixes(blk, "ffn", c, h)
-    return hand_on((h, coef, *_ffn_nb(blk, normed, c, tiles, (coef,))), shape, shared, c)
+    sums = _mix_sums(blk, "ffn", c, h)
+    coef = _mix_coef(blk, "ffn", c, sums)
+    return hand_on((h, coef, *_ffn_nb(blk, normed, c, tiles, coef, sums)), shape, shared, c)
 
 
 def decode_block_verify(blk, h, pre, cache, shared, start, c):
