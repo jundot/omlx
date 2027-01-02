@@ -11,6 +11,7 @@ contract (dict tool arguments, to=self reasoning, reasoning_strength).
 from __future__ import annotations
 
 import importlib
+import weakref
 from pathlib import Path
 
 import pytest
@@ -1269,6 +1270,52 @@ def test_span_attention_reads_the_keys_of_each_packed_rows_request(
     assert mx.allclose(gated, want, rtol=2**-5, atol=0)
 
 
+@pytest.mark.parametrize("layer", [0, 1])
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
+@pytest.mark.parametrize("batch", [1, 3])
+def test_batched_verify_qk_exact(applied, monkeypatch, layer, dtype_name, batch):
+    from types import SimpleNamespace
+
+    if not span_attention.available():
+        pytest.skip("needs NAX")
+    lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    args = _tiny_config().text_config
+    args.head_dim = 128
+    args.num_attention_heads = 32
+    args.layer_rope_theta = [500000.0, 0]
+    args.qk_scale_factor = 3.87
+    dtype = getattr(mx, dtype_name)
+    mx.random.seed(22)
+    attention = lang.Attention(args, layer)
+    attention.set_dtype(dtype)
+    x = mx.random.normal((batch, 9, args.hidden_size)).astype(dtype)
+    cache = SimpleNamespace(
+        offset=mx.array([34, 151, 64000])[:batch], update_and_fetch=lambda k, v: (k, v)
+    )
+    seen = []
+
+    def capture(q, k, v, **kwargs):
+        seen.append((q, k))
+        return q
+
+    monkeypatch.setattr(lang, "_attention_sdpa", capture)
+    monkeypatch.setattr(lang, "is_verify_armed", lambda: False)
+    attention(x, cache=cache)
+    calls = []
+    fused = norm_kernels.queries_keys
+
+    def record(*args):
+        calls.append(args[0].shape)
+        return fused(*args)
+
+    monkeypatch.setattr(norm_kernels, "queries_keys", record)
+    monkeypatch.setattr(lang, "is_verify_armed", lambda: True)
+    attention(x, cache=cache)
+    assert calls == [(batch, 9, 4096)]
+    for actual, expected in zip(seen[1], seen[0], strict=True):
+        assert mx.array_equal(actual, expected).item()
+
+
 @pytest.mark.parametrize("theta", [500000.0, 0])
 def test_queries_and_keys_of_packed_rows_match_the_separate_ops(applied, theta):
     if mx.default_device() != mx.gpu:
@@ -1504,3 +1551,32 @@ def test_image_prompt_keeps_the_text_prompt_tokens(
 
     assert text["input_ids"].tolist() == [[0, 4]]
     assert image["input_ids"].tolist() == [[0, 4, 1, 2, 3]]
+
+
+def test_batched_mlp_releases_original_codes_and_restores(applied, monkeypatch):
+    if not span_attention.available():
+        pytest.skip("needs NAX")
+    lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    args = _tiny_config().text_config
+    args.hidden_size = 1024
+    args.intermediate_size = 2048
+    mlp = lang.MLP(args)
+    mlp.set_dtype(mx.bfloat16)
+    lang.nn.quantize(mlp, group_size=128, bits=4)
+    inputs = mx.random.normal((2, 9, 1024)).astype(mx.bfloat16)
+    expected = mlp(inputs)
+    single = mlp(inputs[:1])
+    mx.eval(expected, single)
+    monkeypatch.setattr(lang, "is_verify_armed", lambda: True)
+    for _ in range(2):
+        original = weakref.ref(mlp.gate_proj)
+        actual = mlp(inputs)
+        assert mx.array_equal(expected, actual).item()
+        assert original() is None
+        assert mx.array_equal(single, mlp(inputs[:1])).item()
+        tiled = weakref.ref(mlp.gate_proj)
+        mlp(mx.zeros((1, 148, 1024), dtype=mx.bfloat16))
+        assert mlp.gate_proj is tiled()
+        mlp(mx.zeros((1, 3, 1024), dtype=mx.bfloat16))
+        assert isinstance(mlp.gate_proj, lang.nn.QuantizedLinear)
+        assert mx.array_equal(single, mlp(inputs[:1])).item()

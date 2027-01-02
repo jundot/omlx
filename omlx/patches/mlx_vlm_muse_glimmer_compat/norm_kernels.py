@@ -86,18 +86,31 @@ _QUERIES_KEYS = """
         ? q + (long(row) * HEADS + line) * D : k + (long(row) * KEY_HEADS + line - HEADS) * D;
     const bool held = lane < D / 4;
     float4 value = held ? float4(((const device vec<T, 4>*)from)[lane]) : float4(0.0f);
-    const float mean = simd_sum(dot(value, value)) / float(D);
+    float squares = 0;
+    if (BATCHED) {
+        for (int i = 0; i < 4; ++i) squares += value[i] * value[i];
+    } else {
+        squares = dot(value, value);
+    }
+    const float mean = simd_sum(squares) / float(D);
     value = float4(vec<T, 4>(value * metal::precise::rsqrt(mean + eps)));
     if (query) value = float4(vec<T, 4>(value * scale));
     if (ROTATED) {
         const float4 at = float4(int4(0, 1, 2, 3) + int(lane % (D / 8)) * 4) / float(D / 2);
-        const float4 angle = float(positions[row]) * exp2(-at * log_base);
+        const int position = BATCHED ? positions[row / rows] + row % rows : positions[row];
+        const float4 angle = float(position) * exp2(-at * log_base);
         const float4 other = simd_shuffle_xor(value, ushort(D / 8));
         const float4 turned = other * metal::fast::sin(angle);
-        value = value * metal::fast::cos(angle) + (lane < D / 8 ? -turned : turned);
+        // Match MLX RoPE's product order in the second half of each head.
+        if (BATCHED && lane >= D / 8)
+            value = other * metal::fast::sin(angle) + value * metal::fast::cos(angle);
+        else
+            value = value * metal::fast::cos(angle) + (lane < D / 8 ? -turned : turned);
     }
+    const long head = long(row / rows) * HEADS + line;
     device T* to = query
-        ? q_out + (long(line) * rows + row) * D : k_out + (long(row) * KEY_HEADS + line - HEADS) * D;
+        ? q_out + (head * rows + row % rows) * D
+        : k_out + (long(row) * KEY_HEADS + line - HEADS) * D;
     if (held) ((device vec<T, 4>*)to)[lane] = vec<T, 4>(value);
 """
 
@@ -157,18 +170,23 @@ def norm_add_norm(residual, y, first, second=None):
 
 
 def queries_keys(queries, keys, heads: tuple, eps, scale, positions, base):
-    """Norm, scale and rotate ``(rows, heads * width)`` queries and keys.
+    """Norm, scale and rotate packed or batched queries and keys.
+
+    Batched inputs supply one position offset per request. Packed inputs
+    supply a position per row. Keys stay in flattened row order.
 
     ``width`` is a power of two from 8 to 128. Returns queries as
-    ``(1, heads, rows, width)`` and keys as ``(rows, heads, width)``. ``base`` is
+    ``(batch, heads, rows, width)`` and keys as ``(batch * rows, heads, width)``. ``base`` is
     ``None`` where the layer does not rotate.
     """
-    rows, width = queries.shape[0], queries.shape[1] // heads[0]
+    batched = queries.ndim == 3
+    batch = queries.shape[0] if batched else 1
+    rows, width = queries.shape[-2], queries.shape[-1] // heads[0]
     return _queries_keys()(
         inputs=[
             queries,
             keys,
-            positions,
+            positions if positions is not None else keys,  # Unused without RoPE.
             eps,
             scale,
             math.log2(base or 1.0),
@@ -180,12 +198,13 @@ def queries_keys(queries, keys, heads: tuple, eps, scale, positions, base):
             ("HEADS", heads[0]),
             ("KEY_HEADS", heads[1]),
             ("ROTATED", base is not None),
+            ("BATCHED", batched),
         ],
-        grid=(32, rows * sum(heads), 1),
+        grid=(32, batch * rows * sum(heads), 1),
         threadgroup=(32, 1, 1),
         output_shapes=[
-            (1, heads[0], rows, width),
-            (rows, heads[1], width),
+            (batch, heads[0], rows, width),
+            (batch * rows, heads[1], width),
         ],
         output_dtypes=[queries.dtype] * 2,
     )

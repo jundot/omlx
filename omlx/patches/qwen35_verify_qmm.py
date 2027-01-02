@@ -80,7 +80,7 @@ import logging
 import sys
 import threading
 import time
-from functools import wraps
+from functools import cache, wraps
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -1737,14 +1737,31 @@ def _m1_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     return None
 
 
+@cache
+def _ordered_skinny(K, N, bits, dtype):
+    return (
+        4096 < K <= 8192
+        and K % 512 == 0
+        and N % 64 == 0
+        and N >= 256
+        and bits in nax_skinny_qmm.BITS
+        and dtype in (mx.bfloat16, mx.float16)
+        and nax_skinny_qmm.ordered_parts(K, N) == 4
+    )
+
+
 def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
     """NAX skinny kernel (``nax_skinny_qmm``) for a 9..48-row verify projection.
 
     It rounds each dequantized weight to the row dtype like ``mma`` and stock's
-    multi-row qmm, so it replaces only those: stock from 17 rows, ``mma`` at 9..16.
-    Other 9..16-row calls keep stock's exact-code path, which rounds less. Outputs
-    under 1024 columns are not faster.
+    multi-row qmm, so it replaces only those: stock from 17 rows,
+    and group-64 ``mma`` at 9..16. Group 128 needs the NAX qmm layout
+    to match the reduction order. Only split-K projections save a launch.
     """
+    if int(group_size) == 128:
+        if not _NAX_MMA_MAX_ROWS < M <= 32:
+            return False
+        return _ordered_skinny(K, N, bits, dtype) and is_nax_available()
     if not nax_skinny_qmm.MIN_ROWS <= int(M) <= nax_skinny_qmm.MAX_ROWS:
         return False
     import mlx.core as mx
@@ -1954,6 +1971,19 @@ def _sharing_a_tensor_launch(linears, rows: int, dtype) -> list[int]:
         shared = narrow
     else:
         shared = []
+    if shared and linears[shared[0]].group_size == 128:
+        if not _NAX_MMA_MAX_ROWS < rows <= 32:
+            return []
+        width = linears[0].scales.shape[1] * 128
+        # Every output has to use the same four contiguous K partitions.
+        if all(
+            nax_skinny_qmm.reads(one, dtype, 128)
+            and one.scales.shape[1] * 128 == width
+            and _ordered_skinny(width, one.scales.shape[0], one.bits, dtype)
+            for one in linears
+        ):
+            return shared
+        return []
     return shared if all(nax_skinny_qmm.reads(linears[i], dtype) for i in shared) else []
 
 

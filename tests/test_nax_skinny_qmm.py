@@ -14,9 +14,9 @@ from omlx.patches import qwen35_verify_qmm as vq
 needs_nax = pytest.mark.skipif(not is_nax_available(), reason="needs an M5 (NAX) GPU")
 
 
-def _weights(K: int, N: int, bits: int, dtype, seed: int):
+def _weights(K: int, N: int, bits: int, dtype, seed: int, group_size: int = 64):
     w = (mx.random.normal((N, K), key=mx.random.key(seed)) * 0.02).astype(dtype)
-    wq, scales, biases = mx.quantize(w, group_size=64, bits=bits)
+    wq, scales, biases = mx.quantize(w, group_size=group_size, bits=bits)
     return wq, scales.astype(dtype), biases.astype(dtype)
 
 
@@ -31,14 +31,17 @@ def _max_rel(y: mx.array, ref: mx.array) -> float:
 @needs_nax
 @pytest.mark.parametrize("bits", nsq.BITS)
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_matches_reference_at_every_row_count(bits, dtype):
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_matches_reference_at_every_row_count(bits, dtype, group_size):
     K, N = 1024, 384
-    wq, s, b = _weights(K, N, bits, dtype, seed=bits)
+    wq, s, b = _weights(K, N, bits, dtype, seed=bits, group_size=group_size)
     x = _rows(nsq.MAX_ROWS, K, dtype, seed=4)
     truth = x.astype(mx.float32) @ (
-        mx.dequantize(wq, s, b, group_size=64, bits=bits).astype(mx.float32).T
+        mx.dequantize(wq, s, b, group_size=group_size, bits=bits).astype(mx.float32).T
     )
-    stock = mx.quantized_matmul(x, wq, s, b, transpose=True, group_size=64, bits=bits)
+    stock = mx.quantized_matmul(
+        x, wq, s, b, transpose=True, group_size=group_size, bits=bits
+    )
     full = nsq.skinny_qmm(x, wq, s, b, K, N, bits=bits)
     assert full.shape == (nsq.MAX_ROWS, N) and full.dtype == dtype
     assert _max_rel(full, truth) <= 1.25 * _max_rel(stock, truth) + 1e-4
@@ -46,6 +49,45 @@ def test_matches_reference_at_every_row_count(bits, dtype):
     for M in (4, 5, 6, 7, 8, 9, 16, 17, 33):
         part = nsq.skinny_qmm(x[:M], wq, s, b, K, N, bits=bits)
         assert mx.array_equal(part, full[:M]).item(), M
+
+
+@needs_nax
+@pytest.mark.parametrize("bits", nsq.BITS)
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_group_128_batched_verify_matches_stock(bits, dtype):
+    K, N = 1024, 2048
+    w, scales, biases = _weights(K, N, bits, dtype, seed=31, group_size=128)
+    x = _rows(18, K, dtype, seed=32)
+    stock = mx.quantized_matmul(
+        x.reshape(2, 9, K), w, scales, biases, transpose=True, group_size=128, bits=bits
+    )
+    actual = nsq.skinny_qmm(x, w, scales, biases, K, N, bits=bits)
+    assert mx.array_equal(actual.reshape(2, 9, N), stock).item()
+
+
+@needs_nax
+def test_group_128_shared_launch_preserves_stock_projections(monkeypatch):
+    monkeypatch.setattr(nsq, "gpu_cores", lambda: 20)
+    K, dtype = 6656, mx.bfloat16
+    linears = []
+    for seed, N in enumerate((2048, 256, 256, 2048)):
+        layer = nn.QuantizedLinear(K, N, bias=False, group_size=128, bits=4)
+        layer.weight, layer.scales, layer.biases = _weights(K, N, 4, dtype, seed, 128)
+        linears.append(layer)
+    x = _rows(18, K, dtype, seed=13).reshape(2, 9, K)
+    stock = [layer(x) for layer in linears]
+    assert not vq._sharing_a_tensor_launch(linears, 18, dtype)
+    vq.set_verify_qmm_armed(True)
+    try:
+        for rows in (16, 33):
+            assert not vq._sharing_a_tensor_launch(linears, rows, dtype)
+        assert vq._sharing_a_tensor_launch(linears, 18, dtype) == [0, 1, 2, 3]
+        for actual, expected in zip(vq.project(x, *linears), stock, strict=True):
+            assert mx.array_equal(actual, expected).item()
+        linears[1].group_size = 64
+        assert not vq._sharing_a_tensor_launch(linears, 18, dtype)
+    finally:
+        vq.set_verify_qmm_armed(False)
 
 
 def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
@@ -58,10 +100,22 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     # 9..16 rows replace mma only; narrower outputs keep stock's exact-code path.
     assert not vq.skinny_eligible(16, 4096, 1024, 4, 64, bf16)
     assert vq.skinny_eligible(17, 4096, 1024, 4, 64, bf16)
+    for rows in range(9, 17):
+        assert vq._verify_route(rows, 512, 4096, 4, 128, bf16) == "mma"
+        assert vq._verify_route(rows, 512, 4096, 4, 64, bf16) == "skinny"
+    for rows in (17, 18, 27, 32):
+        assert vq._verify_route(rows, 6656, 256, 4, 128, bf16) == "skinny"
+        assert vq._verify_route(rows, 6656, 2048, 4, 128, bf16) == "skinny"
+        assert vq._verify_route(rows, 19968, 6656, 4, 128, bf16) is None
+        assert vq._verify_route(rows, 6656, 19968, 4, 128, bf16) is None
+    assert not vq.skinny_eligible(33, 6656, 4096, 4, 128, bf16)
+    assert not vq.skinny_eligible(33, 6656, 19968, 4, 128, bf16)
     for args in (
+        (18, 4096, 6656, 4, 128, bf16),
+        (18, 1152, 1056, 4, 128, bf16),
         (17, 4096, 512, 4, 64, bf16),
         (17, 6144, 5120, 3, 64, bf16),
-        (17, 6144, 5120, 5, 128, bf16),
+        (17, 6144, 5120, 5, 32, bf16),
         (17, 6144, 5120, 5, 64, mx.float32),
     ):
         assert not vq.skinny_eligible(*args), args
@@ -264,3 +318,45 @@ def test_load_times_the_affine_projections_beside_other_modes(monkeypatch):
     model.layers = [coded, linear]
     vq.choose_routes(nn.Module(), model)
     assert timed == ["affine"]
+
+
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("K,N", [(6656, 19968), (19968, 6656)])
+def test_interleaved_verify_matches_stock(dtype, K, N):
+    weights = _weights(K, N, 4, dtype, seed=57, group_size=128)
+    packed = nsq.interleave_q4(*weights)
+    for rows in (1, 2, 6, 9, 16, 17, 18, 32, 33, 64, 65, 148):
+        x = _rows(rows, K, dtype, seed=rows)
+        stock = mx.quantized_matmul(x, *weights, transpose=True, group_size=128, bits=4)
+        actual = nsq.interleaved_qmm(x, packed)
+        assert mx.array_equal(actual, stock).item()
+
+
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_interleaved_round_trip(dtype):
+    weights = _weights(6656, 2048, 4, dtype, seed=77, group_size=128)
+    restored = nsq.restore_q4(*nsq.interleave_q4(*weights))
+    for expected, actual in zip(weights, restored):
+        assert mx.array_equal(expected, actual).item()
+
+
+@needs_nax
+def test_prefill_shares_only_narrow_group_64_keys_and_values(monkeypatch):
+    monkeypatch.setattr(nsq, "gpu_cores", lambda: 20)
+    dtype = mx.bfloat16
+    layers = []
+    for seed, (columns, bits, group) in enumerate(
+        [(2048, 4, 128), (256, 5, 64), (256, 6, 64), (2048, 4, 128)]
+    ):
+        layer = nn.QuantizedLinear(1024, columns, bias=False, group_size=group, bits=bits)
+        layer.weight, layer.scales, layer.biases = _weights(
+            1024, columns, bits, dtype, seed, group
+        )
+        layers.append(layer)
+    x = _rows(148, 1024, dtype, seed=7)
+    expected = nsq.multiply(x, layers[1:3])
+    actual = vq.project(x[None], *layers)[1:3]
+    for result, reference in zip(actual, expected, strict=True):
+        assert mx.array_equal(result[0], reference).item()
