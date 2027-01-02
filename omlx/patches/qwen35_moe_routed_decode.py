@@ -29,9 +29,8 @@ the gate linear as MLX's one-row gemv spread over one simdgroup per expert
 (``qwen35_moe_router.router_gemv``; MLX's own launch has 32 threadgroups).
 Its softmax and top-k run inside the gate+up launch where the shapes allow
 (``qwen35_moe_router.softmax_topk_eligible``): the launch's first block
-stores the row's selection and scores for the down launch, and every
-simdgroup of an expert block recomputes the selection it serves from the
-router logits with ``softmax_topk_row``'s arithmetic, so the block is three
+stores the row's selection and scores for the down launch. Expert blocks
+select from the same logits with ``softmax_topk_row``'s arithmetic, giving three
 dependent launches instead of four. Other shapes run the softmax and top-k
 as their own launch (``qwen35_moe_router.softmax_topk_row``).
 
@@ -57,9 +56,8 @@ in the same launches: the router gemv over all rows
 window variants of the launches above in which each threadgroup serves one
 row with the one-token source verbatim (threadgroups of one weight block for
 consecutive rows are adjacent, so shared experts are fetched once through
-the cache). Up to three rows select inside the gate+up launch; from four
-rows on the recomputed selections cost more than the routing launch
-(``softmax_topk_rows``) they save, so it runs on its own. Every row is
+the cache). Short windows select inside the gate+up launch. Wider windows
+use a separate routing launch (``softmax_topk_rows``). Every row is
 bit-identical to the fused one-token call on that row. This replaces the
 verifier's composed MoE (about fifteen launches, two of them binding the
 whole stacked experts) in every armed verify, row-exact or not, when the
@@ -85,6 +83,8 @@ from typing import NamedTuple
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from omlx.utils.hardware import get_apple_gpu_generation
 
 from . import live_rows
 from .module_cache import cached_per_module
@@ -116,11 +116,6 @@ _GATE_UP_SIMDGROUPS = 2
 _DOWN_ROWS = 4  # down rows per simdgroup unless tuned by window width
 _DISABLED = False
 _PROVEN = False
-# Every gate+up simdgroup recomputes its row's selection, so the folded
-# routing's ALU grows with the rows while the launch it saves does not: from
-# four rows on the gate+up launch runs out of ALU headroom and the separate
-# routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
-_TOPK_FOLD_MAX_ROWS = 3
 WINDOW_MAX_ROWS = 64
 _ROUTER_MAX_ROWS = 32
 _WINDOW_DISABLED = False
@@ -148,6 +143,7 @@ class _Format(NamedTuple):
 # fp_qmv_fast_impl (FAST=1, K % 256 == 0) and fp_qmv_impl (FAST=0).
 _MXFP8_ROWS = r"""
 constant constexpr int FAST = __FAST__;
+constant constexpr bool PAIRED_Q6 = false;
 constant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
 constant constexpr int VALUES_PER_THREAD = 4 * PACKS_PER_THREAD;
 constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
@@ -361,6 +357,32 @@ METAL_FUNC void qmv_rows(
 # [0, NA) are rows row_a.. of (wa, sa, ba), rows [NA, NA + NB) rows row_b..
 # of (wb, sb, bb); result[row] ends as the row's simd_sum.
 _ROWS = r"""
+constant constexpr bool PAIRED_Q6 = BITS == 6 && GS == 64 && FAST;
+
+// Two Q6 packs occupy six aligned bytes. Keep MLX's split terms and add
+// order, including both contributions of each code crossing a byte.
+inline float qdot6_pair(
+    const device uint8_t* w, const thread float* x,
+    float scale, float bias, float sum) {
+  const device ushort* words = (const device ushort*)w;
+  const ushort a = words[0], b = words[1], c = words[2];
+  constexpr float high = 1.0f / 256.0f;
+  float acc = 0;
+  acc += (a & 0x003f) * x[0];
+  acc += (a & 0x00c0) * x[1];
+  acc += (float(a & 0x0f00) * high) * (x[1] * 256.0f);
+  acc += (float(a & 0xf000) * high) * x[2];
+  acc += (b & 0x0003) * (x[2] * 256.0f);
+  acc += (b & 0x00fc) * x[3];
+  acc += (float(b & 0x3f00) * high) * x[4];
+  acc += (float(b & 0xc000) * high) * x[5];
+  acc += (c & 0x000f) * (x[5] * 256.0f);
+  acc += (c & 0x00f0) * x[6];
+  acc += (float(c & 0x0300) * high) * (x[6] * 256.0f);
+  acc += (float(c & 0xfc00) * high) * x[7];
+  return scale * acc + sum * bias;
+}
+
 template <typename T, int K, int NA, int NB>
 METAL_FUNC void qmv_rows(
     const device uint8_t* wa,
@@ -399,7 +421,11 @@ METAL_FUNC void qmv_rows(
       const device uint8_t* wl = (a ? wa : wb) + r * in_vec_size_w;
       float s = (a ? sa : sb)[r * in_vec_size_g];
       float b = (a ? ba : bb)[r * in_vec_size_g];
-      result[row] += qdot_n(wl, x_thread, s, b, sum, VALUES_PER_THREAD);
+      if constexpr (PAIRED_Q6 && K == 2560 && NB > 0) {
+        result[row] += qdot6_pair(wl, x_thread, s, b, sum);
+      } else {
+        result[row] += qdot_n(wl, x_thread, s, b, sum, VALUES_PER_THREAD);
+      }
     }
     wa += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
     wb += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
@@ -496,8 +522,12 @@ _GATE_UP_SHARED = r"""
 """
 
 _GATE_UP_ROUTED = r"""
-    const int slot = b / (NI / ROWS);
-    const int out_row = (b % (NI / ROWS)) * ROWS + int(simd_gid) * RPS;
+    // Adjacent slots may name the same expert in different window rows.
+    // Visit their common output tile together without permuting the outputs.
+    constexpr bool interleave = rt::PAIRED_Q6 && K == 2560 && NI == 640 && TOPK == 10;
+    const int slot = interleave ? b % TOPK : b / (NI / ROWS);
+    const int tile = interleave ? b / TOPK : b % (NI / ROWS);
+    const int out_row = tile * ROWS + int(simd_gid) * RPS;
     const size_t expert = size_t(rhs[slot]);
     rt::qmv_rows<T, K, RPS, RPS>(
         (const device uint8_t*)w, scales, biases, expert * (2 * NI) + out_row,
@@ -619,9 +649,8 @@ _DOWN_WINDOW_HEAD = r"""
 # window_row with the blocks above, whose first block also selects that
 # row's experts: its simdgroup 1 stores the TOPK experts and their scores
 # from the row's router logits (softmax_topk_row's outputs, which the down
-# launch reads). Every simdgroup of an expert block recomputes selection
-# ``slot`` from the logits with the same arithmetic before streaming its
-# rows, so no launch sits between the router gemv and the experts.
+# launch reads). Expert blocks compute their slot before streaming the
+# weights, with no launch between the router gemv and the experts.
 _GATE_UP_TOPK_HEAD = r"""
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
@@ -655,7 +684,23 @@ _GATE_UP_TOPK_UNSHARED = r"""
 """
 
 _GATE_UP_TOPK_ROUTED = _GATE_UP_ROUTED.replace(
-    "size_t(rhs[slot])", "size_t(omlx_router_topk<T, NE>::nth(logits, simd_lid, slot))"
+    "const size_t expert = size_t(rhs[slot]);",
+    r"""
+    size_t expert;
+    if constexpr (interleave && M >= 3) {
+      // Both simdgroups serve the same slot. Only expert blocks reach this
+      // barrier, after the shared gate and routing blocks have returned.
+      threadgroup uint selected;
+      if (simd_gid == 0) {
+        uint index = omlx_router_topk<T, NE>::nth(logits, simd_lid, slot);
+        if (simd_lid == 0) selected = index;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      expert = size_t(selected);
+    } else {
+      expert = size_t(omlx_router_topk<T, NE>::nth(logits, simd_lid, slot));
+    }
+    """,
 )
 
 
@@ -797,7 +842,9 @@ def _gate_up_topk_kernel(routed: _Format, shared: _Format | None, gate: _Format 
         inputs += ["sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b"]
         source += _GATE_UP_SHARED
         name += f"_shared_{_name(shared)}_gate_{_name(gate)}"
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=name,
         input_names=inputs,
         output_names=["y", "indices", "scores"],
@@ -906,6 +953,7 @@ class _Plan(NamedTuple):
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
     grouped_formats: tuple | None = None
+    topk_max_rows: int = 3
 
 
 def _mxfp8_activation_dtype(block) -> mx.Dtype | None:
@@ -1107,6 +1155,14 @@ def _build_plan(block) -> _Plan | None:
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
+        topk_max_rows=(
+            4
+            if gu_fmt.bits == d_fmt.bits == 6
+            and gu_fmt.group_size == d_fmt.group_size == 64
+            and (hidden, inter, top_k) == (2560, 640, 10)
+            and get_apple_gpu_generation() == 15
+            else 3
+        ),
         grouped_formats=grouped_formats(gu_fmt, d_fmt, sgu_fmt, sd_fmt, g_fmt, inter)
         if width == inter
         else None,
@@ -1169,7 +1225,7 @@ def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
 def _topk_folds(plan: _Plan, logits) -> bool:
     return (
         plan.topk_kernel is not None
-        and logits.size // logits.shape[-1] <= _TOPK_FOLD_MAX_ROWS
+        and logits.size // logits.shape[-1] <= plan.topk_max_rows
         and softmax_topk_eligible(logits)
     )
 
@@ -1286,7 +1342,14 @@ def routed_verify_window(block, x):
         if not _WINDOW_PROVEN:
             mx.eval(y)
             _WINDOW_PROVEN = True
-            logger.info("Qwen MoE fused verify-window experts engaged")
+            logger.info(
+                "Qwen MoE fused verify-window experts engaged "
+                "(rows=%d, hidden=%d, top_k=%d, formats=%s)",
+                rows,
+                hidden,
+                plan.top_k,
+                plan.grouped_formats,
+            )
     except Exception:
         _WINDOW_DISABLED = True
         logger.warning("fused verify-window experts failed; verifier fallback", exc_info=True)

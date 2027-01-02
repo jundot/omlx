@@ -226,8 +226,7 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     block = _block(0)
     plan = routed.routed_decode_plan(block, mx.zeros((1, 1, HIDDEN), mx.bfloat16))
     assert plan.topk_kernel is not None
-    # Row bounds: 3 folded rows, 8 composed-router rows, 16 window rows.
-    # Past 3 rows both variants take the routing launch.
+    # The wider windows always use the separate routing launch.
     window_rows = (1, 3, 8, 16) if topk_fold else (1, 3)
     for rows in window_rows:
         for step in range(3):
@@ -350,7 +349,7 @@ def _quantized(shape, group_size, bits):
     return mx.quantize(mx.random.normal(shape) * 0.05, group_size, bits)
 
 
-@pytest.mark.parametrize("bits", [4, 5])
+@pytest.mark.parametrize("bits", [4, 5, 6])
 def test_fp32_window_kernels_equal_one_token_kernels(bits):
     """BF16 outputs hide one-ulp FP32 differences: run the window launches
     and the one-token launches in FP32 (the one-token ones equal MLX's FP32
@@ -481,6 +480,13 @@ def test_wide_row_exact_window_rows_equal_one_token_decode(engaged, monkeypatch)
     block = _block(0)
     _check(block, _inputs(4, 1, batch=8), engaged)
     assert not sorted_calls
+
+
+def test_q6_shared_and_distinct_experts_match_serial_and_composed(engaged):
+    block = _block(seed=37, bits=6)
+    for rows in (2, 3, 4, 8, 16, 28):
+        for step in (0, 1, 2):
+            _check(block, _inputs(rows, step), engaged)
 
 
 def test_quantized_router_window_stops_at_the_row_exact_cap():
@@ -682,3 +688,34 @@ def test_smaller_tensor_unit_gpus_group_fewer_rows(monkeypatch, cores, rows):
     monkeypatch.setattr(grouped, "get_gpu_core_count", lambda: cores)
     assert grouped.beats_stock_kernels(rows, 256, sampled=True)
     assert not grouped.beats_stock_kernels(rows - 1, 256, sampled=True)
+
+
+@pytest.mark.parametrize("live", [1, 3])
+def test_folded_q6_router_leaves_inactive_rows_unwritten(live, monkeypatch):
+    monkeypatch.setattr(routed, "get_apple_gpu_generation", lambda: 15)
+    block = _block(0, bits=6)
+    x = _inputs(4, 1).reshape(4, HIDDEN)
+    plan = routed._build_plan(block)
+    logits = block.gate(x)
+    assert routed._topk_folds(plan, logits)
+    reference = routed._gate_up_topk(plan, x, logits)
+
+    def initialized(**launch):
+        return plan.topk_kernel(init_value=0, **launch)
+
+    initialized_plan = plan._replace(topk_kernel=initialized)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 4):
+        outputs = routed._gate_up_topk(initialized_plan, x, logits)
+    for result, expected in zip(outputs, reference, strict=True):
+        assert mx.array_equal(result[:live], expected[:live]).item()
+        assert mx.all(result[live:] == 0).item()
+
+
+@pytest.mark.parametrize("bits, generation", [(5, 15), (6, 17)])
+def test_four_rows_keep_separate_routing_outside_m3_q6(monkeypatch, bits, generation):
+    monkeypatch.setattr(routed, "get_apple_gpu_generation", lambda: generation)
+    block = _block(0, bits=bits)
+    plan = routed._build_plan(block)
+    logits = block.gate(_inputs(4, 1).reshape(4, HIDDEN))
+    assert routed._topk_folds(plan, logits[:3])
+    assert not routed._topk_folds(plan, logits)

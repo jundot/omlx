@@ -306,3 +306,92 @@ def test_sorted_verify_block_matches_the_composed_block(bits):
     got = weighted_sum.routed_nax_moe(block, x)
     assert got.shape == ref.shape and got.dtype == ref.dtype
     assert mx.allclose(got.astype(mx.float32), ref.astype(mx.float32), atol=2e-2)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_affine_q6_expert_tiles_match_sorted_gather_on_every_tail():
+    mx.random.seed(688)
+    block = _fused_block(6, experts=36)
+    _fuse(block)
+    switch = block.switch_mlp
+    counts = [0, *range(1, 34), 0, 67]
+    routes = mx.array([i for i, n in enumerate(counts) for _ in range(n)], mx.uint32)
+    rows = routes.size
+    x = mx.random.normal((89, 1, 256)).astype(mx.bfloat16)
+    mapping = (mx.arange(rows, dtype=mx.uint32) * 13) % x.shape[0]
+    # A tile never mixes two experts, including the one with three tiles.
+    tiles = []
+    base = 0
+    for expert, size in enumerate(counts):
+        for pos in range(0, size, 32):
+            tiles.extend((base + pos, expert, min(32, size - pos), 0))
+        base += size
+    count = mx.array([len(tiles) // 4], dtype=mx.uint32)
+    tiles = mx.array(tiles, dtype=mx.uint32)
+    gu = prompt_tiles._expert_operands(switch.gate_up_proj, x.dtype)
+    down = prompt_tiles._expert_operands(switch.down_proj, x.dtype)
+    gate, up = mx.split(
+        switch.gate_up_proj(x[mapping], routes, sorted_indices=True), 2, axis=-1
+    )
+    expected = switch.activation(up, gate)
+    actual = prompt_tiles._product(x, mapping, tiles, count, gu, True, rows)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+    result = prompt_tiles._product(actual, mapping, tiles, count, down, False, rows)
+    reference = switch.down_proj(expected, routes, sorted_indices=True)
+    assert mx.array_equal(result.view(mx.uint16), reference.view(mx.uint16))
+
+
+def test_affine_q6_expert_operands_require_whole_groups():
+    weight = mx.zeros((2, 128, 48), dtype=mx.uint32)
+    scales = mx.ones((2, 128, 4), dtype=mx.bfloat16)
+    layer = _fused_block(6, experts=2).switch_mlp.gate_proj
+    layer.weight, layer.scales, layer.biases = weight, scales, scales
+    assert prompt_tiles._expert_operands(layer, mx.bfloat16)[1:] == (6, 64, 256)
+    layer.biases = scales[:, :, :3]
+    assert prompt_tiles._expert_operands(layer, mx.bfloat16) is None
+    layer.biases = scales
+    layer.weight = weight.astype(mx.float32)
+    assert prompt_tiles._expert_operands(layer, mx.bfloat16) is None
+    layer.weight = None
+    assert prompt_tiles._expert_operands(layer, mx.bfloat16) is None
+
+
+def test_q6_prefill_dispatch_requires_matching_projection_and_routes(monkeypatch):
+    block = _fused_block(6, experts=2)
+    _fuse(block)
+    switch = block.switch_mlp
+    for layer, n, k in (
+        (switch.gate_up_proj, 1280, 2560),
+        (switch.down_proj, 2560, 640),
+    ):
+        # Metadata only. Avoid allocating all 512 experts for the eligibility test.
+        layer.weight = mx.broadcast_to(mx.array(0, mx.uint32), (512, n, k * 3 // 16))
+        layer.scales = mx.broadcast_to(mx.array(1, mx.bfloat16), (512, n, k // 64))
+        layer.biases = layer.scales
+    monkeypatch.setattr(prompt_tiles, "get_apple_gpu_generation", lambda: 15)
+    x = mx.zeros((1024, 1, 2560), dtype=mx.bfloat16)
+    routes = mx.zeros((10240,), dtype=mx.uint32)
+    mapping = mx.arange(routes.size, dtype=mx.uint32) // 10
+    sentinel = object()
+
+    def product(inputs, index, tiles, count, spec, gated, rows):
+        assert rows == routes.size
+        if gated:
+            assert inputs is x and spec[1:] == (6, 64, 2560)
+            return sentinel
+        assert inputs is sentinel and spec[1:] == (6, 64, 640)
+        return rows, spec[0][0].shape[1]
+
+    monkeypatch.setattr(prompt_tiles, "_product", product)
+    assert prompt_tiles.sorted_switch(switch, x, mapping, routes) == (10240, 2560)
+    for layer in (switch.gate_up_proj, switch.down_proj):
+        layer.bias = mx.zeros(layer.weight.shape[:2], dtype=x.dtype)
+        assert prompt_tiles.sorted_switch(switch, x, mapping, routes) is None
+        del layer["bias"]
+    assert prompt_tiles.sorted_switch(switch, x, mapping[:-1], routes) is None
+    assert (
+        prompt_tiles.sorted_switch(switch, x, mapping, routes.astype(mx.int32)) is None
+    )
+    assert prompt_tiles.sorted_switch(switch, x[:, :, :-1], mapping, routes) is None
+    monkeypatch.setattr(prompt_tiles, "get_apple_gpu_generation", lambda: 16)
+    assert prompt_tiles.sorted_switch(switch, x, mapping, routes) is None

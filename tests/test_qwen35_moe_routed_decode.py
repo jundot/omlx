@@ -150,7 +150,7 @@ def test_bf16_shared_expert_stays_composed_and_bit_identical():
     assert routed._PROVEN and not routed._DISABLED
 
 
-@pytest.mark.parametrize("bits", [3, 4, 5])
+@pytest.mark.parametrize("bits", [3, 4, 5, 6])
 def test_fp32_kernels_match_mlx_mat_vecs(bits):
     """BF16 outputs hide one-ulp FP32 differences, so run both launches in
     FP32 against MLX's FP32 mat-vecs: the gate+up rows after SwiGLU of the
@@ -231,7 +231,7 @@ def test_fp32_kernels_match_mlx_mat_vecs(bits):
             assert mx.array_equal(row, ref_down[j] if j < top_k else ref_shared).item()
 
 
-@pytest.mark.parametrize("bits", [3, 4, 5])
+@pytest.mark.parametrize("bits", [3, 4, 5, 6])
 def test_fp32_folded_routing_matches_the_routing_launch(bits):
     """The gate+up launch that selects its rows' experts itself, in FP32 (BF16
     outputs hide one-ulp differences): per row, the selection and scores of
