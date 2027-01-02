@@ -6723,23 +6723,38 @@ def _oqe_cache_has_required_expert_coverage(
 
 
 def _normalised_imatrix_values(entry: OQImatrixEntry) -> np.ndarray:
+    # Few calibration tokens leave most input channels unobserved, so raw
+    # sums/counts overfits scales/biases to the active channels. Shrink expert
+    # importance towards equal weights with the available sample size.
+    min_count = float(_OQE_MIN_EXPERT_COUNT)
     sums = np.asarray(entry.in_sum2, dtype=np.float32)
     counts = np.asarray(entry.counts, dtype=np.float32)
-    if counts.ndim == 0:
-        count = float(counts.item())
-        return sums / count if count > 0 else np.ones_like(sums, dtype=np.float32)
-    if counts.size == 1:
+    if counts.ndim == 0 or counts.size == 1:
         count = float(counts.reshape(-1)[0])
-        return sums / count if count > 0 else np.ones_like(sums, dtype=np.float32)
+        if count <= 0:
+            return np.ones_like(sums, dtype=np.float32)
+        means = sums / count
+        alpha = min(count / (2.0 * min_count), 1.0)
+        if alpha >= 1.0:
+            return means.astype(np.float32)
+        return (alpha * means + (1.0 - alpha) * means.mean()).astype(np.float32)
     flat = sums.reshape(counts.size, -1)
     denom = counts.reshape(-1, 1)
-    values = np.divide(
+    means = np.divide(
         flat,
         np.maximum(denom, 1.0),
         out=np.ones_like(flat, dtype=np.float32),
         where=denom > 0,
     )
-    return values.reshape(sums.shape)
+    alpha = np.minimum(denom / (2.0 * min_count), 1.0)
+    prior = np.mean(means, axis=-1, keepdims=True)
+    values = means.copy()
+    shrink = (alpha < 1.0).reshape(-1)
+    if np.any(shrink):
+        values[shrink] = (
+            alpha[shrink] * means[shrink] + (1.0 - alpha[shrink]) * prior[shrink]
+        )
+    return values.astype(np.float32).reshape(sums.shape)
 
 
 def _imatrix_expert_coverage_stats(

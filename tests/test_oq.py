@@ -1552,8 +1552,8 @@ class TestStreamingHelpers:
         imatrix = OQImatrixData(
             entries={
                 wk_base: OQImatrixEntry(
-                    in_sum2=values * 4,
-                    counts=np.array([4], dtype=np.int64),
+                    in_sum2=values * 64,
+                    counts=np.array([64], dtype=np.int64),
                 )
             },
             metadata={},
@@ -12469,3 +12469,126 @@ class TestLayerFisherReferences:
         args, _ = oq_sensitivity._copied((blocks,), {})
         blocks.append(mx.ones((1, 2, 4)))
         assert args[0].raw is None
+
+
+def test_normalised_imatrix_values_shrinks_low_coverage() -> None:
+    from omlx.oq import (
+        _OQE_MIN_EXPERT_COUNT,
+        OQImatrixEntry,
+        _normalised_imatrix_values,
+    )
+
+    full = 2 * _OQE_MIN_EXPERT_COUNT
+    sums = np.array([[3.0, 1.0], [8.0, 4.0], [0.0, 0.0]], dtype=np.float32)
+    counts = np.array([1, _OQE_MIN_EXPERT_COUNT, 0], dtype=np.int64)
+    values = _normalised_imatrix_values(OQImatrixEntry(in_sum2=sums, counts=counts))
+    for row, count in enumerate(counts):
+        means = sums[row] / count if count else np.ones(2, np.float32)
+        alpha = min(count / full, 1.0)
+        np.testing.assert_allclose(
+            values[row], alpha * means + (1.0 - alpha) * means.mean()
+        )
+
+    # Exact sums/count is restored once the sample reaches the full threshold.
+    full_entry = OQImatrixEntry(
+        in_sum2=sums[:2] * full, counts=np.array([full, full], dtype=np.int64)
+    )
+    np.testing.assert_allclose(
+        _normalised_imatrix_values(full_entry), sums[:2], rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        _normalised_imatrix_values(
+            OQImatrixEntry(in_sum2=sums[0], counts=np.array(full, dtype=np.int64))
+        ),
+        sums[0] / full,
+        rtol=1e-6,
+    )
+
+    # Continuous at the full threshold and scale-invariant.
+    near_full = np.array([[17.0, 3.0], [17.0, 3.0]], dtype=np.float32)
+    v31 = _normalised_imatrix_values(
+        OQImatrixEntry(in_sum2=near_full * 31, counts=np.array([31, 31]))
+    )
+    v32 = _normalised_imatrix_values(
+        OQImatrixEntry(in_sum2=near_full * 32, counts=np.array([32, 32]))
+    )
+    assert np.abs(v31 / v31.mean() - v32 / v32.mean()).max() < 0.1
+
+    low = _normalised_imatrix_values(
+        OQImatrixEntry(in_sum2=sums[0] * 0.03, counts=np.array([1]))
+    )
+    high = _normalised_imatrix_values(
+        OQImatrixEntry(in_sum2=sums[0] * 1000.0, counts=np.array([1]))
+    )
+    np.testing.assert_allclose(low / low.mean(), high / high.mean(), rtol=1e-6)
+
+    # Non-finite imatrix values must not turn into NaN at full coverage.
+    inf_sums = np.array([np.inf, 1.0], dtype=np.float32)
+    np.testing.assert_array_equal(
+        _normalised_imatrix_values(
+            OQImatrixEntry(in_sum2=inf_sums, counts=np.array([full], dtype=np.int64))
+        ),
+        inf_sums / full,
+    )
+    np.testing.assert_array_equal(
+        _normalised_imatrix_values(
+            OQImatrixEntry(
+                in_sum2=np.vstack([inf_sums, inf_sums]),
+                counts=np.array([full, full], dtype=np.int64),
+            )
+        )[0],
+        inf_sums / full,
+    )
+
+
+def test_oqe_low_hit_imatrix_does_not_degrade_weights() -> None:
+    from omlx.oq import (
+        OQImatrixEntry,
+        _normalised_imatrix_values,
+        _weighted_affine_quantize,
+    )
+
+    rng = np.random.default_rng(0)
+    rows, cols, active = 64, 256, 32
+    w = mx.array(rng.standard_normal((rows, cols), np.float32)).astype(mx.bfloat16)
+    wf = w.astype(mx.float32)
+
+    def inputs(n: int, scale: float) -> np.ndarray:
+        x = np.zeros((n, cols), np.float32)
+        for row in x:
+            row[rng.choice(cols, active, replace=False)] = (
+                rng.standard_normal(active) * scale
+            )
+        return x
+
+    def rel_error(quantized) -> float:
+        codes, scales, biases = quantized
+        back = mx.dequantize(
+            codes,
+            scales.astype(mx.float32),
+            biases.astype(mx.float32),
+            group_size=64,
+            bits=5,
+        )
+        return 100 * (mx.linalg.norm(back - wf) / mx.linalg.norm(wf)).item()
+
+    uniform_err = rel_error(
+        _weighted_affine_quantize(w, 64, 5, mx.ones((cols,), mx.float32))
+    )
+    for scale in (0.03, 1000.0):
+        for hits in (1, 15, 16, 64):
+            x_sum2 = (inputs(hits, scale) ** 2).sum(axis=0)
+            single = OQImatrixEntry(
+                in_sum2=x_sum2, counts=np.array([hits], dtype=np.int64)
+            )
+            entry = OQImatrixEntry(
+                in_sum2=np.vstack([x_sum2, x_sum2]),
+                counts=np.array([hits, 64], dtype=np.int64),
+            )
+            for importance in (
+                _normalised_imatrix_values(single),
+                _normalised_imatrix_values(entry)[0],
+            ):
+                assert rel_error(
+                    _weighted_affine_quantize(w, 64, 5, mx.array(importance))
+                ) <= uniform_err + 1.0
