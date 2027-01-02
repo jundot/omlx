@@ -44,6 +44,13 @@ from .paged_ssd_cache import (
     PagedSSDCacheIndex,
     parse_size,
 )
+from .slab_store import (
+    AlignedSlabStore,
+    LayerMajorPrefetcher,
+    SLAB_ALIGN,
+    SlabBlockRecord,
+    SlabTensorSpec,
+)
 
 # Vision feature cache
 from .vision_feature_cache import (
@@ -104,6 +111,12 @@ __all__ = [
     "PagedSSDBlockMetadata",
     "PagedSSDCacheIndex",
     "parse_size",
+    # Aligned slab store
+    "AlignedSlabStore",
+    "LayerMajorPrefetcher",
+    "SLAB_ALIGN",
+    "SlabBlockRecord",
+    "SlabTensorSpec",
     # Vision feature cache
     "VisionFeatureSSDCache",
     "VisionFeatureSSDEntry",
