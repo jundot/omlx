@@ -83,6 +83,7 @@ from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
 from ..patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
+from ..patches.trusted_remote_code import remote_code_trust
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
 from ..reasoning_effort import (
@@ -2278,6 +2279,7 @@ class VLMBatchedEngine(BaseEngine):
         # while ensuring no concurrent Metal operations. See issue #85.
         from ..engine_core import get_mlx_executor
 
+        @remote_code_trust(self._trust_remote_code)
         def _load_vlm_sync():
             _patch_video_processor_bug()
             apply_pixtral_torch_free_patch()

@@ -4855,13 +4855,17 @@ class EnginePool:
                         lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
-                    engine = STTEngine(model_name=entry.model_path)
+                    engine = STTEngine(
+                        model_name=entry.model_path,
+                        trust_remote_code=trc,
+                    )
                 elif entry.engine_type == "audio_tts":
                     engine = TTSEngine(model_name=entry.model_path)
                 elif entry.engine_type == "audio_sts":
                     engine = STSEngine(
                         model_name=entry.model_path,
                         config_model_type=entry.config_model_type,
+                        trust_remote_code=trc,
                     )
                 else:
                     engine = BatchedEngine(

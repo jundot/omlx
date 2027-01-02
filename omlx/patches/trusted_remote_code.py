@@ -10,6 +10,8 @@ still needs the per-model setting.
 
 import hashlib
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -59,8 +61,21 @@ TRUSTED_REMOTE_CODE = {
 _pinned_folder: ContextVar[Path | None] = ContextVar(
     "omlx_pinned_remote_code_folder", default=None
 )
+_unpinned_code_blocked: ContextVar[bool] = ContextVar(
+    "omlx_unpinned_remote_code_blocked", default=False
+)
 _get_cached_module_file = dynamic_module_utils.get_cached_module_file
 _get_imports = dynamic_module_utils.get_imports
+
+
+@contextmanager
+def remote_code_trust(trust_remote_code: bool) -> Iterator[None]:
+    """Refuse unpinned code unless trusted, even if a dependency asks for it."""
+    token = _unpinned_code_blocked.set(not trust_remote_code)
+    try:
+        yield
+    finally:
+        _unpinned_code_blocked.reset(token)
 
 
 def _is_pinned(file) -> bool:
@@ -76,6 +91,8 @@ def _pinned_loader(from_pretrained):
     def load(
         cls, pretrained_model_name_or_path, *args, trust_remote_code=None, **kwargs
     ):
+        if _unpinned_code_blocked.get():
+            trust_remote_code = False
         folder = Path(pretrained_model_name_or_path)
         if trust_remote_code or not any(
             file.is_file() and _is_pinned(file) for file in folder.rglob("*.py")
@@ -107,7 +124,7 @@ def _get_pinned_module_file(
     pretrained_model_name_or_path, module_file, *args, **kwargs
 ):
     folder = _pinned_folder.get()
-    if folder is None:
+    if folder is None and not _unpinned_code_blocked.get():
         return _get_cached_module_file(
             pretrained_model_name_or_path, module_file, *args, **kwargs
         )
@@ -120,7 +137,7 @@ def _get_pinned_module_file(
         if all(_is_pinned(file) for file in imported):
             return module
     raise ValueError(
-        f"{folder} loads {module_file} from {pretrained_model_name_or_path}, "
+        f"This model loads {module_file} from {pretrained_model_name_or_path}, "
         "which oMLX has not pinned. Enable Trust Remote Code for this model to "
         "load it."
     )
