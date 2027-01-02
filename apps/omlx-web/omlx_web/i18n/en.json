@@ -2538,5 +2538,6 @@
   "modal.model_settings.qwen_ane_pipeline_hint": "Uses both ANEs and GDN. CPU sharing and fused down projection are disabled.",
   "modal.model_settings.qwen_ane_gate": "Run attention Q-gate on ANE",
   "modal.model_settings.qwen_ane_gate_hint": "Move the attention gate calculation to the ANE.",
-  "modal.model_settings.qwen_ane_allow_pipeline": "Try two blocks together"
+  "modal.model_settings.qwen_ane_allow_pipeline": "Try two blocks together",
+  "settings.language.sv": "Svenska"
 }
