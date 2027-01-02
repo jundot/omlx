@@ -71,19 +71,22 @@ _PATCHED_TEXT_MODEL_CLASSES: set[type] = set()
 # still grew process RSS to 48.3GB on a 48GB machine and was jetsam-killed
 # mid-retry.
 _ANE_BANK_RETRY_MAX_MEMORY_FRACTION = 0.70
+_ANE_BANK_MAX_MEMORY_RESERVE_BYTES = 24 << 30
 _ANE_BANK_RETRY_SETTLE_SECONDS = 0.5
 
 
 def _ane_bank_memory_footprint_snapshot() -> tuple[int, int]:
-    """``(current phys_footprint, total system memory)`` in bytes for the
-    headroom gate and its skip-warning log, so "why did ANE bank compile
-    stop retrying on this box" is answerable from one log line instead of
-    just the fixed 70% threshold. Best-effort: returns ``(0, 0)`` if either
-    measurement is unavailable."""
     try:
         return proc_memory.get_phys_footprint(), hardware.get_total_memory_bytes()
     except Exception:
         return 0, 0
+
+
+def _ane_bank_memory_limit(total: int) -> float:
+    return max(
+        total * _ANE_BANK_RETRY_MAX_MEMORY_FRACTION,
+        total - _ANE_BANK_MAX_MEMORY_RESERVE_BYTES,
+    )
 
 
 def _ane_bank_memory_headroom_ok() -> bool:
@@ -95,7 +98,7 @@ def _ane_bank_memory_headroom_ok() -> bool:
     current, total = _ane_bank_memory_footprint_snapshot()
     if total <= 0:
         return True
-    return current < total * _ANE_BANK_RETRY_MAX_MEMORY_FRACTION
+    return current < _ane_bank_memory_limit(total)
 
 
 @dataclass(frozen=True)
@@ -3634,12 +3637,11 @@ def _bank_split_ladder(
             logger.warning(
                 "Skipping ANE procedure bank compile attempt %d/4: phys "
                 "footprint %.2f GiB / %.2f GiB total already past the "
-                "%.0f%% safety fraction of system memory. Falling back to "
-                "per-layer programs instead of risking a jetsam kill.",
+                "%.2f GiB limit that avoids a jetsam kill.",
                 attempt + 1,
                 current / (1 << 30),
                 total / (1 << 30),
-                _ANE_BANK_RETRY_MAX_MEMORY_FRACTION * 100,
+                _ane_bank_memory_limit(total) / (1 << 30),
             )
             return None
         spans = (
@@ -3751,12 +3753,12 @@ def _compile_single_banks(
             logger.warning(
                 "Skipping single-ANE procedure bank compile attempt %d/4: "
                 "phys footprint %.2f GiB / %.2f GiB total already past the "
-                "%.0f%% safety fraction of system memory. Falling back to "
-                "per-layer programs instead of risking a jetsam kill.",
+                "%.2f GiB limit. Falling back to per-layer programs "
+                "instead of risking a jetsam kill.",
                 attempt + 1,
                 current / (1 << 30),
                 total / (1 << 30),
-                _ANE_BANK_RETRY_MAX_MEMORY_FRACTION * 100,
+                _ane_bank_memory_limit(total) / (1 << 30),
             )
             return None
         spans = (
