@@ -44,6 +44,7 @@ from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.lora_adapters import AdapterSwitch
 from omlx.models.vlm import VLMModelAdapter
+from omlx.patches import vlm_batch_kv_capacity
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.mlx_lm_mtp import batch_generator as bg
@@ -10046,6 +10047,67 @@ def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
     scheduler_module._patched_generation_batch_filter(batch, [1, 2])
     assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
     assert batch.uids == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "rows, stored, free_mib, layout, dropped",
+    [
+        (2, 1024, 8, [1] * 12, True),  # the copies do not fit beside the freed rows
+        (2, 1024, 1024, [1] * 12, False),  # enough room
+        (8, 0, 8, [1] * 12, False),  # cancelled, nothing is copied
+        (8, 64, 8, [1] * 12, False),  # a short suffix needs less than one rebuilt bank
+        (8, 1024, 8, [1] * 16, True),
+        (8, 1024, 8, [2] * 8, False),  # two banks of a layer are rebuilt together
+        (8, 1024, 8, [2] * 16, True),
+        (8, 1024, 8, [2] + [1] * 15, False),
+        (8, 1024, 8, [1] * 15 + [2], True),  # earlier layers already released memory
+    ],
+)
+def test_freed_rows_go_only_when_that_lowers_the_peak(
+    monkeypatch, rows, stored, free_mib, layout, dropped
+):
+    mib = 1024**2
+    banks = [BatchKVCache([0] * rows) for _ in range(sum(layout))]
+    for c in banks:
+        k = mx.ones((rows, 4, 1024, 128), mx.bfloat16)
+        c.update_and_fetch(k, k)
+    mx.eval(_cache_arrays(banks))
+    del k
+    rest = iter(banks)
+    layers = [
+        next(rest) if n == 1 else CacheList(*(next(rest) for _ in range(n)))
+        for n in layout
+    ]
+    batch = _FilterBatch(layers, rows)
+    monkeypatch.setattr(
+        scheduler_module, "_original_generation_batch_filter", _FilterBatch.filter
+    )
+    monkeypatch.setattr(vlm_batch_kv_capacity, "_SPARE_ROW_HEADROOM_BYTES", 0)
+    gc.collect()
+    mx.synchronize()
+    before = mx.get_active_memory()
+    monkeypatch.setattr(
+        vlm_batch_kv_capacity,
+        "get_max_working_set_bytes",
+        lambda: before + free_mib * mib,
+    )
+    row = None
+    if stored:
+        start = () if stored == 1024 else (1024 - stored,)
+        row = scheduler_module._ExtractedRow(
+            c.extract(rows - 1, *start) for c in layers
+        )
+        batch._omlx_extracted = {rows - 1: weakref.ref(row)}
+    copies = sum(c.nbytes for c in row or ())
+    mx.reset_peak_memory()
+    scheduler_module._patched_generation_batch_filter(batch, list(range(rows - 1)))
+    mx.synchronize()
+    peak = mx.get_peak_memory() - before
+    assert {c._keys.shape[0] for c in banks} == {rows - dropped}
+    if dropped:
+        assert peak < copies
+    else:
+        assert peak <= copies + mib
 
 
 def test_joining_small_layers_does_not_wait_for_them(monkeypatch):

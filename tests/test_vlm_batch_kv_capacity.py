@@ -5,6 +5,7 @@ import gc
 import importlib.util
 import io
 import random
+from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
@@ -238,6 +239,70 @@ def test_rows_freed_down_to_one_stay_for_the_next_joins(backend):
     a.extend(make(stock, [250, 310]))
     b.extend(make(patched, [250, 310]))
     assert b._keys is bank
+    equal(a, b)
+
+
+@pytest.mark.parametrize("kept", [[2], [0], [0, 1, 3]])
+def test_freed_rows_can_be_dropped(backend, kept):
+    stock, patched = backend
+    lengths = [300, 290, 299, 280]
+    a, b = make(stock, lengths), make(patched, lengths)
+    x = mx.ones((len(kept), 2, 3, 8), mx.bfloat16)
+    for c in (a, b):
+        with capacity.dropping_freed_rows(True):
+            c.filter(_refill_order(kept))
+        c.update_and_fetch(x, x)
+    assert b._keys.shape[0] == b._values.shape[0] == len(kept)
+    equal(a, b)
+    a.extend(make(stock, [250, 310]))
+    b.extend(make(patched, [250, 310]))
+    equal(a, b)
+
+
+@pytest.mark.parametrize("wrap", ["none", "list", "minimax", "qsa"])
+def test_pending_copies_of_wrapped_banks_count(monkeypatch, wrap):
+    def layer():
+        bank = make(vlm_cache if wrap in ("minimax", "qsa") else lm_cache, [300, 290])
+        if wrap == "list":
+            return bank, lm_cache.CacheList(bank)
+        if wrap == "minimax":
+            return bank, SimpleNamespace(kv_cache=bank)
+        if wrap == "qsa":
+            qsa = _qwen4_language.BatchQSAKVCache([0, 0])
+            qsa._kv = bank
+            return bank, qsa
+        return bank, bank
+
+    banks, layers = zip(*(layer() for _ in range(8)))
+    monkeypatch.setattr(capacity, "get_max_working_set_bytes", mx.get_active_memory)
+    assert not capacity.freed_rows_must_go(layers, 1)
+    rows = [bank.extract(0) for bank in banks]
+    assert capacity.freed_rows_must_go(layers, 1)
+    monkeypatch.setattr(capacity, "get_max_working_set_bytes", lambda: 1 << 40)
+    assert not capacity.freed_rows_must_go(layers, 1)
+    monkeypatch.setattr(capacity, "get_max_working_set_bytes", mx.get_active_memory)
+    del rows
+    assert not capacity.freed_rows_must_go(layers, 1)
+
+
+def test_dropping_rows_of_a_nearly_full_bank_does_not_widen_it(backend):
+    stock, patched = backend
+    a, b = make(stock, [2300] * 16), make(patched, [2300] * 16)
+    columns = b._keys.shape[2]
+    x = mx.ones((16, 2, 1, 8), mx.bfloat16)
+    for c in (a, b):
+        c.update_and_fetch(x, x)
+    x = mx.ones((16, 2, b._keys.shape[2] - b._idx - 4, 8), mx.bfloat16)
+    for c in (a, b):
+        c.update_and_fetch(x, x)
+    assert b._keys.shape[2] == columns
+    for c in (a, b):
+        with capacity.dropping_freed_rows(True):
+            c.filter(list(range(15)))
+    assert b._keys.shape[0] == 15 and b._keys.shape[2] == columns
+    x = mx.ones((15, 2, 20, 8), mx.bfloat16)
+    for c in (a, b):
+        c.update_and_fetch(x, x)
     equal(a, b)
 
 

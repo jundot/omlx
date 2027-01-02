@@ -13,6 +13,8 @@ A lone row's ``KVCache`` keeps the stock layout and only grows on the ladder.
 """
 
 import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import mlx.core as mx
 from mlx_lm.generate import BatchGenerator, GenerationBatch
@@ -20,6 +22,7 @@ from mlx_lm.models.cache import BatchKVCache as LMBatchKVCache
 from mlx_lm.models.cache import KVCache as LMKVCache
 from mlx_vlm.models.cache import BatchKVCache, KVCache
 
+from ..utils.hardware import get_max_working_set_bytes
 from .kv_roll import _ladder_capacity, _roll_logical_prefix
 
 
@@ -36,6 +39,10 @@ _EARLY_GROWTH_MIN_BYTES = 256 * 1024**2
 _early_growth = {"allowed": False, "grown": False}
 _replaced = {"bytes": 0}
 _LONE_LADDER_MIN_STEPS = 32
+
+# Working set left free beside the copies of finished rows, or an eighth of it on small Macs.
+_SPARE_ROW_HEADROOM_BYTES = 4 * 1024**3
+_drop_freed_rows: ContextVar[bool] = ContextVar("drop_freed_rows", default=False)
 
 # mlx: a pending read makes the next write copy the bank; a copy this small costs less than an eval.
 _COPIED_BANK_BYTES = 64 * 1024**2
@@ -72,6 +79,52 @@ def grow_kv_capacity(cache, capacity: int) -> list[mx.array]:
         setattr(cache, name, new)
         grown.append(new)
     return grown
+
+
+def _banks(caches):
+    for c in caches:
+        if hasattr(c, "_settle_extracts"):
+            yield c
+            continue
+        # MiniMax M3 and the qwen4 QSA cache wrap a bank. Only stored attributes count:
+        # reading the QSA cache's ``kv_cache`` property merges its separate rows.
+        held = getattr(c, "__dict__", {})
+        yield from _banks(held.get("caches", ()))
+        yield from _banks(held[name] for name in ("kv_cache", "_kv") if name in held)
+
+
+def freed_rows_must_go(caches, kept: int) -> bool:
+    """True when pending row copies do not fit beside the freed rows and a rebuild peaks lower.
+
+    A rebuild holds the old and new banks of one entry in ``caches`` at a time.
+    """
+    copies = rebuilt = rebuild_peak = 0
+    for entry in caches:
+        old = new = pending = 0
+        for bank in _banks((entry,)):
+            rows = [ref() for ref in bank.__dict__.get("_extracts") or ()]
+            pending += sum(a.nbytes for a in rows if a is not None)
+            if bank.nbytes:
+                old += bank.nbytes
+                new += bank.nbytes * kept // int(bank._keys.shape[0])
+        copies += pending
+        rebuild_peak = max(rebuild_peak, rebuilt + pending + new)
+        rebuilt += pending + new - old
+    if copies <= rebuild_peak:
+        return False
+    limit = get_max_working_set_bytes()
+    headroom = min(_SPARE_ROW_HEADROOM_BYTES, limit // 8)
+    return limit - mx.get_active_memory() < copies + headroom
+
+
+@contextmanager
+def dropping_freed_rows(drop: bool):
+    """Let ``filter`` rebuild banks without their freed rows instead of keeping them."""
+    token = _drop_freed_rows.set(drop)
+    try:
+        yield
+    finally:
+        _drop_freed_rows.reset(token)
 
 
 def _logical_kv(cache):
@@ -352,9 +405,12 @@ class _CapacityMethods:
         """Refill freed rows in place from rows past ``len(kept)``.
 
         Freed rows stay for later joins until column growth trims them or the batch empties.
-        False for other orders or when ``drop`` takes half the width, which compacts instead.
+        False for other orders, when ``drop`` takes half the width or when freed rows must go,
+        which compacts instead.
         """
         count = len(kept)
+        if count < int(self._keys.shape[0]) and _drop_freed_rows.get():
+            return False
         moves = [(dst, src) for dst, src in enumerate(kept) if src != dst]
         if drop * 2 >= self._logical_width() or any(src < count for _, src in moves):
             return False
@@ -377,6 +433,7 @@ class _CapacityMethods:
         width = self._logical_width()
         length = width - start
         capacity = _ladder_capacity(length, self.step, _BANK_FRACTION)
+        capacity = min(capacity, int(self._keys.shape[2]))
         _, heads, _, key_dim = old_k.shape
         keys = mx.zeros((len(kept), heads, capacity, key_dim), old_k.dtype)
         values = mx.zeros((len(kept), heads, capacity, old_v.shape[3]), old_v.dtype)
