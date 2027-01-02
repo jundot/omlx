@@ -601,6 +601,31 @@ class BoundarySnapshotSSDStore:
             )
             return None
 
+    def discard(self, request_id: str, token_count: int) -> None:
+        """Delete one staged snapshot that its request has finished reading.
+
+        A snapshot whose write is still in flight stays for cleanup_request.
+        """
+        file_path = self._file_path(request_id, token_count)
+        with self._pending_lock:
+            if (request_id, token_count) in self._pending_writes:
+                return
+        if not self._is_safe_snapshot_path(file_path):
+            return
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError as exc:
+            # The prefix block is already stored. Continue the chain and
+            # let cleanup_request remove this file after the store finishes.
+            logger.debug(
+                "Deferring boundary snapshot cleanup for %s/%d: %s",
+                request_id,
+                token_count,
+                exc,
+            )
+            return
+        self._drop_registry_entry(request_id, token_count)
+
     @property
     def pending_bytes(self) -> int:
         with self._pending_lock:
