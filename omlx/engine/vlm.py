@@ -2382,7 +2382,12 @@ class VLMBatchedEngine(BaseEngine):
                 if model_type == "bailing_moe_v3_vl":
                     from ..patches.bailing_moe_v3_vl import vlm as ling_vl
 
-                    return ling_vl.load(self._model_name)
+                    return ling_vl.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                    )
                 if model_type == "muse_spark":
                     return muse_spark_model.load(
                         self._model_name,
