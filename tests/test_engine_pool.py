@@ -1079,6 +1079,26 @@ class TestQwenCpuShareMemoryEstimate:
         assert effective.deepseek_v41_engram_ssd_offload is True
         assert signature["deepseek_v41_engram_ssd_offload"] == "True"
 
+    def test_glimmer_vision_on_demand_preserves_image_allowance(self, tmp_path):
+        entry = EngineEntry(
+            model_id="glimmer",
+            model_path=str(tmp_path),
+            model_type="vlm",
+            engine_type="vlm",
+            config_model_type="muse_glimmer",
+            estimated_size=1000,
+            text_only_size=700,
+        )
+        pool = _make_pool()
+        pool._entries[entry.model_id] = entry
+        settings = ModelSettings()
+        original = pool._engine_runtime_signature(entry.model_id, settings)
+        settings.vision_encoder_on_demand = True
+        assert pool._engine_runtime_signature(entry.model_id, settings) != original
+        assert pool._entry_runtime_resident_size(entry, settings) == 1000
+        settings.skip_vision_encoder = True
+        assert pool._entry_runtime_resident_size(entry, settings) == 700
+
     def test_v41_ced_setting_changes_engine_signature(self, tmp_path):
         from omlx.model_settings import ModelSettings
 

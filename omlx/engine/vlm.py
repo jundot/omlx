@@ -2242,7 +2242,7 @@ class VLMBatchedEngine(BaseEngine):
         if self._loaded:
             return
 
-        from mlx_vlm.utils import load as vlm_load
+        from mlx_vlm.utils import load as default_vlm_load
 
         from ..engine_core import AsyncEngineCore, EngineConfig
         from ..scheduler import SchedulerConfig
@@ -2398,6 +2398,13 @@ class VLMBatchedEngine(BaseEngine):
                 with _load_optiq_vision_sidecar_on_load(
                     Path(self._model_name)
                 ):
+                    vlm_load = default_vlm_load
+                    if model_type == "muse_glimmer" and getattr(
+                        self._model_settings, "vision_encoder_on_demand", False
+                    ):
+                        from ..patches.muse_glimmer_loading import load_on_demand
+
+                        vlm_load = load_on_demand
                     load_kwargs = {
                         "trust_remote_code": self._trust_remote_code,
                     }
@@ -4702,6 +4709,13 @@ class VLMBatchedEngine(BaseEngine):
             )
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
+            and not (
+                model_type == "muse_glimmer"
+                and isinstance(
+                    getattr(self._vlm_model, "_omlx_deferred_vision_module", None),
+                    str,
+                )
+            )
         ):
             raise InvalidRequestError(
                 "This model is loaded without a vision encoder and does not "

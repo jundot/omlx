@@ -579,6 +579,7 @@ class ModelSettingsRequest(BaseModel):
     # Security: per-model opt-in for trust_remote_code (issue #926)
     trust_remote_code: bool | None = None
     skip_vision_encoder: bool | None = None
+    vision_encoder_on_demand: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
     embedding_query_prompt: str | None = None
@@ -3874,6 +3875,10 @@ async def update_model_settings(
         current_settings.trust_remote_code = bool(request.trust_remote_code)
     if "skip_vision_encoder" in sent:
         current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
+    if "vision_encoder_on_demand" in sent:
+        current_settings.vision_encoder_on_demand = bool(
+            request.vision_encoder_on_demand
+        )
     if "embedding_audio_enabled" in sent:
         current_settings.embedding_audio_enabled = bool(
             request.embedding_audio_enabled

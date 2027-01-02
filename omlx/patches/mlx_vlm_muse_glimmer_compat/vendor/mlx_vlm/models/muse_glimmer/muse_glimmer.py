@@ -42,6 +42,9 @@ class Model(nn.Module):
         self.config = config
         self.model_type = config.model_type
         self.language_model = LanguageModel(config.text_config)
+        self._init_vision(config)
+
+    def _init_vision(self, config):
         self.vision_tower = VisionModel(config.vision_config)
         self.vision_adapter = VisionAdapter(config)
         self.vision_projection = nn.Linear(
