@@ -687,6 +687,7 @@ class TestMuseGlimmerQuantPredicate:
 class TestHelpers:
     def test_is_moe_router_mlp_gate(self):
         assert _is_moe_router("model.layers.0.mlp.gate") is True
+        assert _is_moe_router("model.layers.4.mlp.gate.gate_proj") is True
 
     def test_is_moe_router_router(self):
         assert _is_moe_router("model.layers.0.block_sparse_moe.router") is True
@@ -1473,19 +1474,34 @@ class TestStreamingHelpers:
 
         assert not _oqe_cache_matches(cache, signature)
 
-    def test_ling_cache_from_the_unnormed_head_walk_is_recollected(self, tmp_path):
+    @pytest.mark.parametrize(
+        "config, old_walk",
+        [
+            ({"model_type": "bailing_hybrid"}, "native_inputs_v1"),
+            (
+                {
+                    "model_type": "bailing_moe_v3_vl",
+                    "text_config": {"model_type": "bailing_hybrid"},
+                },
+                "ling_mtp_normed_hidden_v1",
+            ),
+        ],
+    )
+    def test_ling_cache_from_an_older_head_walk_is_recollected(
+        self, tmp_path, config, old_walk
+    ):
         from omlx.oq import OQImatrixData, _oqe_cache_matches
 
         signature = _source_imatrix_signature(
             tmp_path,
-            {"model_type": "bailing_hybrid"},
+            config,
             num_samples=128,
             seq_length=512,
             calib_dataset="test",
         )
         cache = OQImatrixData(
             entries={},
-            metadata={**signature, "layer_walk": "native_inputs_v1"},
+            metadata={**signature, "layer_walk": old_walk},
             path="unused.npz",
         )
 
@@ -8264,6 +8280,28 @@ class TestMiniMaxSharedExpertLayout:
         assert (output / "dspark" / "model-dspark-00001.safetensors").read_bytes() == (
             b"weights"
         )
+
+    def test_ling_dspark_draft_is_copied_for_ling33_only(self, tmp_path):
+        source, output = tmp_path / "src", tmp_path / "out"
+        draft = source / "dspark"
+        draft.mkdir(parents=True)
+        output.mkdir()
+        bundle = {
+            "architectures": ["LingV3ForCausalLMDSparkMLA"],
+            "target_layer_ids": [55, 63, 71],
+            "block_size": 5,
+        }
+        (draft / "config.json").write_text(json.dumps({"dspark_config": bundle}))
+        (draft / "draft_model.safetensors").write_bytes(b"weights")
+        text = {"num_hidden_layers": 72, "index_compress_ratio": 4}
+
+        for nextn_layers, kept in ((1, False), (0, True)):
+            text["num_nextn_predict_layers"] = nextn_layers
+            config = {"model_type": "bailing_moe_v3_vl", "text_config": text}
+            (source / "config.json").write_text(json.dumps(config))
+            assert oq.keeps_bundled_draft(source) is kept
+            oq._copy_bundled_drafts(source, output)
+            assert (output / "dspark" / "draft_model.safetensors").is_file() is kept
 
     def test_mxfp8_scale_inv_passthrough_requires_minimax_source(self, config):
         config["quantization_config"] = {"quant_method": "mxfp8"}

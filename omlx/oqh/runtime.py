@@ -104,9 +104,16 @@ class _FusedSwitchGLU:
 
     # GLM-5.3's activation clamps gate and up at this limit.
     _oqh_limit = None
+    _oqh_post_clamp = False
 
     def oqh_rotated_input(self, x):
         return self.gate_proj.rotated_input(x)
+
+    def oqh_activate(self, gate, up):
+        down = self.down_proj
+        if self._oqh_post_clamp:
+            return down.rotate(self.activation(up, gate))
+        return fast.act_pair_had(gate, up, down.signs, down.block, self._oqh_limit)
 
     def oqh_experts(self, x, indices, sorted_indices: bool = False):
         """Expert outputs of rotated rows."""
@@ -114,10 +121,13 @@ class _FusedSwitchGLU:
         limit = self._oqh_limit
         if gate.gemv_rows(x, sorted_indices):
             y = gate.pair_rotated(x, indices, up)
-            act = fast.act_split_had(y, down.signs, down.block, limit)
+            if self._oqh_post_clamp:
+                act = self.oqh_activate(*mx.split(y, 2, axis=-1))
+            else:
+                act = fast.act_split_had(y, down.signs, down.block, limit)
         else:
             gu = [m.matmul_rotated(x, indices, sorted_indices) for m in (gate, up)]
-            act = fast.act_pair_had(*gu, down.signs, down.block, limit)
+            act = self.oqh_activate(*gu)
         return down.matmul_rotated(act, indices, sorted_indices)
 
     def __call__(
@@ -184,6 +194,7 @@ def _install_mlp(mlp) -> list:
     limit = getattr(getattr(mlp, "activation", None), "limit", None)
     if switch and limit is not None:
         _set(mlp, "_oqh_limit", limit)
+        _set(mlp, "_oqh_post_clamp", getattr(mlp.activation, "clamp_after_silu", False))
     return readers
 
 
