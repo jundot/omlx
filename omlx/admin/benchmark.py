@@ -13,6 +13,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import lru_cache
@@ -127,6 +128,7 @@ class BenchmarkRequest(BaseModel):
     warmup_mode: BenchmarkWarmupMode = BenchmarkWarmupMode.QUICK
     align_prompt_to_ane: bool = False
     force_lm_engine: bool = False
+    hold_other_requests: bool = True
     # When set, the benchmark runs against a remote OpenAI-compatible
     # endpoint instead of a local engine and model_id is the remote
     # model name (not validated against the local catalog).
@@ -982,6 +984,20 @@ async def _restore_concurrency(
         await engine_pool.apply_max_concurrent_requests(previous)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Benchmark: max concurrent requests restore failed: {e}")
+
+
+async def _restore_concurrency_and_release(
+    engine_pool: Any,
+    previous: int | None,
+    lifted: int | None,
+    limited_model: str | None,
+    held: bool,
+) -> None:
+    await _restore_concurrency(engine_pool, previous, lifted)
+    if limited_model is not None:
+        await engine_pool.apply_model_concurrency_limit(limited_model)
+    if held:
+        engine_pool.release_held_requests()
 
 
 def _tokens_after(timeline: list[tuple[float, int]], at: float) -> int:
@@ -2148,6 +2164,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     previous_concurrency: int | None = None
     model_limit_lifted = False
     lifted_concurrency: int | None = None
+    owns_models = not request.hold_other_requests
 
     try:
         run.model_settings_snapshot = _with_benchmark_context(
@@ -2182,6 +2199,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lora_adapter = getattr(model_settings, "lora_adapter", None)
 
         # Phase 1: Unload all loaded models
+        if request.hold_other_requests:
+            await _send_event(
+                run,
+                {
+                    "type": "progress",
+                    "phase": "unload",
+                    "message": "Waiting for running requests to finish...",
+                    "current": 0,
+                    "total": total_tests,
+                },
+            )
+            await engine_pool.hold_requests()
+            owns_models = True
         loaded_ids = engine_pool.get_loaded_model_ids()
         if loaded_ids:
             await _send_event(
@@ -2623,6 +2653,16 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         except Exception as e:
             logger.warning(f"Benchmark: failed to unload {request.model_id}: {e}")
 
+        if request.hold_other_requests:
+            _restore_speed_priority(engine_pool, previous_speed_priority)
+            _restore_prefill_first(engine_pool, previous_decode_fairness)
+            await asyncio.shield(
+                _restore_concurrency_and_release(
+                    engine_pool, previous_concurrency, lifted_concurrency, None, True
+                )
+            )
+            previous_concurrency = None
+
         # Done
         overall_duration = time.perf_counter() - overall_start
         run.status = "completed"
@@ -2742,10 +2782,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             },
         )
         # Try to unload the model on cancellation
-        try:
-            await engine_pool._unload_engine(request.model_id)
-        except Exception:
-            pass
+        if owns_models:
+            with suppress(Exception):
+                await engine_pool._unload_engine(request.model_id)
 
     except Exception as e:
         logger.error(f"Benchmark error: {e}", exc_info=True)
@@ -2759,12 +2798,22 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             },
         )
         # Try to unload the model on error
-        try:
-            await engine_pool._unload_engine(request.model_id)
-        except Exception:
-            pass
+        if owns_models:
+            with suppress(Exception):
+                await engine_pool._unload_engine(request.model_id)
 
     finally:
+        _restore_speed_priority(engine_pool, previous_speed_priority)
+        _restore_prefill_first(engine_pool, previous_decode_fairness)
+        restored = asyncio.create_task(
+            _restore_concurrency_and_release(
+                engine_pool,
+                previous_concurrency,
+                lifted_concurrency,
+                request.model_id if model_limit_lifted else None,
+                request.hold_other_requests,
+            )
+        )
         if chat is not None:
             try:
                 await chat.aclose()
@@ -2775,16 +2824,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 run.sampler.stop()
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"Benchmark: sampler stop failed: {e}")
-        _restore_speed_priority(engine_pool, previous_speed_priority)
-        _restore_prefill_first(engine_pool, previous_decode_fairness)
-        # Shielded: a second cancel while restoring must not leave the cap raised.
-        await asyncio.shield(
-            _restore_concurrency(engine_pool, previous_concurrency, lifted_concurrency)
-        )
-        if model_limit_lifted:
-            await asyncio.shield(
-                engine_pool.apply_model_concurrency_limit(request.model_id)
-            )
+        await asyncio.shield(restored)
 
 
 async def _run_external_benchmark(run: BenchmarkRun) -> None:

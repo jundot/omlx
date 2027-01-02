@@ -401,6 +401,7 @@ class TestActiveBenchEndpoint:
             "model_id": "model-x",
             "context_profile": "code_python",
             "force_lm_engine": False,
+            "hold_other_requests": True,
             "external": False,
             "queue_id": None,
         }
