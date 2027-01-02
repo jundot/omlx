@@ -100,6 +100,7 @@ from .model_settings import (
     validate_ane_prefill,
 )
 from .oqh.format import is_oqh_checkpoint
+from .patches import qwen35_verify_qmm
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -5044,6 +5045,19 @@ class EnginePool:
                     self._mark_drafter_failure(entry, "DFlash", drafter_id, e)
                 else:
                     engine.set_dflash_drafter(drafter)
+
+            if (
+                getattr(model_settings, "dflash_enabled", False)
+                and type(engine) in (BatchedEngine, VLMBatchedEngine)
+                and engine.dflash_drafter is None
+                and not getattr(engine, "is_diffusion_model", False)
+            ):
+                target = (
+                    engine._model if type(engine) is BatchedEngine else engine.vlm_model
+                )
+                await asyncio.get_running_loop().run_in_executor(
+                    get_mlx_executor(), qwen35_verify_qmm.choose_routes, target
+                )
 
             # MiniMax M3.1 bundles its DSpark draft in dspark/; Lightning MTP
             # runs it through the same block-drafter verify path.

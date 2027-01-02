@@ -85,8 +85,16 @@ def apply_batched_decode_qmm_patch() -> bool:
         rows, _, K = x.shape
         N = self.scales.shape[0]
         route = _route(rows, K, N, self.bits, self.group_size, x.dtype)
+        if route is None:
+            return orig_call(self, x)
+        timed_key = qwen35_verify_qmm._timed_route_key(
+            route, rows, K, N, self.bits, self.group_size, x.dtype
+        )
         key = (route, rows, K, N, self.bits, self.group_size, x.dtype)
-        if route is None or _CHECKED.get(key) is False:
+        if (
+            not qwen35_verify_qmm._TIMED_ROUTES.get(timed_key, True)
+            or _CHECKED.get(key) is False
+        ):
             return orig_call(self, x)
         y = qwen35_verify_qmm.run_route(self, x.reshape(rows, K), route)
         if key not in _CHECKED:

@@ -264,3 +264,18 @@ def test_load_times_the_affine_projections_beside_other_modes(monkeypatch):
     model.layers = [coded, linear]
     vq.choose_routes(nn.Module(), model)
     assert timed == ["affine"]
+
+
+@pytest.mark.parametrize("mtp_enabled", [False, True])
+def test_nax_target_only_load_leaves_verify_timing_lazy(monkeypatch, mtp_enabled):
+    model = nn.Module()
+    model.projection = nn.QuantizedLinear(256, 256, bias=False, group_size=64, bits=4)
+    model._omlx_mtp_decode_enabled = mtp_enabled
+    timed = []
+    monkeypatch.setattr(vq.mx, "default_device", lambda: vq.mx.gpu)
+    monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    monkeypatch.setattr(
+        vq, "tensor_rows_route", lambda layer, *args: timed.append(layer)
+    )
+    vq.choose_routes(model)
+    assert timed == []

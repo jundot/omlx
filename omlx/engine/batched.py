@@ -28,6 +28,7 @@ from ..model_settings import (
     validate_ane_prefill,
 )
 from ..oqh.format import is_oqh_checkpoint, reads_a8
+from ..patches import qwen35_verify_qmm
 from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
@@ -879,6 +880,11 @@ class BatchedEngine(BaseEngine):
         if draft_path:
             await loop.run_in_executor(
                 get_mlx_executor(), attach_specprefill_draft, self, draft_path
+            )
+
+        if not (self._model_settings and self._model_settings.dflash_enabled):
+            await loop.run_in_executor(
+                get_mlx_executor(), qwen35_verify_qmm.choose_routes, self._model
             )
 
         self._loaded = True

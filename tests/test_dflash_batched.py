@@ -1320,8 +1320,9 @@ def test_block_attention_kernel_matches_the_stock_op(ring, block):
     assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item()
 
 
-def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
+def test_faster_on_this_gpu_times_each_key_once(monkeypatch, caplog):
     monkeypatch.setattr(gpu_timing, "_FASTER", {})
+    caplog.set_level("DEBUG", logger=gpu_timing.__name__)
     calls = []
 
     def build(name, array):
@@ -1332,16 +1333,16 @@ def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
         return run
 
     one = mx.ones((4,))
-    first = gpu_timing.faster_on_this_gpu(
-        "key", build("candidate", one), build("stock", one)
-    )
+    key = ("verify_stock", "sg8", 1, 512, 1024, 4, 64, mx.bfloat16)
+    first = gpu_timing.faster_on_this_gpu(key, build("candidate", one), build("stock", one))
     timed = len(calls)
     assert timed > 0 and isinstance(first, bool)
-    again = gpu_timing.faster_on_this_gpu(
-        "key", build("candidate", one), build("stock", one)
-    )
+    again = gpu_timing.faster_on_this_gpu(key, build("candidate", one), build("stock", one))
     assert again is first
     assert len(calls) == timed
+    (record,) = (record for record in caplog.records if record.name == gpu_timing.__name__)
+    assert record.args[0] == key
+    assert "candidate=" in record.getMessage() and "stock=" in record.getMessage()
 
 
 def test_default_block_fills_one_matrix_tile_without_tensor_units(monkeypatch):

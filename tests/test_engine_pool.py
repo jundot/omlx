@@ -1987,6 +1987,53 @@ class TestEnginePoolAsync:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("engine_type", ["batched", "vlm"])
+    @pytest.mark.parametrize("draft_status", ["missing", "unsupported", "failed", "attached"])
+    async def test_dflash_without_an_attachment_times_the_target(
+        self, pool_with_mock_engines, engine_type, draft_status
+    ):
+        pool = pool_with_mock_engines
+        pool._scheduler_config.max_num_seqs = 8
+        entry = pool.get_entry("model-a")
+        entry.engine_type = engine_type
+        entry.model_type = "vlm" if engine_type == "vlm" else "llm"
+        entry.config_model_type = "llama" if draft_status == "unsupported" else "qwen3_5"
+        language = SimpleNamespace(rollback_speculative_cache=lambda: None)
+        target = SimpleNamespace(language_model=language) if engine_type == "vlm" else language
+        draft = SimpleNamespace(kind="dflash", block_size=8, target_layer_ids=[0], depth=7)
+
+        async def start(engine):
+            engine._tokenizer = SimpleNamespace(encode=lambda text: [])
+            if engine_type == "vlm":
+                engine._vlm_model = target
+                engine._adapter = SimpleNamespace(_language_model=language)
+            else:
+                engine._model = target
+
+        engine_class = VLMBatchedEngine if engine_type == "vlm" else BatchedEngine
+        load_error = RuntimeError("draft load failed") if draft_status == "failed" else None
+        settings = ModelSettings(
+            dflash_enabled=True,
+            dflash_draft_model=None if draft_status == "missing" else "/draft",
+        )
+        with (
+            patch.object(engine_class, "start", start),
+            patch(
+                "omlx.engine_pool.load_dflash_drafter", return_value=draft, side_effect=load_error
+            ) as load,
+            patch("omlx.patches.qwen35_verify_qmm.choose_routes") as choose,
+        ):
+            engine = await pool.get_engine("model-a", runtime_settings=settings)
+
+        assert load.call_count == (1 if draft_status in ("failed", "attached") else 0)
+        if draft_status == "attached":
+            assert engine.dflash_drafter is draft
+            assert choose.call_args_list == []
+        else:
+            assert engine.dflash_drafter is None
+            choose.assert_called_once_with(target)
+
+    @pytest.mark.asyncio
     async def test_dflash_bare_draft_name_resolves_to_local_path(
         self, pool_with_mock_engines
     ):

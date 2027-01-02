@@ -1808,39 +1808,54 @@ def _beats_stock(layer, key: tuple) -> bool:
     )
 
 
-def _route_key(layer, rows: int, width: int, outputs: int, dtype) -> tuple:
-    bits, group_size = layer.bits, layer.group_size
-    route = _verify_route(rows, width, outputs, bits, group_size, dtype)
+def _timed_route_key(
+    route, rows: int, width: int, outputs: int, bits: int, group_size: int, dtype
+) -> tuple:
     return route, (rows + 7) // 8, width, outputs, bits, group_size, dtype
 
 
-def _layer_route(layer, rows: int, width: int, outputs: int, dtype):
+def _route_key(layer, rows: int, width: int, outputs: int, dtype) -> tuple:
+    bits, group_size = layer.bits, layer.group_size
+    route = _verify_route(rows, width, outputs, bits, group_size, dtype)
+    return _timed_route_key(route, rows, width, outputs, bits, group_size, dtype)
+
+
+def _layer_route(layer, rows: int, width: int, outputs: int, dtype, *, sums=None):
     key = _route_key(layer, rows, width, outputs, dtype)
+    if key[0] == "sg8" and sums is not None and layer.group_size == _SUM_GROUP:
+        return "sg8"
     return key[0] if _TIMED_ROUTES.get(key, True) else None
 
 
-def choose_routes(target, drafter) -> None:
-    """Time the verify kernels for every projection of both models.
+def choose_routes(target, drafter=None) -> None:
+    """Time batched decode and verify routes for loaded models.
 
-    Runs once at load. Requests only read the verdicts, and a shape that was never
-    timed keeps its own kernel.
+    On NAX, target-only loads leave verify timing on demand.
     """
     if mx.default_device() != mx.gpu:
         return
     started = time.perf_counter()
     set_verify_qmm_armed(True)
     try:
+        nax = is_nax_available()
+        if nax and drafter is None:
+            return
         language = getattr(target, "language_model", target)
         verified = [module for _, module in language.named_modules()]
-        drafting = [module for _, module in drafter.named_modules()]
-        if is_nax_available():
+        drafting = (
+            [module for _, module in drafter.named_modules()]
+            if drafter is not None
+            else []
+        )
+        if nax:
             for module in verified + drafting:
                 if isinstance(module, nn.QuantizedLinear) and module.mode == "affine":
                     tensor_rows_route(module, _TENSOR_PROBE_ROWS, module.scales.dtype)
             return
         _time_routes(verified + drafting)
-        for module in filter(_calls_project, verified):
-            _time_shared_launches(module)
+        if drafter is not None or getattr(language, "_omlx_mtp_decode_enabled", False):
+            for module in filter(_calls_project, verified):
+                _time_shared_launches(module)
         for module in drafting:
             _time_shared_launches(module)
     except Exception:
@@ -2063,15 +2078,16 @@ def apply_verify_qmm_patch() -> bool:
         N = self.scales.shape[0]
         if 6 <= rows <= 16 and stock_qmv_nax(K, N, self.bits):
             return orig_call(self, x)
+        sums = group_sums_for(x)
         if tensor_rows_route(self, rows, x.dtype):
             route = "skinny"
         else:
-            route = _layer_route(self, rows, K, N, x.dtype)
+            route = _layer_route(self, rows, K, N, x.dtype, sums=sums)
         if route is None:
             return orig_call(self, x)
         try:
             # Batched verify rows (requests x block) share one weight pass.
-            y = run_route(self, x.reshape(rows, K), route, sums=group_sums_for(x))
+            y = run_route(self, x.reshape(rows, K), route, sums=sums)
             if y is None:
                 return orig_call(self, x)
             if hasattr(self, "bias"):

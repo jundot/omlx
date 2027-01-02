@@ -1605,3 +1605,55 @@ class TestBatchedEngineA8ModelGuard:
             await engine.start()
 
         apply_a8.assert_not_called()
+
+
+class TestBatchedEngineChooseRoutes:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dflash_enabled", [False, True])
+    async def test_choose_routes_runs_only_when_dflash_disabled(self, dflash_enabled):
+        engine = BatchedEngine(
+            model_name="test-model",
+            model_settings=ModelSettings(dflash_enabled=dflash_enabled),
+        )
+        model = SimpleNamespace(config={"model_type": "qwen3"})
+        core = MagicMock()
+        core.engine.start = AsyncMock()
+        with (
+            patch("omlx.engine.batched.get_tokenizer_config", return_value={}),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=(model, object()),
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.utils.model_loading.materialize_lazy_state"),
+            patch("omlx.utils.model_loading.apply_activation_fp16"),
+            patch("omlx.patches.moe_gate_up_fusion.apply_moe_gate_up_fusion"),
+            patch("omlx.patches.qwen35_moe_router.apply_qwen35_moe_router_patch"),
+            patch("omlx.patches.sdpa256_attention.apply_sdpa256_attention_patch"),
+            patch(
+                "omlx.patches.qwen35_fa256_attention.apply_qwen35_fa256_attention_patch"
+            ),
+            patch("omlx.patches.qwen35_q4_mlp.apply_qwen35_q4_mlp_patch"),
+            patch(
+                "omlx.patches.qwen35_q4_mlp.apply_qwen35_q4_lm_prefill_linear_patch"
+            ),
+            patch(
+                "omlx.patches.qwen35_moe_weighted_sum.apply_qwen35_moe_weighted_sum_patch"
+            ),
+            patch(
+                "omlx.patches.qwen35_ragged_decode.apply_qwen35_ragged_decode_patch"
+            ),
+            patch("omlx.engine_core.AsyncEngineCore", return_value=core),
+            patch("omlx.engine_core.get_mlx_executor", return_value=None),
+            patch("omlx.patches.qwen35_verify_qmm.choose_routes") as choose,
+        ):
+            await engine.start()
+
+        if dflash_enabled:
+            choose.assert_not_called()
+        else:
+            choose.assert_called_once_with(model)
