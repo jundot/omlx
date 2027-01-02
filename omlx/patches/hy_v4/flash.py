@@ -161,7 +161,7 @@ class CompressedIndexer(nn.Module):
         valid = ends < total
         groups = mx.take_along_axis(
             pooled, mx.minimum(ends, total - 1)[..., None], axis=1
-        ).astype(mx.float32)
+        )
         q = rotate(
             self.rope,
             q.swapaxes(1, 2),
@@ -182,7 +182,7 @@ class CompressedIndexer(nn.Module):
             return indices[:, None].astype(mx.int32)
         q = q.astype(mx.float32)
         w = w.swapaxes(-1, -2)[..., None]
-        keys_t = groups[:, None].swapaxes(-1, -2)
+        keys_t = groups.astype(mx.float32)[:, None].swapaxes(-1, -2)
         if (
             verify_dispatch.eligible(length)
             and b == 1
@@ -231,6 +231,8 @@ class CompressedIndexer(nn.Module):
         if keep + 1 not in indexing.NATIVE_TOPK or groups.shape[1] < keep + 1:
             return None
         scores = indexing.scores(q, groups[:, None], w, causal=False)
+        if scores is None:
+            scores = indexing.decode_batch_scores(q, groups[:, None], w)
         if scores is None:
             return None
         count = groups.shape[1]

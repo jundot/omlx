@@ -94,6 +94,7 @@ from .model_settings import (
     dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    glimmer_int8_attention_on,
     is_qwen4_exp_model_type,
     lora_adapter_conflict,
     specprefill_draft,
@@ -1487,6 +1488,8 @@ class EnginePool:
         add("a8_prefill_enabled", oq_a8_active)
         if oq_a8_active:
             add("a8_prefill_min_tokens", data.get("a8_prefill_min_tokens", 128))
+            if entry is not None and entry.config_model_type == "muse_glimmer":
+                add("glimmer_int8_attention", glimmer_int8_attention_on(data))
 
         ane_active = bool(data.get("qwen35_ane_prefill_enabled", False))
         model_type = entry.config_model_type if entry else None
@@ -2492,6 +2495,7 @@ class EnginePool:
                 context,
                 target.kv_format_for(settings.splash_kv_format),
                 target.binary.version,
+                getattr(model_settings, "skip_vision_encoder", False),
             )
 
         context = self._splash_sizing_context(entry, model_settings, target)
@@ -2697,6 +2701,7 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
+        language_only = getattr(model_settings, "skip_vision_encoder", False)
         splash_decides = (
             target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
         )
@@ -2710,6 +2715,7 @@ class EnginePool:
                 requested_context,
                 kv_format,
                 target.binary.version,
+                language_only,
             )
         ):
             # The budget cannot hold the explicit limit (the room under the
@@ -2757,6 +2763,7 @@ class EnginePool:
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
                 exact_cached_states=integrations.splash_exact_cached_states,
+                language_only=language_only,
                 lora_adapter=lora_adapter,
             ),
         )
@@ -4868,13 +4875,17 @@ class EnginePool:
                         lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
-                    engine = STTEngine(model_name=entry.model_path)
+                    engine = STTEngine(
+                        model_name=entry.model_path,
+                        trust_remote_code=trc,
+                    )
                 elif entry.engine_type == "audio_tts":
                     engine = TTSEngine(model_name=entry.model_path)
                 elif entry.engine_type == "audio_sts":
                     engine = STSEngine(
                         model_name=entry.model_path,
                         config_model_type=entry.config_model_type,
+                        trust_remote_code=trc,
                     )
                 else:
                     engine = BatchedEngine(

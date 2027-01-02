@@ -3825,7 +3825,7 @@
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
                 }
-                if (this.selectedModel?.skip_vision_encoder_supported) {
+                if (this.visionEncoderBytes()) {
                     payload.skip_vision_encoder = !!ms.skip_vision_encoder;
                 }
                 if (isDiffusion) {
@@ -5009,6 +5009,14 @@
                 if (this.modelSettings.external_engine) return this.modelSettings.external_engine;
                 if (!this.isGgufModel()) return '';
                 return this.firstUsableExternalEngine() || this.modelSettings.external_engines?.[0]?.id || '';
+            },
+
+            visionEncoderBytes() {
+                const id = this.effectiveExternalEngine();
+                const server = id
+                    ? this.modelSettings.external_engines.find(e => e.id === id)
+                    : this.selectedModel;
+                return server?.vision_encoder_bytes || 0;
             },
 
             externalEngineDraftRepo() {
@@ -8873,7 +8881,7 @@
             oqSelectedModelHasNgramTable() {
                 const type = (this.oqSelectedModelType() || '')
                     .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
-                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro'].includes(type);
+                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro', 'agnes_moe'].includes(type);
             },
 
             oqPreservesNgram() {

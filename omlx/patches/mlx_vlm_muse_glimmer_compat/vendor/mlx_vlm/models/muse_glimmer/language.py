@@ -24,6 +24,7 @@ from mlx_lm.models.rope_utils import initialize_rope
 
 from omlx.affine4 import Affine4KVCache
 from omlx.patches.mlx_lm_mtp import packed_rows
+from omlx.patches.mlx_vlm_muse_glimmer_compat import int8_prefill
 from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
 from omlx.patches.qwen35_deferred_realign import tails
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
@@ -88,7 +89,24 @@ def _attention_sdpa(
     scale: float,
     mask: Optional[mx.array],
     sliding_window: Optional[int],
+    int8: bool = False,
 ) -> mx.array:
+    if int8 and int8_prefill.fits(queries, keys, values, mask):
+        start = int8_prefill.START
+        cut = start - (keys.shape[2] - queries.shape[2])
+        if cut <= 0:
+            return int8_prefill.attend(queries, keys, values, scale)
+        prefix = _attention_sdpa(
+            queries[:, :, :cut],
+            keys[:, :, :start],
+            values[:, :, :start],
+            cache=cache,
+            scale=scale,
+            mask="causal",
+            sliding_window=None,
+        )
+        suffix = int8_prefill.attend(queries[:, :, cut:], keys, values, scale)
+        return mx.concatenate([prefix, suffix], axis=2)
     plain = isinstance(keys, mx.array) and (
         isinstance(mask, str) or (sliding_window and mask is None)
     )
@@ -221,6 +239,7 @@ class Attention(nn.Module):
         self.qk_scale_factor = args.qk_scale_factor
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
         self.rope_base = args.layer_rope_theta[layer_idx] or None
+        self.glimmer_int8_prefill = False
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
         self.sliding_window = args.sliding_window if self.is_sliding else None
 
@@ -290,6 +309,7 @@ class Attention(nn.Module):
             cache=cache,
             scale=self.scale,
             mask=mask,
+            int8=self.glimmer_int8_prefill,
             sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
@@ -488,11 +508,15 @@ class TextModel(nn.Module):
         else:
             full_mask, sliding_mask = self._masks(hidden_states, cache, verify)
 
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            mask = sliding_mask if layer.is_sliding else full_mask
-            hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
-            if flush and index in _FLUSH_AFTER:
-                mx.async_eval(hidden_states)
+        idx = self.full_attention_idx
+        with int8_prefill.prefill_window(
+            self.layers[idx].self_attn, hidden_states, cache[idx], full_mask
+        ):
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                mask = sliding_mask if layer.is_sliding else full_mask
+                hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
+                if flush and index in _FLUSH_AFTER:
+                    mx.async_eval(hidden_states)
         return self.norm(hidden_states)
 
 

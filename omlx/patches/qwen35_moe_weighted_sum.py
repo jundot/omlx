@@ -18,18 +18,19 @@ from typing import Any
 import mlx.core as mx
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.utils.hardware import get_apple_gpu_generation
 
 from .m5_gather_qmm import fused_gate_up_activation, nax_sorted_switch
 from .m5_gather_qmm_a8 import try_routed_a8
 from .moe_routes import sort_routes
 from .prompt_tiles import sorted_switch
+from .qwen35_moe_grouped_rows import M1_GENERATION, M1_MOST_ROWS
 from .qwen35_moe_router import softmax_topk_rows
 
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-# Shorter prefill chunks keep the stock body.
-_MIN_TOKENS = 1024
+_MIN_TOKENS = M1_MOST_ROWS + 1 if get_apple_gpu_generation() == M1_GENERATION else 1024
 
 
 def _native_weighted_sum():

@@ -623,7 +623,9 @@ def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
 def _config_model_type(model_path: str | Path) -> str | None:
     """The checkpoint's declared ``model_type``, or None when unreadable."""
     try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
+        config = json.loads(
+            (Path(model_path) / "config.json").read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return None
     value = config.get("model_type") if isinstance(config, dict) else None
@@ -681,6 +683,11 @@ def maybe_apply_pre_load_patches(
       ``VLMBatchedEngine``, so no separate ``vision_config`` gate is needed.
     Safe to call repeatedly; the patches are idempotent.
     """
+    if for_vlm:
+        model_type = _config_model_type(model_name)
+        if apply_chat_template_sandbox_patch(model_type):
+            logger.info("Sandboxed %s chat template rendering", model_type)
+
     from ..model_settings import validate_moe_expert_offload
     from ..oqh.loading import install_load_hook, require_native
 
@@ -802,9 +809,6 @@ def maybe_apply_pre_load_patches(
                 )
 
     model_type = config.get("model_type")
-    if for_vlm and apply_chat_template_sandbox_patch(model_type):
-        logger.info("Sandboxed %s chat template rendering", model_type)
-
     if for_vlm and model_type == "minicpm5_moe":
         apply_minicpm5_moe_patch()
     if for_vlm and (

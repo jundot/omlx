@@ -90,12 +90,12 @@ def _register_mlx_vlm() -> None:
     _REGISTERED = True
 
 
-def load(model_path: str | Path):
+def load(model_path: str | Path, *, lazy: bool = False):
     """Load a Ling Flash checkpoint with mlx-lm and its processor."""
     _register_mlx_vlm()
     path = get_model_path(str(model_path))
     model, config = load_model(
-        path, get_model_classes=lambda config: (Model, ModelArgs)
+        path, lazy=lazy, get_model_classes=lambda config: (Model, ModelArgs)
     )
     if is_mtp_active():
         draft = ling_dspark_weights(path, config)
