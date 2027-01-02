@@ -771,11 +771,18 @@ def test_official_oq3_refines_routed_expert_codes_in_place(tmp_path, monkeypatch
 
     from omlx import oq
     from omlx.patches.deepseek_v41 import oq as converter
+    from omlx.patches.deepseek_v41 import oqh as v41_oqh
     from omlx.patches.deepseek_v41.loading import load
 
     source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
     tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    # This test checks refinement, not the host's available memory; keep it
+    # independent of the runner's ambient process footprint (CI xdist workers).
+    gib = 1024**3
+    monkeypatch.setattr(
+        v41_oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 0)
+    )
 
     real_refine = converter.refine_experts
 
@@ -870,3 +877,442 @@ def test_unobserved_expert_uses_affine_three_bits_without_importance():
         for suffix, expected in zip(("weight", "scales", "biases"), observed):
             assert mx.array_equal(result["p." + suffix][0], expected).item()
         assert spec["bits"] == 3 and spec["mode"] == "affine"
+
+
+def test_preflight_calibration_memory_refuses_when_resident_model_exceeds_budget(
+    monkeypatch,
+):
+    from omlx.patches.deepseek_v41 import oq as v41_oq
+
+    gib = 1024**3
+    monkeypatch.setattr(
+        v41_oq, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 10 * gib)
+    )
+    seen = []
+
+    def admission(source, fraction, **kwargs):
+        seen.append(fraction)
+        return 95 * gib
+
+    monkeypatch.setattr(v41_oq, "admission_bytes", admission)
+    with pytest.raises(RuntimeError, match="MoE expert offload resident fraction"):
+        v41_oq._preflight_calibration_memory("source", 0.28, True)
+    monkeypatch.setattr(v41_oq, "admission_bytes", lambda *args, **kwargs: 80 * gib)
+    assert v41_oq._preflight_calibration_memory("source", 0.28, True) == 80 * gib
+    monkeypatch.setattr(v41_oq, "admission_bytes", admission)
+    with pytest.raises(RuntimeError, match="MoE expert offload disabled"):
+        v41_oq._preflight_calibration_memory("source", None, True)
+    assert seen == [0.28, 1.0]
+
+
+def test_memory_guard_headroom_falls_back_when_dynamic_ceiling_below_usage(
+    tmp_path, monkeypatch
+):
+    from omlx.patches.deepseek_v41 import calibration
+
+    gib = 1024**3
+
+    class Enforcer:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_admission_ceiling(self):
+            return 700 * 1024**2
+
+        def get_admission_soft_target(self):
+            return 630 * 1024**2
+
+        def get_residency_ceiling(self):
+            return 4 * gib
+
+    monkeypatch.setattr(
+        calibration, "ProcessMemoryEnforcer", lambda **kwargs: Enforcer()
+    )
+    monkeypatch.setattr(calibration, "get_phys_footprint", lambda: 840 * 1024**2)
+    monkeypatch.setattr(calibration, "resolve_default_base_path", lambda: tmp_path)
+    monkeypatch.setattr(calibration.time, "sleep", lambda _: None)
+    assert calibration._memory_guard_headroom() == (
+        4 * gib,
+        4 * gib,
+        840 * 1024**2,
+    )
+
+
+def test_offloaded_gram_pass_uses_model_fraction_and_maps_expert_slots(
+    tmp_path, monkeypatch
+):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import oq as core_oq
+    from omlx.patches.deepseek_v41 import oqh
+    from omlx.patches.deepseek_v41.loading import load as real_load
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+    requested = {}
+    gib = 1024**3
+
+    def calibration_data(*args, **kwargs):
+        requested["num_samples"] = args[2]
+        return tokens
+
+    monkeypatch.setattr(core_oq, "_load_calibration_data", calibration_data)
+    monkeypatch.setattr(oqh, "calibration_moe_offload_fraction", lambda path: 0.5)
+    monkeypatch.setattr(oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 0))
+    monkeypatch.setattr(oqh, "_gram_pass_workspace_bytes", lambda *args: 2 * gib)
+    monkeypatch.setattr(
+        oqh, "_gram_pass_reserve_bytes", lambda source, reserve: reserve
+    )
+    budgets = []
+
+    def fit_fraction(source, budget, **kwargs):
+        budgets.append(budget)
+        return 0.5
+
+    monkeypatch.setattr(oqh, "fit_resident_fraction", fit_fraction)
+    seen = {}
+
+    def spy_load(path, **kwargs):
+        seen.update(kwargs)
+        return real_load(path, **kwargs)
+
+    monkeypatch.setattr(oqh, "load", spy_load)
+    names = {
+        f"language_model.layers.0.ffn.experts.{proj}" for proj in ("w1", "w3", "w2")
+    }
+    grams = oqh.iter_layer_grams(str(source), names, num_samples=128, seq_length=8)
+    try:
+        layer, modules, collector = next(grams)
+        assert layer == 0
+        assert seen["moe_expert_offload_resident_fraction"] == 0.5
+        assert requested["num_samples"] == 128
+        assert budgets == [72 * gib]
+        assert modules["language_model.layers.0.ffn.experts.w1"].weight.shape[0] == 4
+        owner = collector.owner("language_model.layers.0.ffn.experts.w1")
+        rows, _, experts = collector._merged_rows(owner)
+        assert rows.shape[1] == 64
+        assert experts.size > 0
+        assert int(experts.min()) >= 0 and int(experts.max()) < 4
+    finally:
+        grams.close()
+
+
+def test_gram_pass_lowers_offload_fraction_instead_of_samples(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import oq as core_oq
+    from omlx.patches.deepseek_v41 import oqh
+    from omlx.patches.deepseek_v41.loading import load as real_load
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+    requested = {}
+    gib = 1024**3
+
+    def calibration_data(*args, **kwargs):
+        requested["num_samples"] = args[2]
+        return tokens
+
+    monkeypatch.setattr(core_oq, "_load_calibration_data", calibration_data)
+    monkeypatch.setattr(oqh, "calibration_moe_offload_fraction", lambda path: 0.5)
+    monkeypatch.setattr(
+        oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 5 * gib)
+    )
+    workspace_calls = []
+
+    def workspace(source, num_samples, seq_length, layers_per_pass):
+        workspace_calls.append((num_samples, seq_length, layers_per_pass))
+        return 2 * gib
+
+    monkeypatch.setattr(oqh, "_gram_pass_workspace_bytes", workspace)
+    monkeypatch.setattr(
+        oqh, "_gram_pass_reserve_bytes", lambda source, reserve: reserve
+    )
+    budgets = []
+
+    def fit_fraction(source, budget, **kwargs):
+        budgets.append(budget)
+        return 0.125
+
+    monkeypatch.setattr(oqh, "fit_resident_fraction", fit_fraction)
+    messages = []
+    monkeypatch.setattr(
+        oqh.logger, "info", lambda msg, *args: messages.append(msg % args)
+    )
+    seen = {}
+
+    def spy_load(path, **kwargs):
+        seen.update(kwargs)
+        return real_load(path, **kwargs)
+
+    monkeypatch.setattr(oqh, "load", spy_load)
+    names = {
+        f"language_model.layers.0.ffn.experts.{proj}" for proj in ("w1", "w3", "w2")
+    }
+    grams = oqh.iter_layer_grams(str(source), names, num_samples=176, seq_length=512)
+    try:
+        next(grams)
+        assert workspace_calls == [(176, 512, 2)]
+        assert requested["num_samples"] == 176
+        assert budgets == [
+            90 * gib - 5 * gib - 2 * gib - oqh._GRAM_PASS_REFINE_RESERVE_BYTES
+        ]
+        assert seen["moe_expert_offload_resident_fraction"] == 0.125
+        assert any("resident fraction 0.5 -> 0.125" in m for m in messages)
+    finally:
+        grams.close()
+
+
+def test_gram_pass_reserve_scales_with_model_layer_size(tmp_path):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx.patches.deepseek_v41 import oqh
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    reserve = oqh._gram_pass_reserve_bytes(str(source), 16 * 1024**3)
+    assert 0 < reserve < 1024**2
+
+
+def test_gram_pass_refuses_when_minimum_offload_does_not_fit(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx.patches.deepseek_v41 import oqh
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    gib = 1024**3
+    monkeypatch.setattr(
+        oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 5 * gib)
+    )
+    monkeypatch.setattr(oqh, "_gram_pass_workspace_bytes", lambda *args: 2 * gib)
+    monkeypatch.setattr(oqh, "fit_resident_fraction", lambda *args, **kwargs: None)
+    with pytest.raises(RuntimeError, match="minimum MoE expert offload"):
+        oqh._calibration_gram_fraction(
+            source,
+            0.5,
+            num_samples=176,
+            seq_length=512,
+            layers_per_pass=2,
+            reserve_bytes=oqh._GRAM_PASS_REFINE_RESERVE_BYTES,
+        )
+    monkeypatch.setattr(
+        oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 100 * gib)
+    )
+    with pytest.raises(RuntimeError, match="Gram workspace"):
+        oqh._calibration_gram_fraction(
+            source,
+            0.5,
+            num_samples=176,
+            seq_length=512,
+            layers_per_pass=2,
+            reserve_bytes=oqh._GRAM_PASS_REFINE_RESERVE_BYTES,
+        )
+
+
+def test_offloaded_sensitivity_matches_resident_fisher(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import oq as core_oq
+    from omlx.patches.deepseek_v41 import sensitivity_offload
+    from omlx.patches.deepseek_v41.loading import load
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+    monkeypatch.setattr(core_oq, "_load_calibration_data", lambda *a, **k: tokens)
+    resident, resident_proc = load(
+        str(source), engram_ssd_offload=True, moe_expert_offload_resident_fraction=None
+    )
+    offloaded, offloaded_proc = load(
+        str(source), engram_ssd_offload=True, moe_expert_offload_resident_fraction=0.5
+    )
+    try:
+        before = offloaded.language_model(tokens[:1])
+        mx.eval(before)
+        resident_config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
+        expected = core_oq._measure_sensitivity_from_model(
+            resident,
+            resident_proc.tokenizer,
+            resident_config,
+            2.7,
+            num_samples=2,
+            seq_length=8,
+            hadamard=True,
+        )
+        offloaded_config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
+        events = []
+        actual = sensitivity_offload.measure_offloaded_sensitivity(
+            offloaded,
+            offloaded_proc.tokenizer,
+            offloaded_config,
+            2.7,
+            num_samples=2,
+            seq_length=8,
+            hadamard=True,
+            progress=lambda phase, done, total: events.append((phase, done, total)),
+        )
+        assert events == [
+            ("capture", 1, 2),
+            ("capture", 2, 2),
+            *[("measure", step, 5) for step in range(1, 6)],
+        ]
+        assert sorted(actual) == sorted(expected)
+        np.testing.assert_allclose(
+            [actual[k] for k in expected],
+            [expected[k] for k in expected],
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        want_routed = resident_config["_oq_routed_sensitivity_map"]
+        got_routed = offloaded_config["_oq_routed_sensitivity_map"]
+        assert sorted(got_routed) == sorted(want_routed)
+        np.testing.assert_allclose(
+            [float(got_routed[k]) for k in want_routed],
+            [float(want_routed[k]) for k in want_routed],
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        assert all(np.isfinite(v) and v > 0 for v in actual.values())
+        assert all(np.isfinite(float(v)) and float(v) > 0 for v in got_routed.values())
+        mx.eval(offloaded.language_model(tokens[:1]))
+        after = offloaded.language_model(tokens[:1])
+        mx.eval(after)
+        assert mx.array_equal(before, after).item()
+    finally:
+        resident.close()
+        offloaded.close()
+
+
+def test_offloaded_sensitivity_fraction_uses_memory_guard(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx.patches.deepseek_v41 import sensitivity_offload
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    config = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "hidden_size": 64,
+            "moe_intermediate_size": 64,
+            "num_hidden_layers": 5,
+            "n_routed_experts": 4,
+            "hc_mult": 4,
+        },
+    }
+    gib = 1024**3
+    monkeypatch.setattr(
+        sensitivity_offload,
+        "_memory_guard_headroom",
+        lambda: (100 * gib, 90 * gib, 0),
+    )
+    monkeypatch.setattr(
+        sensitivity_offload,
+        "fit_resident_fraction",
+        lambda source, budget, **kwargs: 0.25,
+    )
+    assert (
+        sensitivity_offload.offloaded_sensitivity_fraction(
+            source,
+            0.5,
+            config=config,
+            num_samples=2,
+            seq_length=8,
+        )
+        == 0.25
+    )
+    assert (
+        sensitivity_offload.offloaded_sensitivity_fraction(
+            source,
+            0.25,
+            config=config,
+            num_samples=2,
+            seq_length=8,
+        )
+        == 0.25
+    )
+    assert (
+        sensitivity_offload.offloaded_sensitivity_fraction(
+            source,
+            None,
+            config=config,
+            num_samples=2,
+            seq_length=8,
+        )
+        is None
+    )
+
+
+def test_gram_pass_without_offload_keeps_original_sampling(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import oq as core_oq
+    from omlx.patches.deepseek_v41 import oqh
+    from omlx.patches.deepseek_v41.loading import load as real_load
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+    requested = {}
+    gib = 1024**3
+
+    def calibration_data(*args, **kwargs):
+        requested["num_samples"] = args[2]
+        return tokens
+
+    monkeypatch.setattr(core_oq, "_load_calibration_data", calibration_data)
+    monkeypatch.setattr(oqh, "calibration_moe_offload_fraction", lambda path: None)
+    monkeypatch.setattr(oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 0))
+    seen = {}
+
+    def spy_load(path, **kwargs):
+        seen.update(kwargs)
+        return real_load(path, **kwargs)
+
+    monkeypatch.setattr(oqh, "load", spy_load)
+    names = {
+        f"language_model.layers.0.ffn.experts.{proj}" for proj in ("w1", "w3", "w2")
+    }
+    grams = oqh.iter_layer_grams(str(source), names, num_samples=128, seq_length=8)
+    try:
+        layer, modules, collector = next(grams)
+        assert layer == 0
+        assert seen["moe_expert_offload_resident_fraction"] is None
+        assert requested["num_samples"] == 128
+        assert set(modules) == names
+        owner = collector.owner("language_model.layers.0.ffn.experts.w1")
+        rows, _, experts = collector._merged_rows(owner)
+        assert rows.shape[1] == 64
+        assert experts.size > 0
+    finally:
+        grams.close()
+
+
+def test_gram_pass_refuses_resident_model_without_gram_workspace(tmp_path, monkeypatch):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx.patches.deepseek_v41 import oqh
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    gib = 1024**3
+    monkeypatch.setattr(oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 0))
+    monkeypatch.setattr(oqh, "_gram_pass_workspace_bytes", lambda *args: 20 * gib)
+    monkeypatch.setattr(oqh, "admission_bytes", lambda *args, **kwargs: 80 * gib)
+    with pytest.raises(RuntimeError, match="MoE expert offload disabled"):
+        oqh._calibration_gram_fraction(
+            source,
+            None,
+            num_samples=176,
+            seq_length=512,
+            layers_per_pass=2,
+            reserve_bytes=oqh._GRAM_PASS_REFINE_RESERVE_BYTES,
+        )
+    monkeypatch.setattr(oqh, "_gram_pass_workspace_bytes", lambda *args: 2 * gib)
+    monkeypatch.setattr(oqh, "admission_bytes", lambda *args, **kwargs: 10 * gib)
+    assert (
+        oqh._calibration_gram_fraction(
+            source,
+            None,
+            num_samples=176,
+            seq_length=512,
+            layers_per_pass=2,
+            reserve_bytes=oqh._GRAM_PASS_REFINE_RESERVE_BYTES,
+        )
+        is None
+    )
