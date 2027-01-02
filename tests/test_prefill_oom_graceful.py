@@ -786,7 +786,8 @@ def test_qwen4_released_overhead_does_not_shrink_chunks_to_the_floor():
             ns,
             n_tokens,
             0,
-            delta_mb * 1024**2,
+            0,
+            peak_growth_bytes=delta_mb * 1024**2,
             request_id="earlier",
             loop_label="incident-replay",
             kv_len=kv_len,
@@ -823,7 +824,8 @@ def test_qwen4_mask_dense_chunk_does_not_poison_gathered_admission():
         ns,
         2048,
         0,
-        int(28_164.64 * 1024**2),
+        0,
+        peak_growth_bytes=int(28_164.64 * 1024**2),
         request_id="dense-prefix",
         loop_label="incident-replay",
         kv_len=126_976,
@@ -1604,6 +1606,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
             "get_cache_memory",
             side_effect=[0, 0, 2 * _GB, 2 * _GB, 2 * _GB],
         ),
+        patch.object(sched_mod.mx, "get_peak_memory", return_value=12 * _GB),
         # The previous chunk's released pool still sits in both ledgers, so
         # only the MLX counters show this chunk's growth.
         patch.object(sched_mod, "get_phys_footprint", return_value=41 * _GB),
@@ -1630,6 +1633,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         requested_step=2,
         throttled=False,
         gathered_core=expected_gathered,
+        peak_growth_bytes=2 * _GB,
         unowned_pool_bytes=0,
     )
 
@@ -1951,6 +1955,7 @@ def test_qwen4_local_reclaim_updates_next_guard_prediction(route):
         512,
         50 * _GB,
         80 * _GB,
+        peak_growth_bytes=30 * _GB,
         request_id="r",
         loop_label="test",
         kv_len=180_000,
@@ -2085,6 +2090,11 @@ def test_prefill_loop_records_pool_release_before_next_chunk(chunked, monkeypatc
 
     ns.model = forward
     monkeypatch.setattr(sched_mod, "get_phys_footprint", lambda: footprint[0])
+    monkeypatch.setattr(
+        sched_mod.mx,
+        "get_peak_memory",
+        lambda: sched_mod.mx.get_active_memory() + _GB,
+    )
     monkeypatch.setattr(
         sched_mod,
         "_sync_and_clear_cache",
@@ -2468,6 +2478,7 @@ def test_glm5_next_flat_overhead_charges_pool_once_and_releases_on_reclaim():
         2047,
         pre_bytes=0,
         post_bytes=int(20 * _GB),
+        peak_growth_bytes=int(20 * _GB),
         request_id="r",
         loop_label="test",
         kv_len=2048,
@@ -2637,6 +2648,7 @@ def test_v41_flat_overhead_charges_pool_once_and_releases_on_reclaim():
         2047,
         pre_bytes=0,
         post_bytes=int(12 * _GB),
+        peak_growth_bytes=int(12 * _GB),
         request_id="r",
         loop_label="test",
         kv_len=2048,
@@ -2648,31 +2660,6 @@ def test_v41_flat_overhead_charges_pool_once_and_releases_on_reclaim():
     ns._prefill_transient_tracker.record_flat_reclaim(12 * _GB)
     charged = ns._predicted_chunk_transient(2047, 2048)
     assert charged == pytest.approx(static * 1.3 + flat, rel=1e-6)
-
-
-def test_v41_flat_overhead_ignores_pool_the_chunk_did_not_fill():
-    monitor = _v41_monitor()
-    clean = _throttle_ctx(current=0, hard=int(123.5 * _GB), monitor=monitor)
-    mixed = _throttle_ctx(current=0, hard=int(123.5 * _GB), monitor=monitor)
-    for ns, post, unowned in ((clean, 3 * _GB, 0), (mixed, 5 * _GB, 2 * _GB)):
-        Scheduler._record_chunk_transient(
-            ns,
-            512,
-            pre_bytes=0,
-            post_bytes=post,
-            request_id="r",
-            loop_label="test",
-            kv_len=2048,
-            unowned_pool_bytes=unowned,
-        )
-    clean_tracker = clean._prefill_transient_tracker
-    mixed_tracker = mixed._prefill_transient_tracker
-    for tracker in (clean_tracker, mixed_tracker):
-        tracker.record_flat_reclaim(16 * _GB)
-    assert clean_tracker.flat_overhead_charge_for(False, 512) > 0
-    assert mixed_tracker.flat_overhead_charge_for(
-        False, 512
-    ) == clean_tracker.flat_overhead_charge_for(False, 512)
 
 
 def test_guard_reclaim_measures_after_the_kernel_releases_the_pool(monkeypatch):

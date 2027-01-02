@@ -25,6 +25,9 @@ FAMILIES: dict[str, Family] = {
     "qwen4_moe": Family(1, "omlx_cuda_helper.families.qwen4_exp", (1, 2), streams=True),
     "minimax_m3_vl": Family(1, "omlx_cuda_helper.families.minimax_m3_vl", streams=True),
     "glm5_next": Family(1, "omlx_cuda_helper.families.glm5_next", (1, 2), streams=True),
+    "bailing_moe_v3_vl": Family(
+        1, "omlx_cuda_helper.families.bailing_moe_v3_vl", (2,), streams=True
+    ),
     "deepseek_v41": Family(1, "omlx_cuda_helper.families.deepseek_v41", oqh=(1, 2)),
     "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5", (1, 2), streams=True),
     "inkling2": Family(1, "omlx_cuda_helper.families.inkling2"),

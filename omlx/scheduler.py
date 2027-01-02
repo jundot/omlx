@@ -100,6 +100,7 @@ from .patches.vlm_batch_kv_capacity import (
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
     grow_kv_capacity,
+    join_growth_cells,
     take_early_kv_growth,
 )
 from .prefill.packed import (
@@ -149,6 +150,7 @@ from .utils.metal_sync import (
     _default_generation_stream,
     _mx_buffer_access_lock,
     _sync_and_clear_cache,
+    chunk_peak,
     clear_thread_streams,
     set_chunk_memory_limit,
     unreleased_graphics_bytes,
@@ -289,6 +291,9 @@ class _PreflightRejection:
     message: str
     estimated_bytes: int
     limit_bytes: int
+
+
+_JOIN_WAIT = _PreflightRejection("waiting for batch KV headroom", 0, 0)
 
 
 @dataclass
@@ -1972,6 +1977,17 @@ def _reserved_spare_bytes(caches: Any, tokens: int | None = None) -> int:
             hook = getattr(c, "prefill_spare_bytes", None)
             spare += int(hook()) if callable(hook) else 0
     return spare
+
+
+def _prefill_cache_cells(state: _PrefillState) -> int:
+    return min(
+        (
+            c.keys.shape[2] if c.keys is not None else 0
+            for c in _iter_leaf_caches(state.cache)
+            if type(c) in _STEP_GROWN_KV_CACHE_TYPES
+        ),
+        default=state.base_size + state.tokens_processed,
+    )
 
 
 # Holds the restored TurboQuant cache on the dense layer that replaces it
@@ -5292,7 +5308,11 @@ class Scheduler:
             # fence, the synchronization pattern implicated in the #2197 and
             # #2183 engine hangs on macOS 26.
             _trace_model_start = time.perf_counter()
-            with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+            with (
+                Scheduler._chunk_backpressure(self),
+                chunk_peak(_pre_active) as peak,
+                mx.stream(self._stream),
+            ):
                 model_kwargs = Scheduler._prefill_forward_kwargs(
                     self,
                     n_to_process,
@@ -5426,6 +5446,7 @@ class Scheduler:
                 requested_step=prefill_step_size,
                 throttled=throttled,
                 gathered_core=gathered_core,
+                peak_growth_bytes=peak.growth_bytes,
                 unowned_pool_bytes=Scheduler._unowned_pool_bytes(
                     self,
                     n_to_process,
@@ -6987,6 +7008,7 @@ class Scheduler:
         requested_step: int | None = None,
         throttled: bool = False,
         gathered_core: bool = False,
+        peak_growth_bytes: int | None = None,
         unowned_pool_bytes: int = 0,
     ) -> None:
         """Record footprint growth after a completed prefill chunk.
@@ -7004,6 +7026,8 @@ class Scheduler:
             and isinstance(monitor, MemoryMonitor)
             and monitor.uses_flat_overhead_accounting()
         ):
+            if peak_growth_bytes is None:
+                return
             min_chunk = max(1, self._prefill_min_chunk_tokens)
             representative = n_tokens >= min_chunk and not (
                 getattr(self, "_prefill_speed_priority", False)
@@ -7017,19 +7041,19 @@ class Scheduler:
             ) + monitor.estimate_prompt_kv_bytes(n_tokens)
             self._prefill_transient_tracker.observe_flat_overhead(
                 n_tokens,
-                delta,
+                peak_growth_bytes,
                 static_bytes=static,
                 gathered_core=gathered_core,
                 representative=representative,
             )
             logger.debug(
                 "[throttle:%s] flat-overhead rid=%s n=%d kv_len=%d "
-                "delta=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
+                "peak=%.2fMB static=%.2fMB overhead=%.2fMB debt=%.2fMB",
                 loop_label,
                 request_id,
                 n_tokens,
                 kv_len,
-                delta / 1024**2,
+                peak_growth_bytes / 1024**2,
                 static / 1024**2,
                 self._prefill_transient_tracker.flat_overhead_bytes_for(
                     gathered_core
@@ -7170,8 +7194,13 @@ class Scheduler:
             sub = getattr(c, "caches", None)
             if isinstance(sub, (list, tuple)):
                 return sum(_walk(inner) for inner in sub)
-            if type(c).__name__ in ("ArraysCache", "SizedArraysCache", "MambaCache"):
-                state = getattr(c, "state", None)
+            name = type(c).__name__
+            if name in ("ArraysCache", "SizedArraysCache", "MambaCache"):
+                # ArraysCache.state can wrap the recurrent slots with batch
+                # padding and lengths. Only the slots are fixed per sequence.
+                state = getattr(c, "cache", None) if name != "MambaCache" else None
+                if not isinstance(state, (list, tuple)):
+                    state = getattr(c, "state", None)
                 if isinstance(state, (list, tuple)):
                     return sum(int(getattr(a, "nbytes", 0) or 0) for a in state)
             return 0
@@ -8172,7 +8201,11 @@ class Scheduler:
         # The chunk views stay inside it for the same reason (single-stream
         # chunk eval graph, #2197/#2183).
         _trace_model_start = time.perf_counter()
-        with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+        with (
+            Scheduler._chunk_backpressure(self),
+            chunk_peak(_pre_active) as peak,
+            mx.stream(self._stream),
+        ):
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
             else:
@@ -8215,6 +8248,7 @@ class Scheduler:
             requested_step=head.requested_step,
             throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
+            peak_growth_bytes=peak.growth_bytes,
             unowned_pool_bytes=_unowned_pool,
         )
         for plan in plans:
@@ -12342,7 +12376,7 @@ class Scheduler:
 
     def _prepare_prefix_cache_for_request(
         self, request: Request, admitted: int = 0
-    ) -> None:
+    ) -> "_PreflightRejection | None":
         if request.request_id in self._prefix_cache_prepared:
             return
         if not self._kept_turn_cache_serves(request):
@@ -12411,6 +12445,9 @@ class Scheduler:
                     except _PrefillEvictionNeeded:
                         request.block_table = block_table
                         raise
+                    if rejection is _JOIN_WAIT:
+                        request.block_table = block_table
+                        return rejection
                     if rejection is not None:
                         raise PrefillMemoryExceededError(
                             message=rejection.message,
@@ -14266,12 +14303,17 @@ class Scheduler:
             current=current,
         )
         if est is None:
-            return None  # can't estimate, skip
+            return self._join_wait(request, prompt_tokens, current, current)
 
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
+        outlasts_rows = request.join_waited and (
+            self.running or self.prefilling or self._pending_async_removes
+        )
 
         if est.estimated > hard_limit:
+            if outlasts_rows:
+                return _JOIN_WAIT
             # Try LRU eviction first (upstream's predictive-throttle
             # path): if eviction can free enough headroom this raises
             # ``_PrefillEvictionNeeded`` and the request is paused for
@@ -14303,6 +14345,8 @@ class Scheduler:
             current_usage_bytes=current,
         )
         if safety_rejection is not None:
+            if outlasts_rows:
+                return _JOIN_WAIT
             self._raise_prefill_eviction_if_available(
                 request_id=request.request_id,
                 current=current,
@@ -14314,7 +14358,61 @@ class Scheduler:
                 reason="prefill_safety_cap",
             )
             return safety_rejection
-        return None
+        return self._join_wait(request, prompt_tokens, current, est.estimated)
+
+    def _join_wait(
+        self, request: Request, prompt_tokens: int, current: int, estimated: int
+    ) -> _PreflightRejection | None:
+        join_bytes = self._join_growth_bytes(prompt_tokens)
+        limit = min(self._admission_limit_bytes(), self._prefill_abort_cap())
+        if not join_bytes or estimated + join_bytes <= limit:
+            return None
+        if not request.join_waited:
+            request.join_waited = True
+            self._raise_prefill_eviction_if_available(
+                request_id=request.request_id,
+                current=current,
+                target_cap=limit,
+                predicted_transient=estimated + join_bytes - current,
+                requested_tokens=prompt_tokens,
+                reason="batch_kv_join",
+            )
+        return _JOIN_WAIT
+
+    def _join_growth_bytes(self, prompt_tokens: int) -> int:
+        running = [
+            r
+            for r in self.running.values()
+            if r.batch_uid not in self._vlm_mtp_active
+        ]
+        lengths = [r.num_tokens for r in (*running, *self.prefilling)]
+        if not lengths:
+            return 0
+        rows, width = len(lengths) + 1, max(prompt_tokens, *lengths)
+        if any(
+            hasattr(c, "unpadded_rows") and c.unpadded_rows(rows, width)
+            for c in _iter_leaf_caches(make_prompt_cache(self.model))
+        ):
+            return 0
+        generation = self.batch_generator._generation_batch
+        banked = sum(r.num_tokens for r in running if r.batch_uid in generation.uids)
+        pending = [
+            (r.num_tokens, r.num_tokens - 1)
+            for r in running
+            if r.batch_uid not in generation.uids
+        ]
+        pending.extend(
+            (r.num_tokens, _prefill_cache_cells(self._prefill_states[r.request_id]))
+            for r in self.prefilling
+        )
+        cells = join_growth_cells(
+            _iter_leaf_caches(generation.prompt_cache),
+            lengths,
+            prompt_tokens,
+            banked_cells=banked,
+            pending_rows=pending,
+        )
+        return int(self.memory_monitor.estimate_prompt_kv_bytes(cells, chunk_tokens=1))
 
     def _admission_estimate(
         self,
@@ -14862,7 +14960,9 @@ class Scheduler:
             try:
                 with mx.stream(self._stream):
                     self._publish_live_prefix(request)
-                    self._prepare_prefix_cache_for_request(request, admitted)
+                    restore_rejection = self._prepare_prefix_cache_for_request(
+                        request, admitted
+                    )
             except _PrefillEvictionNeeded as e:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
@@ -14880,6 +14980,10 @@ class Scheduler:
                     _prefill_memory_exception_output(request.request_id, e)
                 )
                 continue
+
+            if restore_rejection is _JOIN_WAIT:
+                self.waiting.appendleft(request)
+                break
 
             # Determine tokens to process and cache to use
             # Note: Don't use `remaining_tokens or prompt_token_ids` because empty list
@@ -15023,6 +15127,9 @@ class Scheduler:
                 preflight_rejection = self._preflight_memory_check(request)
             except _PrefillEvictionNeeded as e:
                 self._pause_for_prefill_eviction(request, e.request)
+                break
+            if preflight_rejection is _JOIN_WAIT:
+                self.waiting.appendleft(request)
                 break
             if preflight_rejection is not None:
                 logger.warning(
@@ -18021,6 +18128,7 @@ class Scheduler:
             # Probe both ``num_hidden_layers`` and the legacy ``n_layer`` alias
             # so a GPT-style nested config is also picked up. Falls back to the
             # top-level config only when no sub-config has either field.
+            outer_model_type = _cfg_get(config, "model_type")
             for sub_attr in ("text_config", "language_config", "llm_config"):
                 sub = _cfg_get(config, sub_attr)
                 if sub is not None and (
@@ -18199,6 +18307,7 @@ class Scheduler:
                     cache_list_for_tq,
                     base_dtype_size,
                     latent_kv_cache=Scheduler._model_stores_mla_latent(self),
+                    model_type=outer_model_type,
                 )
             if kv_bytes_per_token is None:
                 kv_bytes_per_token = estimate_mistral_large5_kv_bytes_per_token(

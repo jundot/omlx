@@ -539,6 +539,24 @@ def test_restore_slots_grows_back_and_refills_on_misses(tmp_path):
         plan.close()
 
 
+def test_in_place_release_after_restore_frees_active_memory(tmp_path):
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.75)
+    slots = disk.slots
+    try:
+        slots.ensure_ids([0, 1, 2, 3, 4, 5])
+        slots.release_slots(3)
+        slots.restore_slots()
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        freed = slots.release_slots(3)
+        mx.synchronize()
+        mx.clear_cache()
+        assert before - mx.get_active_memory() >= freed
+    finally:
+        plan.close()
+
+
 def test_resize_failure_before_publish_leaves_the_bank_unchanged(
     tmp_path, monkeypatch
 ):

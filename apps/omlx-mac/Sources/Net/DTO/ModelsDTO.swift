@@ -112,6 +112,7 @@ extension ModelDTO {
     }
 
     var isInHFCache: Bool { sourceType == "hf_cache" }
+    var localRepoID: String? { sourceType == "local" ? sourceRepoId : nil }
     var isGGUF: Bool { modelFormat == "gguf" }
 }
 

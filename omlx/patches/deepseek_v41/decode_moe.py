@@ -1256,10 +1256,11 @@ def _route_kernel():
 
 
 def route(moe, x, config):
-    """Routes of x [NB, dim] bf16 with the fused kernels' scores and top-k: expert indices
-    [NB, TOPK] uint32 and routing weights [NB, TOPK] fp32, as _UP derives them."""
-    nb, ne, topk = x.shape[0], config.n_routed_experts, config.n_activated_experts
-    scores, _ = _gate(moe, x, config)
+    """Routes of x [NB, dim] bf16, or of its (y, sums, norm weight, eps), with the fused
+    kernels' scores and top-k: expert indices [NB, TOPK] uint32 and routing weights
+    [NB, TOPK] fp32, as _UP derives them."""
+    nb, ne, topk = (x[0] if isinstance(x, tuple) else x).shape[0], config.n_routed_experts, config.n_activated_experts
+    scores = _gate(moe, x, config)[0]
     return _route_kernel()(
         inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
         template=[("NE", ne), ("TOPK", topk)],

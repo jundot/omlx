@@ -1793,6 +1793,23 @@ class TestEnginePoolAsync:
         assert pool.current_model_memory > 0
 
     @pytest.mark.asyncio
+    async def test_wired_limit_is_raised_before_weights_load(
+        self, pool_with_mock_engines, monkeypatch
+    ):
+        order = []
+        monkeypatch.setattr(
+            "omlx.engine_pool.maybe_set_recommended_wired_limit",
+            lambda: order.append("wire"),
+        )
+        mock_engine = MagicMock(stop=AsyncMock())
+        mock_engine.start = AsyncMock(side_effect=lambda: order.append("load"))
+
+        with patch("omlx.engine_pool.BatchedEngine", return_value=mock_engine):
+            await pool_with_mock_engines.get_engine("model-a")
+
+        assert order == ["wire", "load"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("startup_fails", [False, True])
     async def test_cancelled_startup_drains_loader_before_stopping(
         self, pool_with_mock_engines, startup_fails
@@ -2090,6 +2107,47 @@ class TestEnginePoolAsync:
             entry, ModelSettings(mtp_enabled=True)
         ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (
             437_846_016
+        )
+
+    def test_ling_dspark_starts_on_and_is_charged_only_when_complete(
+        self, pool_with_mock_engines, small_mock_model_dir
+    ):
+        from tests.test_bailing_hybrid_dspark import _bundle
+
+        pool = pool_with_mock_engines
+        entry = pool.get_entry("model-a")
+        entry.config_model_type = "bailing_moe_v3_vl"
+        entry.engine_type = "vlm"
+        entry.model_type = "vlm"
+        path = small_mock_model_dir / "model-a"
+        draft = path / "dspark"
+        draft.mkdir()
+        text, weights = _bundle(draft)
+        target = {
+            "model_type": entry.config_model_type,
+            "text_config": {
+                **text,
+                "num_hidden_layers": 72,
+                "index_compress_ratio": 4,
+                "num_nextn_predict_layers": 0,
+            },
+        }
+        (path / "config.json").write_text(json.dumps(target))
+        settings = ModelSettings(mtp_enabled=True)
+        base = pool._entry_runtime_resident_size(entry, ModelSettings())
+        assert not engine_pool_module.lightning_mtp_supported(path)
+        assert pool._entry_runtime_resident_size(entry, settings) == base
+        mx.save_safetensors(str(draft / "draft_model.safetensors"), weights)
+        assert pool._starts_with_lightning_mtp(entry)
+        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == base
+        packed = sum(
+            value.nbytes
+            for name, value in weights.items()
+            if ".mlp." in name and ".mlp.gate." not in name
+        )
+        total = sum(value.nbytes for value in weights.values())
+        assert pool._entry_runtime_resident_size(entry, settings) == (
+            base + total - packed + packed * 17 // 32
         )
 
     @pytest.mark.asyncio

@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  <img src="https://img.shields.io/badge/python-3.11--3.13-green" alt="Python 3.11-3.13">
+  <img src="https://img.shields.io/badge/python-3.11--3.14-green" alt="Python 3.11-3.14">
   <img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Apple Silicon">
 </p>
 
@@ -87,7 +87,7 @@ make install                # Editable install with the web UI and native custom
 make mcp                    # Optional: MCP support, restart `omlx serve` to load it
 ```
 
-Requires macOS 15.0+ (Sequoia), Python 3.11–3.13, and Apple Silicon (M1/M2/M3/M4/M5).
+Requires macOS 15.0+ (Sequoia), Python 3.11–3.14, and Apple Silicon (M1/M2/M3/M4/M5).
 
 > **Note on native custom kernels:** GLM-5.2, MiniMax M3, and Qwen3.5 need them.
 > Without them those families silently fall back to much slower generic paths --

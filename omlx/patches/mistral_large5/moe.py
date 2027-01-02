@@ -336,10 +336,11 @@ class MistralLatentMoE(nn.Module):
             routes = self._route(shortcut_input)
         return project(self.routed_expert_down_proj, shortcut_input), *routes
 
+    def _routed_up(self, routed_out):
+        return project(self.routed_expert_up_proj, self.routed_expert_norm(routed_out))
+
     def _combine(self, ffn_input, routed_out, shared_out=None):
-        routed_out = project(
-            self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
-        )
+        routed_out = self._routed_up(routed_out)
         if shared_out is None:
             shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out
@@ -349,7 +350,18 @@ class MistralLatentMoE(nn.Module):
         ffn_input: mx.array,
         shortcut_input: mx.array,
         routes: tuple[mx.array, mx.array, mx.array | None] | None = None,
+        staged: bool = False,
     ) -> mx.array:
+        if staged:
+            shared_out = self.shared_experts(ffn_input)
+            mx.async_eval(shared_out)
+            routed_out = self._routed_up(
+                self.switch_mlp(
+                    *self._routed_inputs(shortcut_input), weighted_sum=True
+                )
+            )
+            mx.async_eval(routed_out)
+            return routed_out + shared_out
         inputs = self._routed_inputs(shortcut_input, routes)
         if routes is None:
             routed_out = self.switch_mlp(*inputs, weighted_sum=True)

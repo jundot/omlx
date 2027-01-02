@@ -88,6 +88,54 @@ _SOURCE = r"""
 """
 
 
+_QUERY_SOURCE = r"""
+    const uint lane = thread_index_in_simdgroup, i = thread_position_in_grid.x, d = i % D;
+    float v = float(q[i]);
+    if (d >= uint(D - RD)) {
+        const uint p = i / (H * D) * (RD / 2) + (d - (D - RD)) / 2;
+        const float cs = cosv[p], sn = sinv[p], other = simd_shuffle_xor(v, 1u);
+        const float a = (lane & 1u) ? other : v, b = (lane & 1u) ? v : other;
+        v = float(bfloat16_t((lane & 1u) ? a * sn + b * cs : a * cs - b * sn));
+    }
+    const uint bits = as_type<uint>(max(simd_max(abs(v)), 6.0f * 0x1p-126f) * (1.0f / 6.0f));
+    const float scale = as_type<float>((((bits >> 23) & 0xFFu) + uint((bits & 0x7FFFFFu) != 0u)) << 23);
+    const float scaled = clamp(v / scale, -6.0f, 6.0f), a = abs(scaled);
+    float r = a > 0.25f ? 0.5f : 0.0f;
+    if (a >= 0.75f) r = 1.0f;
+    if (a > 1.25f) r = 1.5f;
+    if (a >= 1.75f) r = 2.0f;
+    if (a > 2.5f) r = 3.0f;
+    if (a >= 3.5f) r = 4.0f;
+    if (a > 5.0f) r = 6.0f;
+    y[i] = bfloat16_t(sign(scaled) * r * scale);
+    if (d == 0) weights[i / D] = float(bfloat16_t(float(w[i / D]) * factor[0]));
+"""
+
+
+@cache
+def _query_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_index_query",
+        input_names=["q", "w", "cosv", "sinv", "factor"],
+        output_names=["y", "weights"],
+        source=_QUERY_SOURCE,
+    )
+
+
+def index_query(q, w, cos, sin, factor):
+    """The indexer's bf16 queries q [1, R, H, D] with RoPE at cos / sin [R, RD / 2] and FP4
+    act_quant, and its fp32 head weights: w [1, R, H] times factor, rounded to bf16."""
+    _, rows, heads, dim = q.shape
+    return _query_kernel()(
+        inputs=[q, w, cos, sin, mx.array([factor], mx.float32)],
+        template=[("H", heads), ("D", dim), ("RD", 2 * cos.shape[-1])],
+        grid=(q.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[q.shape, (1, rows, heads)],
+        output_dtypes=[mx.bfloat16, mx.float32],
+    )
+
+
 @cache
 def _kernel():
     return mx.fast.metal_kernel(

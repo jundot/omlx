@@ -132,7 +132,23 @@ def draft(batch, jobs):
             layer.prepare(right_padding=padding)
     positions = mx.array(sizes)[:, None, None] - 1
     narrow = bg._draft_candidates_kwargs(batch.model)
-    if head_prenorm or head_clone:
+    samplers = [bg._resolve_draft_sampler(row, state) for row, state, *_ in jobs]
+    greedy = all(bg._is_greedy(row) for row, *_ in jobs)
+    sparse_ks = [bg._sparse_top_k(s) for s in samplers]
+    coarse = (
+        bg._coarse_draft_head(batch.model, greedy=greedy)
+        if (
+            not narrow
+            and len(jobs) <= bg._COARSE_MAX_BATCH
+            and (greedy or all(0 < k <= 32 for k in sparse_ks))
+        )
+        else None
+    )
+    if coarse is not None:
+        source, raw_hidden = coarse.hidden(hidden, tokens, cache)
+        selected = mx.take_along_axis(raw_hidden, positions, axis=1)
+        source = mx.take_along_axis(source, positions, axis=1)
+    elif head_prenorm or head_clone:
         # HC heads return raw recurrent hidden separately from projected logits.
         all_logits, raw_hidden = batch.model.mtp_forward(
             hidden, tokens, cache, return_hidden=True
@@ -151,24 +167,42 @@ def draft(batch, jobs):
     for layer in cache:
         layer.finalize()
     chain_cache = bg._clone_mtp_head_cache(cache) if head_clone and depth > 1 else cache
-    samplers = [bg._resolve_draft_sampler(row, state) for row, state, *_ in jobs]
-    greedy = all(bg._is_greedy(row) for row, *_ in jobs)
     drafted, probabilities, acceptance = [], [], []
+    row_sparse_ids = [[] for _ in jobs]
+    row_accept_lps = [[] for _ in jobs]
     for index in range(depth):
-        lp = bg._logprobs(logits[:, -1, :])
-        if greedy:
-            token = mx.argmax(lp, axis=-1).astype(mx.uint32)
-            accept_lp = lp
+        if coarse is not None:
+            if greedy:
+                token = coarse.greedy_token(source).astype(mx.uint32)
+            else:
+                cand_ids, cand_lp = coarse.candidates(source)
+                row_tokens = []
+                for row_idx, (sampler, sparse_k) in enumerate(zip(samplers, sparse_ks)):
+                    tok, ids, logq = bg._sample_candidates_fused(
+                        sampler, cand_lp[row_idx : row_idx + 1], sparse_k
+                    )
+                    row_tokens.append(mx.take(cand_ids[row_idx], tok))
+                    row_sparse_ids[row_idx].append(mx.take(cand_ids[row_idx], ids))
+                    row_accept_lps[row_idx].append(logq.squeeze(0))
+                token = mx.concatenate(row_tokens).astype(mx.uint32)
         else:
-            token, accept_lp = _sample_rows(samplers, lp)
-            token = token.astype(mx.uint32)
+            lp = bg._logprobs(logits[:, -1, :])
+            if greedy:
+                token = mx.argmax(lp, axis=-1).astype(mx.uint32)
+                accept_lp = lp
+            else:
+                token, accept_lp = _sample_rows(samplers, lp)
+                token = token.astype(mx.uint32)
+            probabilities.append(lp)
+            acceptance.append(accept_lp)
         drafted.append(token)
-        probabilities.append(lp)
-        acceptance.append(accept_lp)
         if index + 1 < depth:
-            logits, selected = batch.model.mtp_forward(
-                selected, token[:, None], chain_cache, return_hidden=True, **narrow
-            )
+            if coarse is not None:
+                source, selected = coarse.hidden(selected, token[:, None], chain_cache)
+            else:
+                logits, selected = batch.model.mtp_forward(
+                    selected, token[:, None], chain_cache, return_hidden=True, **narrow
+                )
     result = mx.stack(drafted, axis=1)
     mx.async_eval(result)
     owner.head = _HeadCache(states, cache, 0 if head_clone else depth - 1)
@@ -178,6 +212,12 @@ def draft(batch, jobs):
         state.drafts = result[index]
         state.draft_lps = [lp[index] for lp in probabilities]
         state.draft_accept_lps = [lp[index] for lp in acceptance]
+        if row_sparse_ids[index]:
+            state.draft_accept_lps = bg.SparseDraftQ(
+                mx.stack(row_sparse_ids[index]),
+                mx.stack(row_accept_lps[index]),
+                bg._head_vocab(coarse.lang.lm_head),
+            )
         state.stats.mtp_head_ms += elapsed
         # The authoritative cache is owner.head until flush restores rows.
         state.mtp_cache = None
