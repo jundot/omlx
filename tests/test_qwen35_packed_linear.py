@@ -82,3 +82,22 @@ def test_armed_verify_rows_take_the_skinny_kernel_and_keep_their_bits():
     for M in (2, 5, 8):
         assert mx.array_equal(verify[M], full[:M]).item(), M
     assert mx.array_equal(verify[1], packed(x[:1])).item()
+
+
+def test_row_exact_verify_rows_match_one_row_decode():
+    k_size, n_size = 10240, 2560
+    a, b = _linear(k_size, n_size, seed=8), _linear(k_size, n_size, seed=9)
+    pa, pb = pl._pack([a, b])
+    x = _rows(5, k_size, seed=10)[None]
+    vq.set_verify_qmm_armed(True, row_exact=True)
+    try:
+        single = (pa(x), pb(x))
+        grouped = pl.project((pa, pb), x)
+        mx.eval(*single, *grouped)
+    finally:
+        vq.set_verify_qmm_armed(False)
+    for out_a, out_b in (single, grouped):
+        for row in range(x.shape[1]):
+            item = x[:, row : row + 1]
+            assert mx.array_equal(out_a[:, row], pa(item)[:, 0]).item()
+            assert mx.array_equal(out_b[:, row], pb(item)[:, 0]).item()

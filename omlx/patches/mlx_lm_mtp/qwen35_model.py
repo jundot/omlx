@@ -88,6 +88,8 @@ def apply() -> bool:
         return False
 
     q35.TextModel._omlx_mtp_multi_request = True
+    q35.TextModel._omlx_mtp_row_exact_verify = True
+    q35.Model._omlx_mtp_row_exact_verify = True
     # Skip if upstream already merged PR 990: TextModel already has mtp_forward.
     if hasattr(q35.TextModel, "mtp_forward") and not hasattr(
         q35.TextModel, "_omlx_mtp_patched"
