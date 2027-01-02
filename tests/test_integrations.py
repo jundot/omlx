@@ -2980,16 +2980,34 @@ class TestDshIntegration:
     def test_is_installed_with_app_bundle(self, tmp_path, monkeypatch):
         make_dsh_bundle(tmp_path)
         monkeypatch.setattr("omlx.integrations.dsh._APP_BUNDLE_ROOTS", (tmp_path,))
+        monkeypatch.setattr(
+            "omlx.integrations.dsh.shutil.which", lambda *args, **kwargs: None
+        )
         assert DshIntegration().is_installed() is True
         assert find_dsh_app_bundle() == tmp_path / "DeepSeek Harness.app"
 
+    def test_is_installed_with_cli(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("omlx.integrations.dsh._APP_BUNDLE_ROOTS", (tmp_path,))
+        monkeypatch.setattr(
+            "omlx.integrations.dsh.shutil.which",
+            lambda *args, **kwargs: "/opt/homebrew/bin/dsh",
+        )
+        assert DshIntegration().is_installed() is True
+        assert find_dsh_app_bundle() is None
+
     def test_not_installed(self, tmp_path, monkeypatch):
         monkeypatch.setattr("omlx.integrations.dsh._APP_BUNDLE_ROOTS", (tmp_path,))
+        monkeypatch.setattr(
+            "omlx.integrations.dsh.shutil.which", lambda *args, **kwargs: None
+        )
         assert DshIntegration().is_installed() is False
         assert find_dsh_app_bundle() is None
 
     def test_launch_without_bundle_exits(self, monkeypatch):
         monkeypatch.setattr("omlx.integrations.dsh.find_dsh_app_bundle", lambda: None)
+        monkeypatch.setattr(
+            "omlx.integrations.dsh.shutil.which", lambda *args, **kwargs: None
+        )
         monkeypatch.setattr(DshIntegration, "configure", lambda self, c: None)
         with pytest.raises(SystemExit):
             DshIntegration().launch(ctx())
@@ -3143,6 +3161,52 @@ class TestDshIntegration:
         assert calls["cmd"] == [
             "open",
             "/Applications/DeepSeek Harness.app",
+        ]
+        for key in (
+            "DSH_HOME",
+            "DSH_SESSION_ID",
+            "DSH_SESSION_JSONL",
+            "DSH_SHELL",
+            "DSH_PROFILE",
+            "DSH_PROFILE_DIR",
+        ):
+            assert key not in calls["env"]
+
+    def test_launch_falls_back_to_web_cli_and_scrubs_session_env(self, monkeypatch):
+        calls = {}
+
+        def fake_execvpe(binary, argv, env):
+            calls["binary"] = binary
+            calls["argv"] = argv
+            calls["env"] = env
+
+        for key in (
+            "DSH_HOME",
+            "DSH_SESSION_ID",
+            "DSH_SESSION_JSONL",
+            "DSH_SHELL",
+            "DSH_PROFILE",
+            "DSH_PROFILE_DIR",
+        ):
+            monkeypatch.setenv(key, f"stale-{key}")
+
+        monkeypatch.setattr("omlx.integrations.dsh.find_dsh_app_bundle", lambda: None)
+        monkeypatch.setattr(
+            "omlx.integrations.dsh.shutil.which",
+            lambda *args, **kwargs: "/opt/homebrew/bin/dsh",
+        )
+        monkeypatch.setattr("omlx.integrations.dsh.os.execvpe", fake_execvpe)
+        monkeypatch.setattr(DshIntegration, "configure", lambda self, c: None)
+
+        DshIntegration().launch(ctx(extra_args=("--no-open", "--port", "3090")))
+
+        assert calls["binary"] == "/opt/homebrew/bin/dsh"
+        assert calls["argv"] == [
+            "/opt/homebrew/bin/dsh",
+            "web",
+            "--no-open",
+            "--port",
+            "3090",
         ]
         for key in (
             "DSH_HOME",
