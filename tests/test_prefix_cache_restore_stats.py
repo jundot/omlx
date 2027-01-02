@@ -128,7 +128,7 @@ def test_serving_stats_count_only_restored_tokens(
 
 
 @pytest.mark.parametrize("cached_scheduler", [True], indirect=True)
-def test_stateful_exact_hit_fallback_is_counted_as_a_miss(cached_scheduler):
+def test_stateful_exact_hit_restores_previous_block_boundary(cached_scheduler):
     scheduler, _ = cached_scheduler
     request = Request(
         request_id="stateful", prompt=list(range(8)), sampling_params=SamplingParams()
@@ -136,13 +136,13 @@ def test_stateful_exact_hit_fallback_is_counted_as_a_miss(cached_scheduler):
     scheduler.add_request(request)
     scheduler._schedule_waiting()
 
-    assert request.cached_tokens == 0
-    assert request.prompt_cache is None
+    assert request.cached_tokens == 4
+    assert request.remaining_tokens == [4, 5, 6, 7]
     counters = scheduler._collect_cache_counters()
-    assert counters["prefix_hits"] == 0
-    assert counters["prefix_misses"] == 1
-    assert counters["prefix_tokens_saved"] == 0
-    assert counters["prefix_tokens_matched"] == 0
+    assert counters["prefix_hits"] == 1
+    assert counters["prefix_misses"] == 0
+    assert counters["prefix_tokens_saved"] == 4
+    assert counters["prefix_tokens_matched"] == 4
     assert counters["prefix_tokens_requested"] == 8
 
 
