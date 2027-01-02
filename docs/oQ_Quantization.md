@@ -88,7 +88,7 @@ oQh stores weights as trellis codes. oMLX's own engine, built for Apple GPUs, ha
 
 The code types follow the FITQ specification.
 
-- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, LFM3 (text only), Muse Glimmer 1.5 and RecursiveSI Flint.
+- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, Ling 3.2 and 3.3 Flash, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, LFM3 (text only), Muse Glimmer 1.5 and RecursiveSI Flint.
 - **Flint:** oQh encodes the routed experts. The dense layers, router and shared experts use the ordinary oQ plan. MoE expert offload supports Flint oQ, oQe and oQh v2 builds.
 - **Other models:** oQh stops with an error that names the model type.
 - **What changes:** every decoder linear the kernels can take, attention and experts alike.
@@ -142,6 +142,7 @@ oQ works with models that mlx-lm or mlx-vlm can load. The source must be the ori
 - **DeepSeek V4:** no float16 output.
 - **Muse Spark Open:** uses mlx-lm's layout and keeps the LM head in BF16. NVFP4 experts stay as they are at oQ4 and above.
 - **Inkling 2 with a DSpark drafter:** the drafter is always kept.
+- **MiniMax M3.1 and Ling 3.3 Flash:** a DSpark drafter in `dspark/` is copied to the output.
 
 ## Benchmarks
 
