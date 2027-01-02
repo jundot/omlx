@@ -12,6 +12,7 @@ from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_vlm.models.base import LanguageModelOutput
 from mlx_vlm.speculative.cache_state import _trim_append_caches
 
+from ... import prefill_yield
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from ..mlx_lm_mtp.draft_scan import draft_scan_rows
@@ -324,6 +325,7 @@ class MistralLarge5Model(nn.Module):
         )
 
         prefill = h.shape[1] > _HAND_OFF_MIN_TOKENS and cache is not None
+        between_layers = prefill_yield.take() if prefill else None
         shared_topk: mx.array | None = None
         with ExpertReads() as expert_reads:
             for layer, layer_cache in zip(self.layers, layer_caches):
@@ -338,6 +340,8 @@ class MistralLarge5Model(nn.Module):
                 )
                 if prefill and layer is not self.layers[-1]:
                     mx.async_eval(streams, layer_cache.state)
+                    if between_layers is not None:
+                        between_layers(streams, layer_cache.state)
                 elif (
                     cache is not None
                     and not prefill

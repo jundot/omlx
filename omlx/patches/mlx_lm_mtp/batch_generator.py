@@ -439,6 +439,21 @@ def interrupt_batch_timing(generator: Any) -> None:
         state.depth_sizer.interrupt()
 
 
+def mtp_tokens_queued(generator: Any) -> bool:
+    """True when the next step only emits tokens a finished cycle left queued."""
+    batch = getattr(generator, "_generation_batch", None)
+    state = getattr(batch, "_omlx_mtp_state", None)
+    if state is not None and state.queue:
+        return True
+    batch_state = getattr(batch, "_omlx_mtp_batch_state", None)
+    if batch_state is None:
+        return False
+    return any(
+        row is not None and row.queue
+        for row in map(batch_state.states.get, getattr(batch, "uids", ()))
+    )
+
+
 def _model_has_mtp_module(model: Any) -> bool:
     """Check whether the model actually has an MTP head attached.
 

@@ -21,7 +21,7 @@ from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
-from omlx import oq
+from omlx import oq, prefill_yield
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
@@ -2487,6 +2487,67 @@ def test_staged_moe_layers_match_one_evaluation(
     for a, b in zip(staged, whole):
         assert a.shape == b.shape and a.dtype == b.dtype
         assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+
+
+@needs_metal
+def test_prefill_chunk_yields_between_layers_to_other_forwards() -> None:
+    mx.random.seed(37)
+    lm = Model(_tiny_config(pattern="M-MME*E")).language_model
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    mx.eval(lm.parameters())
+    chunk = ((mx.arange(300) * 7 + 3) % 120).astype(mx.int32)[None]
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    yields = len(lm.model.layers) - 1
+
+    def arrays(cache):
+        return [
+            value
+            for _, value in tree_flatten([c.state for c in cache])
+            if isinstance(value, mx.array)
+        ]
+
+    def decoding_cache():
+        cache = lm.make_cache()
+        mx.eval(lm(prefix, cache=cache).logits, arrays(cache))
+        return cache
+
+    def step(cache, index):
+        logits = lm(mx.array([[20 + index]], dtype=mx.int32), cache=cache).logits
+        mx.eval(logits)
+        return logits
+
+    apart, other = lm.make_cache(), decoding_cache()
+    expected = [lm(chunk, cache=apart).logits]
+    mx.eval(expected, arrays(apart))
+    expected += [step(other, index) for index in range(yields)]
+    expected += arrays(apart) + arrays(other)
+
+    together, other = lm.make_cache(), decoding_cache()
+    steps = []
+
+    def hook(*handed):
+        # A forward started here is not offered the hook again.
+        assert handed and prefill_yield.take() is None
+        steps.append(step(other, len(steps)))
+
+    with prefill_yield.between_layers(hook):
+        got = [lm(chunk, cache=together).logits]
+        mx.eval(got, arrays(together))
+    assert prefill_yield.take() is None
+    assert len(steps) == yields >= 2
+    got += steps + arrays(together) + arrays(other)
+
+    assert len(got) == len(expected)
+    for a, b in zip(got, expected):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+
+    # A step-sized forward leaves the hook for the chunk it was offered to.
+    with prefill_yield.between_layers(hook):
+        step(other, 0)
+        assert prefill_yield.take() is hook
+    assert len(steps) == yields
 
 
 @needs_metal

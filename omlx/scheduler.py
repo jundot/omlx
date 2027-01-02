@@ -92,6 +92,7 @@ from .patches.mlx_lm_mtp.batch_generator import (
     _live_cache_arrays,
     _live_processors,
     interrupt_batch_timing,
+    mtp_tokens_queued,
 )
 from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
@@ -118,6 +119,7 @@ from .prefill_boundaries import (
 from .prefill_helper.adapter import Capture
 from .prefill_helper.client import HelperError
 from .prefill_helper.session import MIN_TOKENS, HelperPrefill, PrefillHelperSession
+from . import prefill_yield
 from .prefill_progress import get_prefill_tracker
 from .prefill_transient_tracker import PrefillTransientTracker
 from .request import (
@@ -734,6 +736,17 @@ class _PrefillChunkPlan:
     started: float
     # The prefill helper ran the first layers (the time is only this Mac's).
     helper: bool = False
+
+
+@dataclass
+class _ChunkYield:
+    """Decode steps taken between the layers of one prefill chunk."""
+
+    # Start of the prefill time not yet charged to the decode debt.
+    mark: float
+    decode_s: float = 0.0
+    # Longest decode step seen in this chunk: the debt one step repays.
+    step_s: float = 0.0
 
 
 @dataclass
@@ -2168,6 +2181,12 @@ _DECODE_RATE_FLOOR_TPS = 10.0
 _DECODE_STALL_TARGET_MS = 500.0
 _CONTENDED_PREFILL_CHUNK = 512
 _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
+# A model that lets decodes step between the layers of a prefill chunk (see
+# omlx.prefill_yield) does not stall them for the chunk. Its contended chunks
+# are sized for the wait of a newly arrived request or an abort instead.
+_YIELDING_CHUNK_TARGET_MS = 2000.0
+# Smallest decode debt that starts decode steps inside a chunk.
+_YIELD_MIN_DEBT_S = 0.02
 _HELPER_FIRST_CHUNK_HALVINGS = 2
 # A helper chunk is only taken once it has arrived; the timeout guards a take
 # that finds the frame queue empty after all.
@@ -2855,6 +2874,21 @@ class Scheduler:
             self.config.moe_offload_active
             and getattr(model, "model_type", None) == "mistral_large5"
         )
+        # Routed-expert prefill reads every expert once per chunk, so this
+        # model keeps contended chunks long and yields to decodes inside them.
+        self._yields_in_prefill: bool = (
+            getattr(model, "model_type", None) == "mistral_large5"
+            and not self.config.moe_offload_active
+        )
+        # Longest decode step of the last chunk that yielded: the debt such a
+        # chunk may leave behind without closing the prefill gate.
+        self._yield_step_s: float = 0.0
+        self._yielded_outputs: list[RequestOutput] = []
+        self._yielded_finished: set[str] = set()
+        self._yielded_error: Exception | None = None
+        # Takes outputs produced inside a step; returns False to leave them
+        # for the step's own output.
+        self._mid_step_output_sink: Callable[[list[RequestOutput]], bool] | None = None
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -5255,6 +5289,9 @@ class Scheduler:
                 Scheduler._chunk_backpressure(self),
                 chunk_peak(_pre_active) as peak,
                 mx.stream(self._stream),
+                Scheduler._decode_yielding(
+                    self, _trace_chunk_start, embeds_array is None
+                ) as yielding,
             ):
                 model_kwargs = Scheduler._prefill_forward_kwargs(
                     self,
@@ -5359,7 +5396,10 @@ class Scheduler:
                     embeds_array = embeds_array[:, n_to_process:]
                     if extra_kwargs:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
-            _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+            decode_s = yielding.decode_s if yielding is not None else 0.0
+            _trace_model_ms = (
+                time.perf_counter() - _trace_model_start - decode_s
+            ) * 1000.0
             Scheduler._note_prefill_speed(self, n_to_process, _trace_model_ms)
             _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
             _throttle_pre = _pre_active + _pre_cpu
@@ -5491,10 +5531,15 @@ class Scheduler:
             ):
                 Scheduler._clear_cache(self)
             if vlm_embeds is None:
-                self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
+                # Decode steps inside the chunk already charged the layers
+                # before them.
+                self._accrue_decode_debt(
+                    time.perf_counter()
+                    - (_trace_chunk_start if yielding is None else yielding.mark)
+                )
             if getattr(request, "benchmark_trace", False):
                 _trace_total_ms = (
-                    time.perf_counter() - _trace_chunk_start
+                    time.perf_counter() - _trace_chunk_start - decode_s
                 ) * 1000.0
                 _ane_sequence = int(
                     getattr(request, "benchmark_ane_sequence_length", 0) or 0
@@ -7337,13 +7382,124 @@ class Scheduler:
         """Chunk size used while a decode contends with this prefill."""
         tps = self._prefill_tps_best
         if tps and tps > 0.0:
-            cap = int(_DECODE_STALL_TARGET_MS / 1000.0 * tps)
+            target_ms = _DECODE_STALL_TARGET_MS
+            limit = self.config.prefill_step_size
+            if Scheduler._decode_yields_in_chunk(self):
+                target_ms = _YIELDING_CHUNK_TARGET_MS
+                # Up to the model's own wide step, where it has one.
+                limit = max(limit, self._qwen4_wide_prefill_step or 0)
+            cap = int(target_ms / 1000.0 * tps)
             cap = (cap // _CONTENDED_CHUNK_GRID) * _CONTENDED_CHUNK_GRID
-            return max(
-                _CONTENDED_CHUNK_FLOOR,
-                min(cap, self.config.prefill_step_size),
-            )
+            return max(_CONTENDED_CHUNK_FLOOR, min(cap, limit))
         return _CONTENDED_PREFILL_CHUNK
+
+    def _decode_yields_in_chunk(self) -> bool:
+        """Whether running decodes take their share inside a prefill chunk.
+
+        Only this engine's own decodes can: another engine's are out of reach,
+        and a helper chunk does not run the layers here.
+        """
+        return bool(
+            getattr(self, "_yields_in_prefill", False) is True
+            and self._decode_fairness
+            and self.running
+            and self.batch_generator is not None
+            and not self._vlm_mtp_active
+            and self._prefill_helper is None
+            and not self._others_decoding()
+        )
+
+    @contextmanager
+    def _decode_yielding(self, started: float, enabled: bool = True):
+        """Offer the prefill forward inside the hook that yields to decodes.
+
+        Yields the chunk's record, or None when no decode can step inside it.
+        """
+        chunk = (
+            _ChunkYield(mark=started)
+            if enabled and Scheduler._decode_yields_in_chunk(self)
+            else None
+        )
+        hook = (
+            partial(Scheduler._yield_to_decode, self, chunk)
+            if chunk is not None
+            else None
+        )
+        with prefill_yield.between_layers(hook):
+            yield chunk
+
+    def _yield_to_decode(self, chunk: _ChunkYield, *arrays: Any) -> None:
+        """Give running decodes their share between two layers of a prefill chunk.
+
+        The prefill time since the last call is charged to the decode debt the
+        way a whole chunk is. Once half a decode step is owed, steps run until
+        the debt is repaid, and their outputs go to the engine at once.
+        Finished requests are cleaned up after the chunk, because releasing
+        their caches inside it would skew the chunk's memory measurement.
+        """
+        generator = self.batch_generator
+        if self._yielded_error is not None or generator is None:
+            return
+        now = time.perf_counter()
+        self._accrue_decode_debt(now - chunk.mark)
+        chunk.mark = now
+        if self._decode_time_owed_s < max(_YIELD_MIN_DEBT_S, 0.5 * chunk.step_s):
+            return
+        # Decode time is measured once the layers handed over so far are done.
+        mx.eval(*arrays)
+        started = time.perf_counter()
+        self._accrue_decode_debt(started - now)
+        interrupt_batch_timing(generator)
+        outputs: list[RequestOutput] = []
+        try:
+            with _mtp_priming.hold_active(self.model):
+                while self._decode_time_owed_s > 0.0 or mtp_tokens_queued(generator):
+                    step_started = time.perf_counter()
+                    responses = list(generator.next_generated())
+                    step_s = time.perf_counter() - step_started
+                    chunk.step_s = max(chunk.step_s, step_s)
+                    self._repay_decode_debt(step_s)
+                    self._sample_row_decode_rate(len(responses), step_s)
+                    self._sample_decode_rate(len(responses), step_s)
+                    if not responses:
+                        break
+                    self._tokens_since_clear_cache = getattr(
+                        self, "_tokens_since_clear_cache", 0
+                    ) + len(responses)
+                    step_outputs, finished = self._process_batch_responses(responses)
+                    outputs.extend(step_outputs)
+                    self._yielded_finished.update(finished)
+        except Exception as error:
+            # The step's own handlers take it once the chunk is done.
+            self._yielded_error = error
+        finally:
+            interrupt_batch_timing(generator)
+            sink = self._mid_step_output_sink
+            if outputs and not (sink is not None and sink(outputs)):
+                self._yielded_outputs.extend(outputs)
+            chunk.mark = time.perf_counter()
+            chunk.decode_s += chunk.mark - started
+            self._yield_step_s = chunk.step_s
+
+    def _settle_yielded_decode(
+        self, output: "SchedulerOutput", surface_error: bool = True
+    ) -> None:
+        """Finish what decode steps inside a prefill chunk left for the step."""
+        outputs = getattr(self, "_yielded_outputs", None)
+        if outputs:
+            output.outputs.extend(outputs)
+            self._yielded_outputs = []
+            output.has_work = True
+        finished = getattr(self, "_yielded_finished", None)
+        if finished:
+            self._yielded_finished = set()
+            output.finished_request_ids.update(finished)
+            output.has_work = True
+            self._cleanup_finished(finished)
+        error = getattr(self, "_yielded_error", None)
+        if error is not None and surface_error:
+            self._yielded_error = None
+            raise error
 
     def _prefill_hold_deadline(self) -> float:
         """Effective hold deadline: own deadline or the shared one.
@@ -7373,12 +7529,23 @@ class Scheduler:
         """
         if not self._decode_fairness:
             return True
-        if self.running and self._decode_time_owed_s > 0.0:
+        if self.running and self._decode_time_owed_s > Scheduler._gate_slack_s(self):
             return False
         if not self.running:
             self._decode_time_owed_s = 0.0
             self._row_decode_tps = None
         return time.perf_counter() >= self._prefill_hold_deadline()
+
+    def _gate_slack_s(self) -> float:
+        """Decode debt that does not hold back the next chunk or admission.
+
+        A chunk that yields to decodes ends owing less than one decode step,
+        which the next chunk repays inside itself. Closing the gate on that
+        remainder would make a waiting request sit out a whole further chunk.
+        """
+        if not Scheduler._decode_yields_in_chunk(self):
+            return 0.0
+        return max(_YIELD_MIN_DEBT_S, self._yield_step_s)
 
     def _accrue_decode_debt(self, chunk_seconds: float) -> None:
         if not self._decode_fairness:
@@ -8034,17 +8201,26 @@ class Scheduler:
             # The helper left; this chunk is planned locally below.
 
         # Clamp to the next block boundary so boundary snapshots fire exactly.
+        cache_tokens = state.base_size + state.tokens_processed
+        span = remaining
         if state.boundary_enabled and state.block_size > 0:
-            n = clamp_prefill_chunk_to_boundary(
-                n,
-                cache_tokens=state.base_size + state.tokens_processed,
-                block_size=state.block_size,
+            span = clamp_prefill_chunk_to_boundary(
+                span, cache_tokens=cache_tokens, block_size=state.block_size
             )
         # Stop once more at each tail position so its state is captured.
-        cache_tokens = state.base_size + state.tokens_processed
         for stop_at in (state.system_at, state.tail_at):
             if stop_at is not None and cache_tokens < stop_at:
-                n = min(n, stop_at - cache_tokens)
+                span = min(span, stop_at - cache_tokens)
+        if (
+            limit is None
+            and n % _CONTENDED_CHUNK_GRID == 0
+            and span <= 2 * n
+            and Scheduler._decode_yields_in_chunk(self)
+        ):
+            # Halve a span that two forwards cover, so the longer one is as short
+            # as can be. More forwards stay cap-sized: the cap is measured on them.
+            n = spread_throttled_chunk(n, span, _CONTENDED_CHUNK_GRID)
+        n = min(n, span)
 
         # Adaptive throttle — see _adaptive_chunk_size docstring. Raises
         # if even prefill_min_chunk_tokens would exceed the cap; #1405
@@ -8052,7 +8228,6 @@ class Scheduler:
         # convert that into a finish_reason="error" output for the client.
         # Chunked prefill is text-only (VLM never builds _PrefillState).
         qwen4_accounting = Scheduler._qwen4_prefill_accounting_enabled(self)
-        cache_tokens = state.base_size + state.tokens_processed
 
         def qwen4_route(query_tokens: int) -> bool:
             return qwen4_accounting and self._qwen4_text_gathered_pricing(
@@ -8143,12 +8318,16 @@ class Scheduler:
             Scheduler._chunk_backpressure(self),
             chunk_peak(_pre_active) as peak,
             mx.stream(self._stream),
+            Scheduler._decode_yielding(self, head.started, not head.helper) as yielding,
         ):
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
             else:
                 Scheduler._forward_packed_prefill(self, plans)
-        _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+        decode_s = yielding.decode_s if yielding is not None else 0.0
+        _trace_model_ms = (
+            time.perf_counter() - _trace_model_start - decode_s
+        ) * 1000.0
         Scheduler._note_prefill_speed(self, total_tokens, _trace_model_ms)
         _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
         _throttle_pre = _pre_active + _pre_cpu
@@ -8214,7 +8393,7 @@ class Scheduler:
             next_tokens, state.base_size + state.tokens_processed
         ):
             Scheduler._clear_cache(self)
-        chunk_dt = time.perf_counter() - head.started
+        chunk_dt = time.perf_counter() - head.started - decode_s
         for plan, before in zip(plans, processed_before):
             state = plan.state
             if not getattr(state.request, "benchmark_trace", False):
@@ -8273,7 +8452,10 @@ class Scheduler:
             rate = total_tokens / chunk_dt
             if self._prefill_tps_best is None or rate > self._prefill_tps_best:
                 self._prefill_tps_best = rate
-        self._accrue_decode_debt(chunk_dt)
+        # Decode steps inside the chunk already charged the layers before them.
+        self._accrue_decode_debt(
+            chunk_dt if yielding is None else time.perf_counter() - yielding.mark
+        )
         done = [plan.state.tokens_remaining.shape[1] == 0 for plan in plans]
         for index, plan in enumerate(plans):
             state = plan.state
@@ -17409,6 +17591,10 @@ class Scheduler:
                         prefilling_before = {
                             request.request_id for request in self.prefilling
                         }
+                elif Scheduler._decode_yields_in_chunk(self):
+                    # Decodes step inside the admitted prefill and the chunk
+                    # alike, so a waiting request need not sit out a chunk.
+                    admit_first = True
                 else:
                     admit_first = self._admit_prefill_next
                     self._admit_prefill_next = not admit_first
@@ -17427,6 +17613,9 @@ class Scheduler:
                 self._advance_chunked_prefills(
                     chunked_scheduled, chunked_rejected, first=short_first
                 )
+            # Before admissions: a finished request's cache must be stored
+            # ahead of the next turn of its conversation.
+            self._settle_yielded_decode(output, surface_error=False)
 
             if not admit_first:
                 scheduled, rejected = self._schedule_waiting()
@@ -17457,6 +17646,10 @@ class Scheduler:
                 output.prefill_eviction_request = self._pending_prefill_eviction_request
                 self._pending_prefill_eviction_request = None
                 output.has_work = True
+
+            # A prefill that ran at admission may have yielded as well; a
+            # decode error from inside a chunk surfaces here, like a step's own.
+            self._settle_yielded_decode(output)
 
             # Run generation step if we have running requests.
             # Use next_generated() which returns only GenerationBatch.Response
