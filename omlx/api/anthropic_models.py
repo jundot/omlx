@@ -211,7 +211,7 @@ class ThinkingConfig(BaseModel):
     """Configuration for extended thinking/reasoning."""
 
     type: Literal["enabled", "disabled", "adaptive"] = "enabled"
-    budget_tokens: int | None = None
+    budget_tokens: int | None = Field(default=None, ge=0)
 
 
 class OutputConfig(BaseModel):
