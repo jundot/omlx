@@ -20,8 +20,9 @@ class BatchPolicy:
     Ordinary decode supplies its own baseline; depth-zero MTP is not a proxy.
     """
 
-    def __init__(self, uids, max_depth, *, fixed=False):
+    def __init__(self, uids, max_depth, *, fixed=False, request_keys=None):
         self.uids = tuple(uids)
+        self.request_keys = self.uids if request_keys is None else request_keys
         self.max_depth = max(1, max_depth)
         self.cur = self.max_depth
         self.depth_limit = self.max_depth
@@ -238,8 +239,8 @@ class StepPolicy(BatchPolicy):
     SETTLED_CYCLES = 16
     CLEAR_GAIN = 2.0
 
-    def __init__(self, uids, max_depth, costs, *, fixed=False):
-        super().__init__(uids, max_depth, fixed=fixed)
+    def __init__(self, uids, max_depth, costs, *, fixed=False, request_keys=None):
+        super().__init__(uids, max_depth, fixed=fixed, request_keys=request_keys)
         self.unsettled = costs.unsettled.pop(len(self.uids), self.SETTLED_CYCLES)
         self.shared = costs
         self.confidences = None
@@ -339,13 +340,16 @@ class ParkMemory:
     parks for the doubled cooldown the verdict recorded, so the backoff
     grows across cohorts as it does within one. A cohort where MTP held up
     for 32 measured decisions clears the verdicts it contradicts (those at
-    its row count or fewer).
+    its row count or fewer). A cohort that shares no request with the one
+    before it ends every park: it measures MTP at once, and only the
+    cooldown of the next park carries over.
     """
 
     def __init__(self):
         self.clock = 0
         # rows -> (clock value the park ends at, cooldown of the next park)
         self._verdicts = {}
+        self._last_request_keys = ()
         self.costs = StepCosts()
 
     def tick(self):
@@ -355,6 +359,12 @@ class ParkMemory:
     def seed(self, policy):
         if policy.fixed:
             return
+        if set(policy.request_keys).isdisjoint(self._last_request_keys):
+            self._verdicts = {
+                k: (self.clock, cooldown)
+                for k, (_, cooldown) in self._verdicts.items()
+            }
+        self._last_request_keys = policy.request_keys
         rows = len(policy.uids)
         verdicts = [verdict for k, verdict in self._verdicts.items() if k <= rows]
         if not verdicts:
@@ -367,6 +377,7 @@ class ParkMemory:
             policy.cooldown = cooldown
 
     def parked(self, policy):
+        self._last_request_keys = policy.request_keys
         self._verdicts[len(policy.uids)] = (
             self.clock + policy.remaining,
             policy.cooldown,

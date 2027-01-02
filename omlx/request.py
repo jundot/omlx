@@ -213,6 +213,9 @@ class Request:
 
     # For BatchGenerator integration
     batch_uid: Optional[int] = None  # UID assigned by BatchGenerator
+    _mtp_cohort_key: object = field(
+        default_factory=object, init=False, repr=False, compare=False
+    )
 
     # Prefix cache fields
     prompt_cache: Optional[List[Any]] = None  # Cached KV state from prefix cache

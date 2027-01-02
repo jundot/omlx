@@ -46,6 +46,7 @@ from omlx.patches import batched_decode_qmm, mlx_lm_mtp, qwen35_verify_qmm
 from omlx.patches.laguna import laguna_model
 from omlx.patches.mlx_lm_mtp import batch_generator as bg
 from omlx.patches.mlx_lm_mtp import (
+    batch_policy,
     batched_head,
     cache_rollback,
     context_copy,
@@ -62,6 +63,7 @@ from omlx.patches.mlx_vlm_muse_glimmer_compat import (
 from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
+from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.speculative import dflash as dd
 from omlx.speculative.dflash import selection
 from omlx.speculative.dflash.depth import ConfidenceSizer, SizerStats
@@ -8726,6 +8728,86 @@ def test_batch_park_verdict_outlives_its_cohort():
     fresh = BatchPolicy(range(8), 3)
     memory.seed(fresh)
     assert fresh.remaining == 0
+
+
+def test_batch_park_ends_for_a_cohort_that_shares_no_request():
+    """Cohorts that share a request with the one before stay parked. One that
+    shares none measures MTP at once and keeps the doubled cooldown."""
+    memory = batch_policy.ParkMemory()
+    lost = BatchPolicy(range(4), 3)
+    lost.park()
+    memory.parked(lost)
+    joined, moved_on = BatchPolicy(range(3, 7), 3), BatchPolicy(range(6, 10), 3)
+    memory.seed(joined)
+    memory.seed(moved_on)
+    assert joined.remaining == 128 and moved_on.remaining == 128
+
+    unrelated, follower = BatchPolicy(range(10, 14), 3), BatchPolicy(range(13, 17), 3)
+    memory.seed(unrelated)
+    memory.seed(follower)
+    assert unrelated.remaining == 0 and follower.remaining == 0
+    unrelated.park()
+    assert unrelated.remaining == 256
+
+
+def test_batch_park_follows_requests_through_a_smaller_cohort():
+    """A cohort below the parked row count still links the one after it to the
+    parked requests. Without that link a drained line's park does not carry."""
+    memory, drained = batch_policy.ParkMemory(), batch_policy.ParkMemory()
+    lost = BatchPolicy(range(4), 3)
+    lost.park()
+    memory.parked(lost)
+    drained.parked(lost)
+    smaller, refilled = BatchPolicy((3, 4), 3), BatchPolicy(range(4, 8), 3)
+    memory.seed(smaller)
+    memory.seed(refilled)
+    assert smaller.remaining == 0 and refilled.remaining == 128
+
+    replaced = BatchPolicy(range(4, 8), 3)
+    drained.seed(replaced)
+    assert replaced.remaining == 0 and replaced.cooldown == 256
+
+
+def test_batch_park_tracks_requests_across_generator_replacement(mock_model, mock_tokenizer):
+    sched = scheduler.Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    params = SamplingParams()
+    memory = bg._batch_park_memory(mock_model)
+
+    def start_cohort(requests, first_uid):
+        sched._ensure_batch_generator(params)
+        batch = sched.batch_generator._generation_batch
+        batch.uids = list(range(first_uid, first_uid + len(requests)))
+        for uid, request in zip(batch.uids, requests):
+            request.batch_uid = uid
+            request.status = RequestStatus.RUNNING
+            sched.requests[request.request_id] = request
+            sched.running[request.request_id] = request
+            sched.request_id_to_uid[request.request_id] = uid
+            sched.uid_to_request_id[uid] = request.request_id
+        return bg._batch_policy_for_next(batch)
+
+    requests = [
+        Request(f"req-{i}", [1], params, prompt_token_ids=[1]) for i in range(2)
+    ]
+    first = start_cohort(requests, 10)
+    first.park()
+    memory.parked(first)
+    memory.tick()
+
+    sched._recover_from_cache_error()
+    sched._reschedule_running_requests(is_corruption=True)
+    retried = list(sched.waiting)
+    sched.waiting.clear()
+    recovered = start_cohort(retried, 0)
+    assert (recovered.remaining, recovered.cooldown) == (127, 256)
+
+    recovered.park()
+    memory.parked(recovered)
+    sched._recover_from_cache_error()
+    sched.running.clear()
+    sched.requests.clear()
+    replacement = start_cohort([replace(request) for request in retried], 0)
+    assert (replacement.remaining, replacement.cooldown) == (0, 512)
 
 
 def _timing_policy(uids, costs):

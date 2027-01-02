@@ -1612,26 +1612,34 @@ def _shared_verify_width(model: Any) -> int:
 
 def _batch_policy_for_next(gen_batch: Any):
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
-    if policy is None or policy.uids != tuple(gen_batch.uids):
+    uids = tuple(gen_batch.uids)
+    if policy is None or policy.uids != uids:
         memory = _batch_park_memory(gen_batch.model)
         if policy is not None:
             memory.retired(policy)
+        scope = gen_batch.__dict__.setdefault("_omlx_mtp_uid_scope", object())
+        request_key = getattr(gen_batch, "_omlx_mtp_request_key", None)
+        if request_key is None:
+            request_keys = tuple((scope, uid) for uid in uids)
+        else:
+            request_keys = tuple(request_key(uid) or (scope, uid) for uid in uids)
         chain, depth, _ = _resolve_mtp_chain_depth(gen_batch.model)
         width = _shared_verify_width(gen_batch.model)
         if chain and width:
             # Deeper blocks than one shared verify forward holds verify row by row.
-            depth = max(1, min(depth, width // len(gen_batch.uids) - 1))
+            depth = max(1, min(depth, width // len(uids) - 1))
         depth = depth if chain else 1
         fixed = _mtp_depth_fixed(gen_batch.model)
         if _packs_rows(gen_batch):
             policy = StepPolicy(
-                gen_batch.uids,
+                uids,
                 depth,
                 memory.costs,
                 fixed=fixed,
+                request_keys=request_keys,
             )
         else:
-            policy = BatchPolicy(gen_batch.uids, depth, fixed=fixed)
+            policy = BatchPolicy(uids, depth, fixed=fixed, request_keys=request_keys)
         memory.seed(policy)
         gen_batch._omlx_mtp_batch_policy = policy
     return policy
