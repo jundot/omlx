@@ -6,6 +6,12 @@ A paired Mac runs the first layers of each long prompt for a model loaded on thi
 
 It suits a large model that fits on one Mac with fast memory (good for decoding) while another Mac has faster GPU compute but not enough memory for the whole model, for example an M3 Ultra with an M5 Max over Thunderbolt.
 
+## Keep a second host from interrupting a worker
+
+By default, starting another worker replaces the running one. To let the first worker finish instead, create an empty `~/.omlx/prefill-helper/nonpreemptive` file on the **helper**, under the account that runs the workers. Create the directory first if needed. Change this setting only while all workers are stopped. Remove the file to restore the default. Do not remove `worker.lock`.
+
+Use the same updated worker version and macOS account for every host. The first worker keeps the lock even between prompts. A competing start reports `busy` before loading weights. After the owner exits, the next host can start a new worker. This does not share loaded weights across hosts, transfer a live job, or prevent an explicit administrator stop. Older workers and workers under other accounts do not honor this lock.
+
 ## Supported models
 
 | Family | `model_type` | Notes |
