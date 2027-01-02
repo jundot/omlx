@@ -3947,51 +3947,24 @@ def test_without_vision_encoder_rejects_media(family, video):
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
-def test_processor_rejection_raises_invalid_request(monkeypatch):
-    """A processor rejection must surface as InvalidRequestError, not ValueError.
-
-    mlx_vlm's prepare_inputs raises ValueError when the processor refuses the
-    input (for example an image whose aspect ratio exceeds its limit); left to
-    escape, the client gets a 500 although the request is invalid.
-    """
-    import mlx_vlm.utils as vlm_utils
-    from omlx.engine import vlm as vlm_module
-    from omlx.exceptions import InvalidRequestError
-
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (ValueError("absolute aspect ratio"), InvalidRequestError),
+        (MemoryError("out of memory"), ValueError),
+    ],
+)
+def test_only_processor_rejection_is_invalid_request(error, expected):
     engine = _make_loaded_engine(model_type="test-vlm")
+    engine._tokenizer.pad_token = "<pad>"
+    engine._processor.process = MagicMock(side_effect=error)
+    engine._render_vlm_prompt = MagicMock(return_value=("<image>", [], [], None))
 
-    def reject_inputs(*args, **kwargs):
-        raise ValueError(
-            "Failed to process inputs with error: absolute aspect ratio "
-            "must be smaller than 200, got 2000.0"
-        )
-
-    monkeypatch.setattr(vlm_utils, "prepare_inputs", reject_inputs)
-    monkeypatch.setattr(vlm_module, "image_hash_prefixes", lambda images: [])
-    monkeypatch.setattr(
-        engine,
-        "_escape_request_media_tokens",
-        lambda messages, tools=None: (messages, tools),
-    )
-    monkeypatch.setattr(
-        engine, "_inkling_literal_image_guard", lambda messages, tools=None: None
-    )
-    monkeypatch.setattr(engine, "_image_cache_keys", lambda prefixes: [])
-    monkeypatch.setattr(
-        engine,
-        "_render_vlm_prompt",
-        lambda *args, **kwargs: ("describe this", [], [], None),
-    )
-    monkeypatch.setattr(
-        engine, "_try_build_cached_vision_inputs", lambda prompt, images: None
-    )
-
-    with pytest.raises(InvalidRequestError, match="aspect ratio") as exc_info:
+    with pytest.raises(expected, match=str(error)):
         engine._prepare_vision_inputs(
             [{"role": "user", "content": "describe"}],
-            images=[object()],
+            images=[Image.new("RGB", (4, 4))],
         )
-    assert exc_info.value.field == "messages"
 
 
 @pytest.mark.asyncio
