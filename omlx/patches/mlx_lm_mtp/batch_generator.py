@@ -1403,6 +1403,7 @@ def _make_row_batch(
     prompt_cache: Optional[List[Any]] = None,
     state: Optional[_MtpState] = None,
 ) -> Any:
+    shared_cache = prompt_cache is not None
     if prompt_cache is None:
         prompt_cache = gen_batch.extract_cache(idx)
 
@@ -1414,6 +1415,7 @@ def _make_row_batch(
         uids=[gen_batch.uids[idx]],
         group_size=len(gen_batch.uids),
         prompt_cache=prompt_cache,
+        _omlx_cache_row=idx if shared_cache else 0,
         tokens=[gen_batch.tokens[idx]],
         samplers=[_row_value(getattr(gen_batch, "samplers", None), idx)],
         fallback_sampler=gen_batch.fallback_sampler,
@@ -2525,12 +2527,35 @@ def _call_backbone_captured(
     n_confirmed: int = 0,
     capture_layer_ids: Optional[List[int]] = None,
     sampled: bool = False,
+    uids: Optional[List[Any]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """``_call_backbone`` plus the drafter's layer captures as a 4th entry.
 
     Without a capture request this defers to ``_call_backbone`` so the
     plain forward keeps one entry point.
     """
+    # Capture around dispatch so padding, packed rows and other verification
+    # layouts do not have to pass request IDs into each backbone call.
+    if uids is not None and capture_layer_ids:
+        freelong = getattr(_drafter_for(model), "freelong", None)
+        if freelong is not None and freelong.has_active_rows():
+            with freelong.capture_queries(uids=uids, replace=n_confirmed > 0):
+                return _forward_draft_layers(
+                    model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+                )
+    return _forward_draft_layers(
+        model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+    )
+
+
+def _forward_draft_layers(
+    model: Any,
+    inputs: Any,
+    cache: list[Any],
+    n_confirmed: int,
+    capture_layer_ids: list[int] | None,
+    sampled: bool,
+) -> tuple[Any, Any, list | None, list[Any] | None]:
     if not capture_layer_ids:
         if n_confirmed:
             plain = _call_backbone(model, inputs, cache, n_confirmed=n_confirmed)
@@ -5685,6 +5710,7 @@ def _run_verify_cycle_chain(
                     n_confirmed=1,
                     capture_layer_ids=_drafter_capture_ids(gen_batch.model),
                     sampled=not is_greedy,
+                    uids=[state.uid],
                 )
         finally:
             if resume is not None:
@@ -6220,6 +6246,7 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
         boundary_tok[:, None],
         gen_batch.prompt_cache,
         capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+        uids=[state.uid],
     )
     _clear_rollback(gen_batch.prompt_cache)
     next_logits = _apply_processors(procs, prev_buf, logits[:, -1, :])

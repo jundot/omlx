@@ -67,6 +67,7 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    rebuilt_prefix: int = 0
 
 
 @dataclass
@@ -192,6 +193,7 @@ class DFlashDrafter:
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
+        self.freelong = None
 
     @property
     def window(self) -> int:
@@ -429,12 +431,52 @@ class DFlashDrafter:
 
         ``position`` is the prompt position of the first captured row.
         """
-        if captured:
-            self._request_seeds.setdefault(request_id, []).append(
-                _concat_captured(captured)
-            )
-            if position is not None:
+        if not captured:
+            return
+        joined = _concat_captured(captured)
+        if self.freelong is not None and self.freelong.is_capturing(request_id):
+            projected = variants.project_context(self.model, joined)
+            aborted = self.freelong.append_request(request_id, projected, position)
+            if aborted is not None:
+                aborted_len, is_gap = aborted
+                tail_start = max(0, aborted_len - self.window)
+                in_tail = (
+                    position is not None
+                    and int(position) + int(joined.shape[1]) > tail_start
+                )
+                if is_gap or not in_tail:
+                    self._request_seeds.pop(request_id, None)
+                    self._request_starts.pop(request_id, None)
+                    if in_tail and position is not None:
+                        keep = max(0, tail_start - int(position))
+                        self._request_seeds[request_id] = [
+                            mx.contiguous(joined[:, keep:])
+                        ]
+                        self._request_starts[request_id] = int(position) + keep
+                    return
+                # Contiguous cap abort inside the final window keeps earlier tail chunks.
+            seeds = self._request_seeds.setdefault(request_id, [])
+            seeds.append(joined)
+            drop = sum(int(s.shape[1]) for s in seeds) - self.ring_slots
+            if drop > 0:
+                if request_id in self._request_starts or position is not None:
+                    self._request_starts[request_id] = (
+                        self._request_starts.get(request_id, int(position or 0)) + drop
+                    )
+                while drop > 0 and seeds:
+                    head = seeds[0]
+                    if int(head.shape[1]) <= drop:
+                        drop -= int(head.shape[1])
+                        seeds.pop(0)
+                    else:
+                        seeds[0] = mx.contiguous(head[:, drop:])
+                        drop = 0
+            elif position is not None:
                 self._request_starts.setdefault(request_id, int(position))
+            return
+        self._request_seeds.setdefault(request_id, []).append(joined)
+        if position is not None:
+            self._request_starts.setdefault(request_id, int(position))
 
     def prepare_request(
         self,
@@ -498,6 +540,8 @@ class DFlashDrafter:
     def bind_uid(self, request_id: str, uid: Any) -> None:
         self._request_uids[request_id] = uid
         self._uid_requests[uid] = request_id
+        if self.freelong is not None:
+            self.freelong.bind_uid(request_id, uid)
         restored = self._request_restored.pop(request_id, None)
         start = self._request_starts.pop(request_id, None)
         seeds = self._request_seeds.pop(request_id, None)
@@ -524,6 +568,8 @@ class DFlashDrafter:
         self._request_starts.pop(request_id, None)
         self._request_restored.pop(request_id, None)
         uid = self._request_uids.pop(request_id, None)
+        if self.freelong is not None:
+            self.freelong.release_request(request_id, uid)
         if uid is None:
             return
         self._uid_requests.pop(uid, None)
@@ -576,6 +622,8 @@ class DFlashDrafter:
     def release(self, uids: Iterable[Any]) -> None:
         self._predraft = None
         uids = list(uids)
+        if self.freelong is not None:
+            self.freelong.release(uids)
         forget = getattr(getattr(self.model, "markov_head", None), "forget", None)
         if forget is not None:
             # Recurrent Markov heads keep per-row state between blocks.
@@ -603,6 +651,8 @@ class DFlashDrafter:
         self._request_uids.clear()
         self._uid_requests.clear()
         self._released.clear()
+        if self.freelong is not None:
+            self.freelong.reset_rows()
 
     def clear(self) -> None:
         self.reset_rows()
@@ -610,6 +660,8 @@ class DFlashDrafter:
         self._request_starts.clear()
         self._request_restored.clear()
         self._kept.clear()
+        if self.freelong is not None:
+            self.freelong.clear()
 
     def _remember(self, row: _RowContext, context: mx.array) -> None:
         """Keep the newest ring_slots projected rows of a fed context."""
@@ -659,10 +711,13 @@ class DFlashDrafter:
         block. Writes ``state.drafts`` and clears the head-only logprob lists.
         """
         rows = []
-        for gen_batch, state, captured, committed, _prev_buf in jobs:
+        for job_idx, (gen_batch, state, captured, committed, _prev_buf) in enumerate(jobs):
             row = self._row(state.uid)
+            n_new = 0
             if captured:
-                self._queue(row, _concat_captured(captured))
+                joined = _concat_captured(captured)
+                n_new = int(joined.shape[1])
+                self._queue(row, joined)
             if not row.pending:
                 raise RuntimeError(
                     f"DFlash drafter has no context for uid={state.uid!r}"
@@ -671,6 +726,27 @@ class DFlashDrafter:
             context = (
                 pending[0] if len(pending) == 1 else mx.concatenate(pending, axis=1)
             )
+            if self.freelong is not None:
+                if n_new > 0:
+                    self.freelong.record_committed(state.uid, n_new, row_idx=job_idx)
+                rebuilt = self.freelong.maybe_rebuild(
+                    state.uid,
+                    gen_batch,
+                    row.history,
+                    self.ring_slots,
+                    int(context.shape[1]),
+                    history_end=row.history_end,
+                    depth_sizer=getattr(state, "depth_sizer", None),
+                )
+                if rebuilt is not None:
+                    self._detach_cohort()
+                    row.keys = None
+                    row.values = None
+                    row.pos = None
+                    row.fed = 0
+                    row.restored = rebuilt
+                    row.rebuilt_prefix = int(rebuilt.shape[1])
+                    state.draft_untimed = True
             anchor = committed.reshape(-1)[-1:].astype(mx.int32)
             # Stochastic rows draw proposals from a per-row sampler; the
             # normalized draft distribution feeds Leviathan acceptance.
@@ -713,6 +789,8 @@ class DFlashDrafter:
     def extend_context(self, state, captured) -> None:
         """Queue committed rows as context without drafting a block."""
         self.seed(state.uid, captured)
+        if self.freelong is not None and captured:
+            self.freelong.record_committed(state.uid, int(captured[0].shape[1]))
 
     def adopt_predraft(self, state, count: int) -> None:
         """Commit the queued block: ``count`` verify rows entered the context."""
@@ -732,6 +810,8 @@ class DFlashDrafter:
         for gen_batch, state, captured, count, anchor in items:
             row = self._row(state.uid)
             if row.restored is not None or not (captured or packed):
+                return False
+            if self.freelong is not None and self.freelong.wants_score(state.uid):
                 return False
             unfed = row.pending_len
             if packed:
@@ -797,6 +877,8 @@ class DFlashDrafter:
             self._remember(
                 row, pre.contexts[idx][:, : pre.unfed[idx] + int(count)]
             )
+            if self.freelong is not None:
+                self.freelong.record_committed(state.uid, int(count), row_idx=idx)
             tokens, accept_lps = pre.proposals[idx]
             self._commit_proposals(state, tokens, accept_lps)
 
@@ -1153,7 +1235,11 @@ class DFlashDrafter:
                 zip(rows, bases, lengths)
             ):
                 row.fed = b + n
-                self._remember(row, h_ctx[index : index + 1, :n])
+                # Do not persist a non-contiguous FreeLong working set into row.history.
+                skip_prefix = row.rebuilt_prefix
+                row.rebuilt_prefix = 0
+                if skip_prefix < n:
+                    self._remember(row, h_ctx[index : index + 1, skip_prefix:n])
         elif width <= self.capacity - slots:
             # Invariant: these rows went to slots whose old positions are never attended.
             cohort.keys, cohort.values = new_keys, new_values

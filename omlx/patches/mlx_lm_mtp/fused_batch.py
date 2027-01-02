@@ -436,6 +436,7 @@ def _advance_packed(batch, batch_state, total) -> None:
             cache,
             n_confirmed=1,
             capture_layer_ids=bg._drafter_capture_ids(batch.model),
+            uids=[s.uid for s in states],
         )
     greedy = bool(bg._is_greedy(rows[0]))
     packet, anchors = bg._packed_packet(
@@ -557,6 +558,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         cache,
         n_confirmed=1,
         capture_layer_ids=bg._drafter_capture_ids(batch.model),
+        uids=[state.uid for _, _, state in rows],
     )
     greedy_results = None
     stochastic_results = None

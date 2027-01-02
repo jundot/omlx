@@ -6626,8 +6626,15 @@ class Scheduler:
         if drafter is None or prefill_owner is not self.model:
             return None
         keep_from = len(request.prompt_token_ids) - drafter.window
+        freelong = getattr(drafter, "freelong", None)
         if first_chunk:
             Scheduler._dflash_prepare_request(self, request, start)
+            if freelong is not None:
+                freelong.start_request(
+                    request.request_id, len(request.prompt_token_ids), start=start
+                )
+        if freelong is not None and freelong.is_capturing(request.request_id):
+            keep_from = 0
         end = start + n_tokens
         if end <= keep_from:
             return None
