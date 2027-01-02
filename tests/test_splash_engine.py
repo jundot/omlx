@@ -1182,6 +1182,7 @@ class TestGguf:
         assert target.family == "Qwen3.8-27B"
         gguf_bytes = (repo / "Qwen3.8-27B-UD-Q4_K_M.gguf").stat().st_size
         assert splash_mod._weight_bytes(Path(folder)) == gguf_bytes + 512
+        assert splash_mod._weight_bytes(Path(folder), language_only=True) == gguf_bytes
         split = models["Qwen3.8-27B-BF16"].model_path
         assert resolve_splash_target(split, None, [str(draft)]) == (
             None,
@@ -2422,12 +2423,22 @@ class TestEnginePool:
         config.write_text(
             json.dumps({**json.loads(config.read_text()), "vision_config": VISION_CONFIG})
         )
-        settings = ModelSettings(external_engine="splash", skip_vision_encoder=True)
+        tower = np.zeros(1024, dtype=np.float32)
+        save_file({"vision_tower.w": tower}, str(config.with_name("model.safetensors")))
 
-        engine = pool._external_engine_for(entry, settings, "vlm")
+        full, skipped = (
+            pool._external_engine_for(
+                entry,
+                ModelSettings(external_engine="splash", skip_vision_encoder=skip),
+                "vlm",
+            )
+            for skip in (False, True)
+        )
 
-        assert "--language-only" in engine._serve_command(9000)
-        assert not engine.accepts_image_input
+        assert "--language-only" in skipped._serve_command(9000)
+        assert not skipped.accepts_image_input
+        budgets = [e._options.max_memory_bytes for e in (full, skipped)]
+        assert budgets[0] - budgets[1] == tower.nbytes
 
     def test_lora_adapter_needs_a_splash_that_applies_it(
         self, tmp_path, launchers, global_settings
@@ -2846,6 +2857,7 @@ class TestAdminAPI:
     ):
         launchers("splash")
         pool, entry = _pool(tmp_path)
+        entry.text_only_size = entry.estimated_size - GIB
 
         rows = {
             info["id"]: admin_routes._external_engines_for_model(pool, info, None)
@@ -2859,6 +2871,7 @@ class TestAdminAPI:
                 "compatible": True,
                 "reason": "",
                 "draft_repo": None,
+                "vision_encoder_bytes": GIB,
             },
             {
                 "id": "transformers",

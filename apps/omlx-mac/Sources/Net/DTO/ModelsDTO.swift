@@ -75,7 +75,6 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var deepseekV41EngramResidentBytes: Int64? = nil
     var deepseekV41EngramMmapBytes: Int64? = nil
     var hy4EngramSsdOffloadSupported: Bool? = nil
-    var skipVisionEncoderSupported: Bool? = nil
     var visionEncoderBytes: Int64? = nil
     var moeExpertOffloadSupported: Bool? = nil
     /// True on M1/M2 for checkpoints that still carry bfloat16 leaves.
@@ -126,6 +125,7 @@ struct ExternalEngineOption: Codable, Equatable, Sendable, Identifiable {
     var note: String? = nil
     /// Hugging Face repo of the draft the engine lacks, when one provides it.
     var draftRepo: String? = nil
+    var visionEncoderBytes: Int64? = nil
 }
 
 struct ModelSettingsDTO: Codable, Equatable, Sendable {

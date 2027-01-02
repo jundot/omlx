@@ -95,6 +95,9 @@ struct ModelSettingsScreen: View {
                 }
             }
         case .memory:
+            if vm.skipVisionEncoderSupported {
+                SkipVisionEncoderGroup(vm: vm, client: services.client)
+            }
             EnginePage(vm: vm) { MemorySavingSection(vm: vm, client: services.client) }
         case .advanced:
             AdvancedPage(vm: vm, client: services.client)
@@ -976,11 +979,10 @@ private struct TopPage: View {
     private func pageRow(
         _ page: ModelSettingsPage, symbol: String, gradient: [Color], isLast: Bool = false
     ) -> some View {
-        let enginePage = page == .acceleration || page == .memory || page == .experimental
         return NavRow(label: page.title,
                       value: vm.summary(for: page),
                       isLast: isLast,
-                      isDimmed: enginePage && !vm.effectiveExternalEngine.isEmpty,
+                      isDimmed: vm.isUnused(page),
                       action: { open(page) }) {
             Squircle(systemSymbol: symbol, gradient: gradient)
         }
@@ -1827,6 +1829,28 @@ private struct PrefillAcceleratorGroup: View {
     }
 }
 
+private struct SkipVisionEncoderGroup: View {
+    @Bindable var vm: ModelSettingsScreenVM
+    let client: OMLXClient
+
+    var body: some View {
+        ListGroup {
+            Row(label: String(localized: "settings.memory.skip_vision_encoder.label",
+                              defaultValue: "Skip Vision Encoder",
+                              comment: "Row label for the toggle that loads a vision model without its vision encoder"),
+                sublabel: String(localized: "settings.memory.skip_vision_encoder.sub",
+                                 defaultValue: "Image and video input stops working. Frees about \(formatBytes(vm.visionEncoderBytes)).",
+                                 comment: "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees"),
+                isLast: true) {
+                RowSwitch(isOn: vm.bind($vm.skipVisionEncoder, save: {
+                    Task { await vm.save(.skipVisionEncoder, client: client) }
+                }))
+            }
+        }
+        .padding(.top, 14)
+    }
+}
+
 private struct MemorySavingSection: View {
     @Bindable var vm: ModelSettingsScreenVM
     let client: OMLXClient
@@ -1850,18 +1874,6 @@ private struct MemorySavingSection: View {
                         Task { await vm.save(.ssdNgramOffload, client: client) }
                     }))
                     .disabled(vm.ssdNgramOffloadForced)
-                }
-            }
-            if vm.skipVisionEncoderSupported {
-                Row(label: String(localized: "settings.memory.skip_vision_encoder.label",
-                                  defaultValue: "Skip Vision Encoder",
-                                  comment: "Row label for the toggle that loads a vision model without its vision encoder"),
-                    sublabel: String(localized: "settings.memory.skip_vision_encoder.sub",
-                                     defaultValue: "Image and video input stops working. Frees about \(formatBytes(vm.model?.visionEncoderBytes ?? 0)).",
-                                     comment: "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees")) {
-                    RowSwitch(isOn: vm.bind($vm.skipVisionEncoder, save: {
-                        Task { await vm.save(.skipVisionEncoder, client: client) }
-                    }))
                 }
             }
             if vm.moeExpertOffloadSupported {

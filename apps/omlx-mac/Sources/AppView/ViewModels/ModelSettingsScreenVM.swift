@@ -527,7 +527,20 @@ final class ModelSettingsScreenVM {
         }
     }
 
-    var skipVisionEncoderSupported: Bool { model?.skipVisionEncoderSupported == true }
+    var visionEncoderBytes: Int64 {
+        let id = effectiveExternalEngine
+        let bytes = id.isEmpty
+            ? model?.visionEncoderBytes
+            : model?.externalEngines?.first(where: { $0.id == id })?.visionEncoderBytes
+        return bytes ?? 0
+    }
+    var skipVisionEncoderSupported: Bool { visionEncoderBytes > 0 }
+
+    func isUnused(_ page: ModelSettingsPage) -> Bool {
+        let locked = page == .acceleration || page == .experimental
+            || (page == .memory && !skipVisionEncoderSupported)
+        return locked && !effectiveExternalEngine.isEmpty
+    }
 
     var moeExpertOffloadSupported: Bool { model?.moeExpertOffloadSupported == true }
 
@@ -1680,7 +1693,7 @@ final class ModelSettingsScreenVM {
             }
             return profileDisplayName(scope: activeProfileScope, name: name)
         case .acceleration, .memory, .experimental:
-            if !effectiveExternalEngine.isEmpty { return Self.summaryExternalEngine }
+            if isUnused(page) { return Self.summaryExternalEngine }
             return Self.summary(enabledFeatures(on: page), empty: Self.summaryOff)
         case .advanced:
             return Self.summary(enabledFeatures(on: .advanced), empty: Self.summaryOff)
@@ -1720,15 +1733,16 @@ final class ModelSettingsScreenVM {
                                     comment: "Short name of Qwen INT8 activation prefill in the Acceleration row value"))
             }
         case .memory:
-            if ssdNgramOffloadSupported && ssdNgramOffload {
-                items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
-                                    defaultValue: "SSD N-gram Offload",
-                                    comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"))
-            }
             if skipVisionEncoderSupported && skipVisionEncoder {
                 items.append(String(localized: "settings.memory.skip_vision_encoder.label",
                                     defaultValue: "Skip Vision Encoder",
                                     comment: "Row label for the toggle that loads a vision model without its vision encoder"))
+            }
+            guard effectiveExternalEngine.isEmpty else { break }
+            if ssdNgramOffloadSupported && ssdNgramOffload {
+                items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
+                                    defaultValue: "SSD N-gram Offload",
+                                    comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"))
             }
             if moeExpertOffloadSupported && moeExpertOffloadEnabled {
                 let percent = Self.formatPct((moeExpertOffloadResidentFraction ?? loadedMoeResidentFraction) * 100)
