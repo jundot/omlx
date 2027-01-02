@@ -91,6 +91,25 @@ final class BenchDTODecodeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testContextBenchPollEndsLostRun() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BenchStubProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "bench.test", session: session)
+        let vm = ContextBenchScreenVM()
+        defer { vm.stop() }
+        vm.selectedModelId = "model"
+        vm.runBenchmark(client: client)
+        for _ in 0..<200 where vm.running {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(vm.currentBenchId, "lost")
+        XCTAssertFalse(vm.running)
+        XCTAssertNotNil(vm.lastError)
+    }
+
     func testDecodeResultsContextProfile() throws {
         let json = """
         {
@@ -314,6 +333,8 @@ private final class BenchStubProtocol: URLProtocol, @unchecked Sendable {
         let (status, body): (Int, String) = switch request.url?.path {
         case "/admin/api/bench/start":
             (200, #"{"bench_id":"\#(Self.benchId)","status":"started","total_tests":1}"#)
+        case "/admin/api/bench/context/start":
+            (200, #"{"bench_id":"lost","status":"started","target_tokens":131072}"#)
         case "/admin/api/bench/failed/results":
             (200, #"{"bench_id":"failed","status":"error","results":[],"error":"Endpoint rejected the API key"}"#)
         default:
