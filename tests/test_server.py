@@ -932,6 +932,66 @@ class TestExceptionHandlers:
         assert response.json()["error"]["param"] == "input[0].content[1]"
 
     @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "input_audio", "input_audio": {"data": "aGVsbG8=", "format": "wav"}},
+            {"type": "audio", "data": "aGVsbG8=", "format": "wav"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+            {"type": "input_video", "input_video": {"url": "data:video/mp4;base64,AAAA"}},
+            {"type": "video", "url": "data:video/mp4;base64,AAAA"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "image", "image": "data:image/png;base64,iVBORw0KGgo="},
+        ],
+    )
+    def test_responses_media_part_returns_400(self, client, part):
+        """Media parts the Responses conversion drops must be rejected."""
+        response = client.post(
+            "/v1/responses",
+            content=json.dumps(
+                {
+                    "model": "m",
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "describe this"},
+                                part,
+                            ],
+                        }
+                    ],
+                }
+            ),
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == "input[0].content[1]"
+
+    def test_responses_supported_parts_pass_boundary(self, client):
+        """Text and data-URI image parts are not rejected at the boundary."""
+        response = client.post(
+            "/v1/responses",
+            content=json.dumps(
+                {
+                    "model": "m",
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "describe this"},
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ),
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code != 400
+
+    @pytest.mark.parametrize(
         ("exc", "status", "code"),
         [
             (srv.SchedulerQueueFullError(current_depth=32, max_depth=32), 503, None),
