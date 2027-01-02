@@ -74,6 +74,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var deepseekV41EngramSsdOffloadForced: Bool? = nil
     var deepseekV41EngramResidentBytes: Int64? = nil
     var deepseekV41EngramMmapBytes: Int64? = nil
+    var hy4EngramSsdOffloadSupported: Bool? = nil
     var skipVisionEncoderSupported: Bool? = nil
     var visionEncoderBytes: Int64? = nil
     var moeExpertOffloadSupported: Bool? = nil
@@ -144,6 +145,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let qwen4PleSsdOffload: Bool?
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
+    var hy4EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
     var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String? = nil
@@ -251,6 +253,7 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var qwen4PleSsdOffload: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
+    var hy4EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
     var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String?? = nil // .some(nil) sends JSON null (off).

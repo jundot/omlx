@@ -1844,7 +1844,7 @@ private struct MemorySavingSection: View {
                                  defaultValue: "Required because resident loading exceeds the configured model-memory limit.",
                                  comment: "Sublabel when SSD N-gram offload is forced by memory limits")
                         : String(localized: "settings.memory.ssd_ngram_offload.sub",
-                                 defaultValue: "Keeps the large N-gram table (Qwen4 PLE or DeepSeek V4.1 Engram) on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
+                                 defaultValue: "Keeps the large N-gram table on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
                                  comment: "Sublabel for the shared SSD N-gram offload toggle")) {
                     RowSwitch(isOn: vm.bind($vm.ssdNgramOffload, save: {
                         Task { await vm.save(.ssdNgramOffload, client: client) }
