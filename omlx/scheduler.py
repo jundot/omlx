@@ -7163,8 +7163,13 @@ class Scheduler:
             sub = getattr(c, "caches", None)
             if isinstance(sub, (list, tuple)):
                 return sum(_walk(inner) for inner in sub)
-            if type(c).__name__ in ("ArraysCache", "SizedArraysCache", "MambaCache"):
-                state = getattr(c, "state", None)
+            name = type(c).__name__
+            if name in ("ArraysCache", "SizedArraysCache", "MambaCache"):
+                # ArraysCache.state can wrap the recurrent slots with batch
+                # padding and lengths. Only the slots are fixed per sequence.
+                state = getattr(c, "cache", None) if name != "MambaCache" else None
+                if not isinstance(state, (list, tuple)):
+                    state = getattr(c, "state", None)
                 if isinstance(state, (list, tuple)):
                     return sum(int(getattr(a, "nbytes", 0) or 0) for a in state)
             return 0
@@ -18091,6 +18096,7 @@ class Scheduler:
             # Probe both ``num_hidden_layers`` and the legacy ``n_layer`` alias
             # so a GPT-style nested config is also picked up. Falls back to the
             # top-level config only when no sub-config has either field.
+            outer_model_type = _cfg_get(config, "model_type")
             for sub_attr in ("text_config", "language_config", "llm_config"):
                 sub = _cfg_get(config, sub_attr)
                 if sub is not None and (
@@ -18269,6 +18275,7 @@ class Scheduler:
                     cache_list_for_tq,
                     base_dtype_size,
                     latent_kv_cache=Scheduler._model_stores_mla_latent(self),
+                    model_type=outer_model_type,
                 )
             if kv_bytes_per_token is None:
                 kv_bytes_per_token = estimate_mistral_large5_kv_bytes_per_token(

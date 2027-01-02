@@ -2586,12 +2586,12 @@ def _call_backbone_impl(
     _rollback_mod.set_undo_armed(True)
     # The affine verify qmm kernel is a Qwen-specific optimization. Keep the
     # DeepSeek target on its architecture-native quantized linear path.
-    _set_verify_qmm_armed(
-        not exact_verify,
-        row_exact=inputs.shape[0] == 1
+    row_exact = (
+        inputs.shape[0] == 1
         and inputs.shape[1] <= _context_copy.MAX_COPY + 1
-        and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache),
+        and _row_exact_verify(model, inputs.shape[1] if sampled else 0, cache)
     )
+    _set_verify_qmm_armed(row_exact or not exact_verify, row_exact=row_exact)
     _set_dspark_target_verify(model, exact_verify)
     try:
         result = model(inputs, **kwargs)
@@ -3568,6 +3568,10 @@ def _dspark_next_drafts(
             mx.async_eval(state.drafts, tops)
             return
     snap = _snap_snapshotable(draft_procs)
+    confidence = getattr(host, "dspark_confidence", None)
+    sparse_k = _sparse_top_k(sampler) if confidence and draft_procs is None else 0
+    sparse_ids: List[Any] = []
+    before = [previous]
 
     # Hosts whose next slot depends on the previous draft beyond an additive
     # bias (DFly2 re-projects a corrected hidden) supply dspark_step_logits;
@@ -3585,17 +3589,32 @@ def _dspark_next_drafts(
                 + [token.reshape(1).astype(mx.int32) for token in draft_toks]
             )
             logits_2d = _apply_processors(draft_procs, prefix, logits_2d)
-        lp_2d = _logprobs(logits_2d)
-        token = _ensure_uint32(sampler(lp_2d))
+        if sparse_k:
+            token, ids, accept_lp = _sample_draft_sparse(sampler, logits_2d, sparse_k)
+            token = _ensure_uint32(token)
+            sparse_ids.append(ids)
+            draft_accept_lps.append(accept_lp.squeeze(0))
+        else:
+            lp_2d = _logprobs(logits_2d)
+            token = _ensure_uint32(sampler(lp_2d))
+            draft_lps.append(lp_2d.squeeze(0))
+            draft_accept_lps.append(_accept_lp_for(sampler, lp_2d).squeeze(0))
         draft_toks.append(token)
-        draft_lps.append(lp_2d.squeeze(0))
-        draft_accept_lps.append(_accept_lp_for(sampler, lp_2d).squeeze(0))
         previous = token.reshape(1)
+        before.append(previous)
 
     _restore_snapshotable(draft_procs, snap)
 
     state.drafts = mx.concatenate(draft_toks)
-    tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
+    if confidence:
+        tops = confidence(mx.concatenate(before[:-1]))
+    else:
+        tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
+    if sparse_k:
+        draft_accept_lps = SparseDraftQ(
+            mx.stack(sparse_ids), mx.stack(draft_accept_lps), logits_2d.shape[-1]
+        )
+        draft_accept_lps.conf = tops
     state.draft_lps = _BlockRows(draft_lps, tops)
     state.draft_accept_lps = draft_accept_lps
     mx.async_eval(state.drafts, tops)
