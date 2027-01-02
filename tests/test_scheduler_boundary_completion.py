@@ -549,6 +549,28 @@ def test_prefill_tail_reuse_matches_cold_forward(
         scheduler.shutdown()
 
 
+def test_kept_turn_restores_the_reply_end_to_the_state_of_a_cold_forward(
+    mock_tokenizer, tmp_path
+):
+    model, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    try:
+        first = list(range(3, 9))
+        request = _run_through_scheduler(scheduler, first, len(first) - 1, "turn-1")
+        tokens = first + request.output_token_ids + [9, 10]
+        following = Request("turn-2", tokens, SamplingParams(max_tokens=1))
+        following.prompt_token_ids = tokens
+        with mx.stream(scheduler._stream):
+            scheduler._prepare_prefix_cache_for_request(following)
+            assert following.cached_tokens == 7
+            assert following.remaining_tokens == [9, 10]
+            warm = model(mx.array([[9, 10]]), cache=following.prompt_cache)[:, -1]
+            cold = model(mx.array([tokens]), cache=make_prompt_cache(model))[:, -1]
+            mx.eval(warm, cold)
+        assert mx.allclose(warm, cold, atol=1e-4)
+    finally:
+        scheduler.shutdown()
+
+
 def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, split=False):
     """A chunked-prefill scheduler over a tiny model and a real paged SSD cache."""
     mx.random.seed(7)

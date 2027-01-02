@@ -759,6 +759,17 @@ class _KeptTurnCache:
     layers: list[tuple[Any, dict[str, Any] | None]]
     nbytes: int
     expires_at: float
+    # The reply tokens the kept K/V holds past ``tokens``, with each layer's
+    # state and the draft head history at their end. Empty without them.
+    reply: list[int] = field(default_factory=list)
+    reply_states: list[dict[str, Any]] = field(default_factory=list)
+    reply_head: _mtp_priming._MtpPrefixSnapshot | None = None
+
+
+def _holds_arrays_state(state: dict[str, Any]) -> bool:
+    return state.get("class_name") in ("ArraysCache", "SizedArraysCache") and all(
+        isinstance(a, mx.array) for a in state.get("state") or [None]
+    )
 
 
 def _cache_keys(request: Request) -> _CacheKeys:
@@ -1417,6 +1428,7 @@ class _EvalEachLayer(list):
 class _ExtractedRow(list):
     token_start = None
     cache_config = None
+    reply_end_state = None
 
 
 _original_generation_batch_extract_cache = GenerationBatch.extract_cache
@@ -4387,6 +4399,10 @@ class Scheduler:
             return
         row.cache_config = ModelCacheConfig.from_cache_list(row)
         recurrent = (_MLXArraysCache, _vlm_cache.ArraysCache)
+        if len(self.running) == 1 and not self.waiting and not self.prefilling:
+            row.reply_end_state = [
+                layer if type(layer) in recurrent else None for layer in row
+            ]
         row[:] = [None if type(layer) in recurrent else layer for layer in row]
 
     def _on_prompt_progress(self, updates: list[tuple[int, int, int]]) -> None:
@@ -11881,6 +11897,8 @@ class Scheduler:
         tokens: list[int],
         stored_end: list[dict[str, Any]],
         live: list[Any] | None,
+        sequence: list[int],
+        head: _mtp_priming._MtpPrefixSnapshot | None,
     ) -> None:
         self._kept_turn_cache = None
         if (
@@ -11894,6 +11912,7 @@ class Scheduler:
         end = len(tokens)
         layers: list[tuple[Any, dict[str, Any] | None]] = []
         arrays: list[mx.array] = []
+        offsets: set[int] = set()
         for cache, state in zip(live, stored_end):
             leaves = list(_iter_leaf_caches([cache]))
             if all(type(c) in _STEP_GROWN_KV_CACHE_TYPES for c in leaves):
@@ -11901,15 +11920,13 @@ class Scheduler:
                     return
                 layers.append((cache, None))
                 arrays.extend(a for c in leaves for a in (c.keys, c.values))
-            elif state.get("class_name") in (
-                "ArraysCache",
-                "SizedArraysCache",
-            ) and all(isinstance(a, mx.array) for a in state.get("state") or [None]):
+                offsets.update(c.offset for c in leaves)
+            elif _holds_arrays_state(state):
                 layers.append((None, state))
                 arrays.extend(state["state"])
             else:
                 return
-        self._kept_turn_cache = _KeptTurnCache(
+        kept = _KeptTurnCache(
             request_id=request.request_id,
             tokens=list(tokens),
             keys=_cache_keys(request),
@@ -11917,6 +11934,38 @@ class Scheduler:
             nbytes=sum(a.nbytes for a in arrays),
             expires_at=time.monotonic() + _KEPT_TURN_CACHE_S,
         )
+        self._kept_turn_cache = kept
+
+        # A block boundary past the stored end gets its snapshot from the next
+        # turn's prefill, so the reply end is kept only below the next boundary.
+        reply_end = offsets.pop() if len(offsets) == 1 else 0
+        live_state = getattr(live, "reply_end_state", None)
+        if (
+            live_state is None
+            or not len(request.prompt_token_ids) < reply_end <= len(sequence)
+            or reply_end // self.config.paged_cache_block_size
+            != end // self.config.paged_cache_block_size
+            or (head is None and _mtp_priming.primes_head(self.model))
+            or (head is not None and head.boundary_tokens != reply_end)
+        ):
+            return
+        states, _ = self._extract_cache_states(live_state)
+        if len(states) != len(layers):
+            return
+        held = []
+        for (_, state), reply_state in zip(layers, states):
+            if state is None:
+                continue
+            if not _holds_arrays_state(reply_state):
+                return
+            held.extend(reply_state["state"])
+        mx.eval(held)
+        kept.reply = sequence[end:reply_end]
+        kept.reply_states = states
+        kept.reply_head = head
+        kept.nbytes += sum(a.nbytes for a in held)
+        if head is not None:
+            kept.nbytes += head.nbytes
 
     @property
     def holds_kept_turn_cache(self) -> bool:
@@ -11939,27 +11988,43 @@ class Scheduler:
             and self._common_key_prefix_len(end, _cache_keys(request), kept.keys) == end
         )
 
-    def _take_kept_turn_cache(self, cached_tokens: int) -> list[Any] | None:
+    def _take_kept_turn_cache(
+        self, request: Request, cached_tokens: int
+    ) -> tuple[list[Any], int, _mtp_priming._MtpPrefixSnapshot | None] | None:
         kept = self._kept_turn_cache
         self._kept_turn_cache = None
         if kept is None or cached_tokens != len(kept.tokens):
             return None
+        prompt = request.prompt_token_ids
+        end = cached_tokens + len(kept.reply)
+        # The request stores a restore point of its own only if its prefill
+        # runs a token in front of its generation prompt.
+        at_reply_end = (
+            cached_tokens < end < len(prompt) - 1
+            and not 0 < request.generation_prompt_start <= end
+            and list(prompt[cached_tokens:end]) == kept.reply
+            and self._common_key_prefix_len(end, _cache_keys(request), kept.keys) == end
+        )
+        if not at_reply_end:
+            end = cached_tokens
         handler = CacheTypeRegistry.get_handler_by_class_name("ArraysCache")
         restored = []
-        for cache, state in kept.layers:
+        for index, (cache, state) in enumerate(kept.layers):
             if state is None:
                 for leaf in _iter_leaf_caches([cache]):
-                    leaf.trim(leaf.offset - cached_tokens)
+                    leaf.trim(leaf.offset - end)
                 restored.append(cache)
-            else:
-                restored.append(
-                    handler.reconstruct_cache(
-                        {"states": list(state["state"])},
-                        state.get("meta_state"),
-                        token_count=cached_tokens,
-                    )
+                continue
+            if at_reply_end:
+                state = kept.reply_states[index]
+            restored.append(
+                handler.reconstruct_cache(
+                    {"states": list(state["state"])},
+                    state.get("meta_state"),
+                    token_count=end,
                 )
-        return restored
+            )
+        return restored, end, kept.reply_head if at_reply_end else None
 
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
@@ -12333,6 +12398,7 @@ class Scheduler:
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
 
+        head_history = None
         prefix_cache = self._prefix_cache_for(request)
         if prefix_cache is not None and not self._model_has_unreconstructible_cache():
             if request.block_table is not None:
@@ -12425,9 +12491,11 @@ class Scheduler:
                                 self._guard_v41_replay, request.request_id
                             ),
                         }
-                    reconstructed = self._take_kept_turn_cache(block_table.num_tokens)
-                    kept_turn = reconstructed is not None
-                    if not kept_turn:
+                    kept = self._take_kept_turn_cache(request, block_table.num_tokens)
+                    kept_turn = kept is not None
+                    if kept_turn:
+                        reconstructed, kept_end, head_history = kept
+                    else:
                         reconstructed = prefix_cache.reconstruct_cache(
                             block_table,
                             promote_to_hot_cache=not bypass_hot_cache,
@@ -12448,11 +12516,12 @@ class Scheduler:
                         reconstructed = restore_cache(reconstructed)
                     request.prompt_cache = reconstructed
                     request.block_table = block_table
-                    request.cached_tokens = block_table.num_tokens
+                    restored_tokens = kept_end if kept_turn else block_table.num_tokens
+                    request.cached_tokens = restored_tokens
                     request.shared_prefix_blocks = len(block_table.block_ids)
                     # Recalculate remaining_tokens in case block_table was truncated
                     request.remaining_tokens = request.prompt_token_ids[
-                        block_table.num_tokens :
+                        restored_tokens:
                     ]
                     if self._align_minimax_m3_partial_cache_to_prefill_step(request):
                         request.cached_tokens = block_table.num_tokens
@@ -12579,6 +12648,7 @@ class Scheduler:
                 extra_keys=request.vlm_extra_keys_for_cache,
                 extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
                 extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                snapshot=head_history,
             )
         except Exception as exc:
             logger.debug(
@@ -16093,6 +16163,7 @@ class Scheduler:
             self._throttle_notified_requests.discard(rid)
 
         for request_id in finished_ids:
+            reply_head = _mtp_priming.take_reply_end(self.model, request_id)
             _mtp_priming.release_request(self.model, request_id)
             request = self.running.get(request_id)
             live_cache = getattr(request, "_live_cache", None)
@@ -16230,6 +16301,8 @@ class Scheduler:
                                                 token_sequence_to_store,
                                                 boundary_cache,
                                                 live_cache,
+                                                cacheable_sequence,
+                                                reply_head,
                                             )
                                             cache_to_store = (
                                                 self._merge_boundary_with_full_cache(

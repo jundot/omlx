@@ -140,6 +140,10 @@ class _MtpPrefixSnapshot:
     pending_hidden: Any
     head_len: int
 
+    @property
+    def nbytes(self) -> int:
+        return sum(array.nbytes for array in _snapshot_arrays(self))
+
 
 _history_target = threading.local()
 
@@ -423,6 +427,7 @@ def capture_eligible(host: Any, cache: Optional[List[Any]]) -> bool:
 class _OwnedPriming:
     requests: dict = field(default_factory=dict)
     uids: dict = field(default_factory=dict)
+    reply_ends: dict = field(default_factory=dict)
     # Request selected by the last ``activate_request`` (DSpark capture).
     active: Optional[str] = None
 
@@ -558,6 +563,7 @@ def release_request(model, request_id):
     if state is None:
         return
     state.requests.pop(request_id, None)
+    state.reply_ends.pop(request_id, None)
     for uid, (_, plan) in list(state.uids.items()):
         if plan is not None and plan.request_id == request_id:
             del state.uids[uid]
@@ -571,7 +577,30 @@ def clear_owned(model):
     if state is not None:
         state.requests.clear()
         state.uids.clear()
+        state.reply_ends.clear()
         drop_ctx(host)
+
+
+def primes_head(model) -> bool:
+    """Whether the model drafts from a head history that a restore has to bind."""
+    return _eligible_host(model) is not None
+
+
+def keep_reply_end(model, plan, boundary_tokens, mtp_cache, pending_hidden, head_len):
+    """Hold the head history at the end of a reply until its request is released."""
+    _, state = _owned(model)
+    head = None if state is None else _cache_at_offset(mtp_cache, head_len)
+    if head is None:
+        return
+    snapshot = _MtpPrefixSnapshot(boundary_tokens, head, pending_hidden + 0, head_len)
+    mx.async_eval(_snapshot_arrays(snapshot))
+    state.reply_ends[plan.request_id] = snapshot
+
+
+def take_reply_end(model, request_id):
+    """Return the head history kept at the end of the request's reply, or None."""
+    _, state = _owned(model)
+    return None if state is None else state.reply_ends.pop(request_id, None)
 
 
 @contextmanager
@@ -646,6 +675,7 @@ def _prepare_prefix_context(
     extra_keys: Optional[tuple[Any, ...]] = None,
     extra_key_token_start: Optional[int] = None,
     extra_key_ranges: Optional[list[tuple[int, tuple[Any, ...]]]] = None,
+    snapshot: _MtpPrefixSnapshot | None = None,
 ) -> bool:
     """Prepare exact MTP priming for one scheduler-owned prompt timeline.
 
@@ -653,6 +683,8 @@ def _prepare_prefix_context(
     exact-hit trim).  A matching sidecar restores the MTP-head KV at
     ``cached_tokens - 1`` plus the pending trunk hidden at the boundary, so
     the uncached suffix can continue folding without replaying the trunk.
+    The sidecar is ``snapshot`` when the caller holds one for that offset,
+    else the prefix cache's.
     Missing, stale, VLM-range-keyed, or shape-incompatible snapshots fail
     closed to the existing unprimed path.
 
@@ -697,10 +729,10 @@ def _prepare_prefix_context(
         return False
 
     restore = getattr(prefix_cache, "restore_mtp_prefix_snapshot", None)
-    if not callable(restore):
+    if snapshot is None and not callable(restore):
         return False
     try:
-        snapshot = restore(
+        snapshot = snapshot or restore(
             list(tokens),
             cached_tokens,
             extra_keys=extra_keys,

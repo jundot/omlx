@@ -2416,7 +2416,9 @@ class TestSchedulerQueryMethods:
         )
         live = KVCache()
         live.update_and_fetch(mx.zeros((1, 1, 2, 4)), mx.zeros((1, 1, 2, 4)))
-        scheduler._keep_turn_cache({"turn"}, request, [1, 2], [{}], [live])
+        scheduler._keep_turn_cache(
+            {"turn"}, request, [1, 2], [{}], [live], [1, 2], None
+        )
 
         now += 599
         assert scheduler.has_requests() is False
@@ -4830,6 +4832,50 @@ class TestSchedulerRotatingBlockAlignment:
         composite = scheduler_module._ExtractedRow([bank, CacheList(state, bank)])
         scheduler._drop_unstorable_state(composite)
         assert None not in composite
+
+    @pytest.mark.parametrize(
+        "block,alone,suffix,marker,restored",
+        [
+            (8, True, [7, 9, 9], 0, 7),
+            (8, True, [0, 9, 9], 0, 5),
+            (8, True, [7, 9], 0, 5),
+            (8, True, [7, 9, 9], 7, 5),
+            (3, True, [7, 9, 9], 0, 5),
+            (8, False, [7, 9, 9], 0, 5),
+        ],
+    )
+    def test_kept_turn_resumes_at_the_reply_end_the_next_prompt_repeats(
+        self, mock_model, mock_tokenizer, block, alone, suffix, marker, restored
+    ):
+        config = SchedulerConfig(paged_cache_block_size=block)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler._boundary_snapshot_required = True
+        sequence = [1, 2, 3, 4, 5, 6, 7, 8]
+        request = Request("turn", sequence[:6], SamplingParams())
+        request.prompt_token_ids = sequence[:6]
+        scheduler.running = {"turn": request}
+        if not alone:
+            scheduler.running["other"] = request
+        bank, state = KVCache(), ArraysCache(2)
+        bank.update_and_fetch(*[mx.zeros((1, 1, 7, 1))] * 2)
+        state.cache = [mx.ones((1, 1))] * 2
+        row = scheduler_module._ExtractedRow([state, bank])
+        scheduler._drop_unstorable_state(row)
+        assert row == [None, bank]
+        scheduler.running = {"turn": request}
+        stored = {"class_name": "ArraysCache", "state": (mx.zeros((1, 1)),) * 2}
+        scheduler._keep_turn_cache(
+            {"turn"}, request, sequence[:5], [stored, {}], row, sequence, None
+        )
+
+        following = Request("next", [], SamplingParams())
+        following.prompt_token_ids = sequence[:6] + suffix
+        following.generation_prompt_start = marker
+        caches, end, head = scheduler._take_kept_turn_cache(following, 5)
+        assert (end, head) == (restored, None)
+        assert caches[1] is bank and bank.offset == restored
+        assert caches[0].size() == restored
+        assert [a.item() for a in caches[0].cache] == [float(restored == 7)] * 2
 
     @pytest.mark.parametrize(
         "usage_gb,store_running,expected",
