@@ -363,7 +363,7 @@ def format_answer(question: dict, probabilities: dict[str, float]) -> dict:
 
 
 class ClefModel:
-    """Clef or Clef-Flash: a Qwen3.5 backbone plus the joint schema head."""
+    """Clef, Clef-Flash or Clef-2: a Qwen backbone plus the joint schema head."""
 
     def __init__(self, model_path: str, trust_remote_code: bool = False):
         self.model_path = model_path
@@ -375,9 +375,16 @@ class ClefModel:
         return self.backbone.has_vision
 
     def load(self) -> None:
-        self.backbone.load()
         path = Path(self.model_path)
         config = json.loads((path / CLEF_HEAD_CONFIG).read_text())
+        backbone = json.loads((path / "config.json").read_text())
+        hidden_size = backbone.get("text_config", backbone).get("hidden_size")
+        if hidden_size is not None and config["hidden_size"] != hidden_size:
+            raise ValueError(
+                f"Clef head hidden_size {config['hidden_size']} does not match "
+                f"backbone hidden_size {hidden_size}"
+            )
+        self.backbone.load()
         head = JointSchemaHead(**config)
         head.load_weights(list(mx.load(str(path / CLEF_HEAD_WEIGHTS)).items()))
         head.set_dtype(mx.bfloat16)
