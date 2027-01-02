@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from omlx.admin import routes
+from omlx.settings import GlobalSettings
+
 ROOT = Path(__file__).resolve().parents[1]
 DOWNLOAD_BUTTON = re.compile(
     r'<button @click="(?:downloadRecommended|downloadMsModel)\((\w+\.repo_id)\)'
@@ -41,7 +44,7 @@ def test_every_locale_names_the_badge():
         assert data.get("models.browse.downloaded"), locale.name
 
 
-def test_is_model_downloaded_needs_a_finished_local_repo():
+def _run_dashboard(assertions, data=None):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for dashboard behavior tests")
@@ -56,6 +59,20 @@ const state = vm.runInNewContext(source + '\n dashboard;', {
     THEME_STORAGE_KEY: 'theme', ENHANCED_READABILITY_KEY: 'readability',
     window: {t: key => key}, navigator: {language: 'en'}, document: {},
 })();
+"""
+    result = subprocess.run(
+        [node, "-e", script + assertions],
+        cwd=ROOT,
+        input=json.dumps(data),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_is_model_downloaded_needs_a_finished_local_repo():
+    _run_dashboard(r"""
 state.hfModels = [
     {name: 'Qwen3-8B-4bit', repo_id: 'mlx-community/Qwen3-8B-4bit'},
     {name: 'local-only', repo_id: null},
@@ -73,31 +90,50 @@ state.hfTasks.push({repo_id: 'mlx-community/Qwen3-8B-4bit', status: 'completed'}
 assert.equal(state.isModelDownloaded('mlx-community/Qwen3-8B-4bit'), true);
 state.msTasks = [{repo_id: 'mlx-community/Qwen3-8B-4bit', status: 'downloading'}];
 assert.equal(state.isModelDownloaded('mlx-community/Qwen3-8B-4bit'), false);
-"""
-    result = subprocess.run(
-        [node, "-e", script],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
+""")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [True, False])
+async def test_download_badge_waits_for_last_shard(tmp_path, monkeypatch, cached):
+    settings = GlobalSettings(base_path=tmp_path)
+    monkeypatch.setattr(settings, "get_effective_model_dirs", lambda: [tmp_path])
+    monkeypatch.setattr(routes, "_get_global_settings", lambda: settings)
+    monkeypatch.setattr(routes, "_get_engine_pool", lambda: None)
+    folder = tmp_path / (
+        "models--mlx-community--Original/snapshots/abc"
+        if cached
+        else "mlx-community/Original"
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text('{"model_type": "llama"}')
+    (folder / "model-00001-of-00002.safetensors").touch()
+    partial = await routes.list_hf_models(is_admin=True)
+    (folder / "model-00002-of-00002.safetensors").touch()
+    complete = await routes.list_hf_models(is_admin=True)
+
+    _run_dashboard(
+        r"""
+const [partial, complete] = JSON.parse(fs.readFileSync(0, 'utf8'));
+const repo = 'mlx-community/Original';
+state.hfModels = partial.models;
+assert.deepEqual(state.hfModels.map(m => m.repo_id), [repo]);
+assert.equal(state.isModelDownloaded(repo), false);
+assert.equal(state.recState(repo), 'idle');
+assert.equal(state.hfUpdateRepoIds.length, 0);
+state.hfModels = complete.models;
+assert.equal(state.isModelDownloaded(repo), true);
+assert.equal(state.recState(repo), 'downloaded');
+assert.equal(state.hfUpdateRepoIds.includes(repo), complete.models[0].source_type === 'local');
+state.hfModels = [...partial.models, ...complete.models];
+assert.equal(state.isModelDownloaded(repo), true);
+""",
+        [partial, complete],
+    )
 
 
 def test_recommended_rows_and_first_run_banner_follow_downloads():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required for dashboard behavior tests")
-    script = r"""
-const fs = require('node:fs');
-const vm = require('node:vm');
-const assert = require('node:assert/strict');
-
-const source = fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8');
-const state = vm.runInNewContext(source + '\n dashboard;', {
-    localStorage: {getItem: () => null},
-    window: {t: key => key}, navigator: {language: 'en'}, document: {},
-})();
+    _run_dashboard(r"""
 const repo = 'Jundot/Qwen3.8-27B-oQ4e-mtp';
 
 // The MarkItDown entry is virtual and does not count as a chat model.
@@ -123,12 +159,4 @@ assert.equal(state.onboardingState, null);
 state.onboardingStartedEmpty = false;
 state.onboardingReadyDismissed = false;
 assert.equal(state.onboardingState, null);
-"""
-    result = subprocess.run(
-        [node, "-e", script],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+""")
