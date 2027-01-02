@@ -2413,6 +2413,22 @@ class TestEnginePool:
         command = engine._serve_command(9000)
         assert command[command.index("--lora") + 1] == "/a"
 
+    def test_skip_vision_encoder_reaches_splash(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash")
+        pool, entry = _pool(tmp_path)
+        config = Path(entry.model_path) / "config.json"
+        config.write_text(
+            json.dumps({**json.loads(config.read_text()), "vision_config": VISION_CONFIG})
+        )
+        settings = ModelSettings(external_engine="splash", skip_vision_encoder=True)
+
+        engine = pool._external_engine_for(entry, settings, "vlm")
+
+        assert "--language-only" in engine._serve_command(9000)
+        assert not engine.accepts_image_input
+
     def test_lora_adapter_needs_a_splash_that_applies_it(
         self, tmp_path, launchers, global_settings
     ):

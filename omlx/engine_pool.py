@@ -2757,6 +2757,7 @@ class EnginePool:
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
                 exact_cached_states=integrations.splash_exact_cached_states,
+                language_only=getattr(model_settings, "skip_vision_encoder", False),
                 lora_adapter=lora_adapter,
             ),
         )

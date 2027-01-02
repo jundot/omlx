@@ -1462,6 +1462,7 @@ class SplashOptions:
     sparse_kv_memory_bytes: int = 0
     strict_thinking: bool = False
     exact_cached_states: bool = False
+    language_only: bool = False
     lora_adapter: str | None = None
 
 
@@ -1511,7 +1512,9 @@ class SplashEngine(BaseEngine):
         self._status: dict[str, Any] | None = None
         self._status_task: asyncio.Task | None = None
         self._status_refresh: asyncio.Task | None = None
-        self._vision = splash_has_vision(_read_config(self._path) or {})
+        self._vision = not options.language_only and splash_has_vision(
+            _read_config(self._path) or {}
+        )
 
     # -- identity ------------------------------------------------------------------
 
@@ -1633,7 +1636,6 @@ class SplashEngine(BaseEngine):
         if model != self._repo_id:
             command += ["--served-model-name", self._repo_id]
         if not self._vision:
-            # Text-only checkpoint: skip Splash's vision preparation.
             command.append("--language-only")
         # Without a limit Splash fits its context to the memory budget; a
         # limit the budget cannot hold makes it refuse to start.
