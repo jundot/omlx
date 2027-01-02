@@ -1360,10 +1360,50 @@ def test_compact_load_policy(tmp_path, monkeypatch, mode):
     )
     monkeypatch.setattr(mistral5_compact, "_can_prefill", check)
     monkeypatch.setattr(mistral5_loading, "pack_available", pack)
+    # The column-major layout has its own load policy test.
+    monkeypatch.setattr(mistral5_loading, "prepare_columns", lambda plans: False)
     loaded, _ = mistral5_loading.load(tmp_path)
     expected = ["check"] * (1 if mode == "failed" else 4)
     expected += ["read", "pack"] * 2 if mode == "ok" else ["read"] * 2
     assert events == expected
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    assert mx.array_equal(loaded(ids).logits, source(ids).logits).item()
+
+
+@needs_nax
+@pytest.mark.parametrize("mode", ["default", "failed"])
+def test_column_down_load_policy(tmp_path, monkeypatch, mode):
+    cfg = _tiny_config()
+    source = Model(cfg)
+    mx.save_safetensors(
+        str(tmp_path / "0.safetensors"), dict(tree_flatten(source.parameters()))
+    )
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+    events = []
+
+    def check(plans):
+        events.append(("check", len(plans)))
+        if mode == "failed":
+            raise RuntimeError("forced canary failure")
+        return True
+
+    def pack(weights, pending, **options):
+        events.append(("pack", options))
+        return {}
+
+    monkeypatch.setattr(mistral5_loading, "load_processor", lambda *a, **k: None)
+    monkeypatch.setattr(
+        mistral5_loading, "_compact_candidates", lambda cfg: {"bank.": 2}
+    )
+    monkeypatch.setattr(mistral5_loading, "prepare_columns", check)
+    monkeypatch.setattr(mistral5_loading, "pack_available", pack)
+    loaded, _ = mistral5_loading.load(tmp_path)
+    # The check runs once, after the packing check.
+    expected = {
+        "default": [("check", 4), ("pack", {"columns": True})],
+        "failed": [("check", 4), ("pack", {})],
+    }
+    assert events == expected[mode]
     ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
     assert mx.array_equal(loaded(ids).logits, source(ids).logits).item()
 

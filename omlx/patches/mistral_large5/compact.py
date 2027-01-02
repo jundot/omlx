@@ -12,6 +12,16 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import m5_gather_qmm as m5
 from .. import m5_gather_qmm_nax as nax
 from ..moe_routes import sort_routes
+from .column_down import (
+    column_scales,
+    identity_bank,
+    restore_rows,
+    row_scales,
+    sparse_down,
+    supported,
+    to_columns,
+    to_rows,
+)
 from .compact_decode import decode
 from .compact_down import project_down
 from .compact_pack import MIN_SAVING, pack_experts
@@ -54,6 +64,13 @@ def _prefill_plan(rows: int, experts: int) -> nax.Plan | None:
     return plan
 
 
+def down_path(rows: int, checked: frozenset[nax.Plan]) -> str:
+    """The kernel stock dispatch runs for ``rows`` sorted routes over 512 experts."""
+    if _use_qmv(rows, 512):
+        return "rows"
+    return "tiles" if _prefill_plan(rows, 512) in checked else "dense"
+
+
 def prepare_compaction() -> frozenset[nax.Plan]:
     """Check prefill, packing, vector decode, and reconstruction before shard reads."""
     checked = prepare_prefill()
@@ -93,6 +110,99 @@ def prepare_compaction() -> frozenset[nax.Plan]:
     return checked
 
 
+def prepare_columns(checked: frozenset[nax.Plan]) -> bool:
+    """Check the column-major kernels against the row-major ones on a small bank.
+
+    Runs once at eager model load, after ``prepare_compaction``. Any mismatch
+    keeps the row-major layout.
+    """
+    experts, per_expert = 8, 16
+    key = mx.random.key(7)
+    k1, k2, k3, k4, k5 = mx.random.split(key, 5)
+    w1 = mx.random.randint(0, 1 << 30, (experts, 7168, 192), key=k1).astype(mx.uint32)
+    w1 = w1 * 4
+    s1 = mx.random.randint(118, 124, (experts, 7168, 48), key=k2).astype(mx.uint8)
+    w2 = mx.random.randint(0, 1 << 30, (experts, 1536, 896), key=k3).astype(mx.uint32)
+    # Hidden channels 0-2 and 5 of every eight are dead in every expert.
+    w2 = (w2 * 4) & mx.array(0xFF0FF000, dtype=mx.uint32)
+    s2 = mx.random.randint(118, 124, (experts, 1536, 224), key=k4).astype(mx.uint8)
+    x = mx.random.normal((1, 4, 1536), key=k5).astype(mx.bfloat16)
+    indices = mx.array(
+        [[[(3 * t + j) % experts for j in range(10)] for t in range(4)]],
+        dtype=mx.uint32,
+    )
+    rows = per_expert * experts
+    ids = mx.arange(rows, dtype=mx.uint32) // per_expert
+    row_map = mx.arange(rows, dtype=mx.uint32) % 4
+    plan = _prefill_plan(rows, experts)
+
+    # Packed bank: decode, prefill and reconstruction.
+    old = pack_experts(w1, s1, w2, s2)
+    new = pack_experts(w1, s1, w2, s2, columns=True)
+    if old is None or new is None:
+        return False
+    # One token and four take different kernel variants.
+    good = all(
+        mx.array_equal(
+            decode(x[:, :t], indices[:, :t], new[:6], new[-1], True),
+            decode(x[:, :t], indices[:, :t], old[:6], old[-1]),
+        ).item()
+        for t in (1, 4)
+    )
+    if plan in checked:
+        h = project_up(
+            x.reshape(4, 1, 1536), row_map, ids, *old[:2], old[4], old[6], old[-1]
+        )
+        h = clamped_relu2(h, 16.0)
+        good = (
+            good
+            and mx.array_equal(
+                project_down(h, ids, *new[2:6], columns=True),
+                project_down(h, ids, *old[2:6]),
+            ).item()
+        )
+    restored = _restore_weights(*new[:3], new[4], new[6], True)[2]
+    good = good and mx.array_equal(restored, w2).item()
+    del old, new, restored
+
+    # Unpacked bank: the layout round trip, decode and prefill.
+    weight, scales = to_columns(w2), column_scales(s2)
+    good = good and mx.array_equal(to_rows(weight), w2).item()
+    h = mx.abs(mx.random.normal((40, 7168), key=k1)).astype(mx.bfloat16)
+    h = mx.where(mx.arange(7168) % 5 == 0, h, 0).astype(mx.bfloat16)
+    flat = indices.reshape(-1)
+    # Ten slots and thirty take different kernel variants; mlx runs both per row.
+    good = good and all(
+        mx.array_equal(
+            sparse_down(h[:n], weight, scales, flat[:n]),
+            mx.gather_qmm(
+                h[:n, None],
+                w2,
+                s2,
+                None,
+                rhs_indices=flat[:n],
+                transpose=True,
+                group_size=32,
+                bits=4,
+                mode="mxfp4",
+            ).squeeze(-2),
+        ).item()
+        for n in (10, 30)
+    )
+    if plan in checked:
+        # A bank that keeps every column is its own packed form in both layouts.
+        offsets, segments = identity_bank()
+        h = h[row_map][:, None]
+        good = (
+            good
+            and mx.array_equal(
+                project_down(h, ids, weight, scales, offsets, segments, True, True),
+                project_down(h, ids, w2.reshape(-1), s2, offsets, segments),
+            ).item()
+        )
+    return bool(good)
+
+
 def prepare_prefill() -> frozenset[nax.Plan]:
     """Compile and check the four aligned schedules once at eager model load.
 
@@ -127,8 +237,18 @@ def prepare_prefill() -> frozenset[nax.Plan]:
     return frozenset(checked)
 
 
-def pack_available(weights: dict[str, mx.array], pending: dict[str, int]) -> dict:
-    """Release original banks as soon as all four tensors have arrived."""
+def pack_available(
+    weights: dict[str, mx.array],
+    pending: dict[str, int],
+    *,
+    columns: bool = False,
+) -> dict:
+    """Release original banks as soon as all four tensors have arrived.
+
+    A packed bank maps its layer to the ``pack_experts`` result. With ``columns``
+    a bank that keeps every channel maps to its column-major down-projection
+    weight and scales instead.
+    """
     packed = {}
     for prefix in tuple(pending):
         keys = [
@@ -140,8 +260,15 @@ def pack_available(weights: dict[str, mx.array], pending: dict[str, int]) -> dic
         index = pending.pop(prefix)
         if weights[keys[0]].shape != (512, 7168, 192):
             continue
-        result = pack_experts(*(weights[k] for k in keys), min_saving=MIN_SAVING)
+        result = pack_experts(
+            *(weights[k] for k in keys), min_saving=MIN_SAVING, columns=columns
+        )
         if result is None:
+            if columns and supported(weights[keys[2]], weights[keys[3]]):
+                bank = (to_columns(weights[keys[2]]), column_scales(weights[keys[3]]))
+                mx.eval(*bank)
+                weights[keys[2]], weights[keys[3]] = bank
+                packed[index] = bank
             continue
         for key, tensor in zip(keys, result[:4]):
             weights[key] = tensor
@@ -188,7 +315,7 @@ def _expand_kernels():
     return up, down
 
 
-def _restore_weights(w1, s1, w2, offsets, ranks):
+def _restore_weights(w1, s1, w2, offsets, ranks, columns=False):
     up, down = _expand_kernels()
     experts = ranks.shape[0]
 
@@ -206,7 +333,9 @@ def _restore_weights(w1, s1, w2, offsets, ranks):
     return (
         restore(w1, (experts, 7168, 192), [("stride", 192), ("blank", 0)]),
         restore(s1, (experts, 7168, 48), [("stride", 48), ("blank", 127)]),
-        restore(w2, (experts, 1536, 896), []),
+        restore_rows(w2, ranks, offsets)
+        if columns
+        else restore(w2, (experts, 1536, 896), []),
     )
 
 
@@ -223,6 +352,7 @@ class CompactSwitch(nn.Module):
         ranks: mx.array,
         cap: int,
         checked_plans: frozenset[nax.Plan],
+        columns: bool = False,
     ):
         super().__init__()
         self.switch = switch
@@ -231,6 +361,8 @@ class CompactSwitch(nn.Module):
         self.ranks = ranks
         self.cap = cap
         self._checked_plans = checked_plans
+        # The down-projection bank is column-major (see column_down).
+        self._columns = columns
 
     def _expanded(self):
         dense = copy(self.switch)
@@ -242,7 +374,10 @@ class CompactSwitch(nn.Module):
             self.switch.w2.weight,
             self.offsets,
             self.ranks,
+            self._columns,
         )
+        if self._columns:
+            dense.w2.scales = row_scales(self.switch.w2.scales)
         return dense
 
     def _prefill(self, x, indices, scores, weighted_sum):
@@ -260,7 +395,9 @@ class CompactSwitch(nn.Module):
             self.cap,
         )
         h = clamped_relu2(h, self.switch.clamp_scale)
-        y = project_down(h, idx, w2.weight, w2.scales, self.offsets, self.segments)
+        y = project_down(
+            h, idx, w2.weight, w2.scales, self.offsets, self.segments, self._columns
+        )
         if weighted_sum and _can_sum_routes(y, indices):
             return quant_fast.moe_weighted_sum(y, inv, scores)
         y = _scatter_unsort(y, inv, indices.shape).squeeze(-2)
@@ -286,7 +423,11 @@ class CompactSwitch(nn.Module):
                 self.offsets,
                 self.segments,
             )
-            y = decode(x, indices.astype(mx.uint32), bank, self.cap)
+            ids = indices.astype(mx.uint32)
+            if self._columns:
+                y = decode(x, ids, bank, self.cap, columns=True)
+            else:
+                y = decode(x, ids, bank, self.cap)
             if not weighted_sum:
                 return y
             if _sort_experts(indices) and _can_sum_routes(y, indices):
