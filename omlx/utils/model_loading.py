@@ -983,6 +983,12 @@ def maybe_apply_pre_load_patches(
                 model_name,
             )
 
+    if not for_vlm and model_type == "nemotron_h":
+        from ..patches.nemotron_h_decode import apply_nemotron_h_decode_patch
+
+        if apply_nemotron_h_decode_patch():
+            logger.info("Nemotron-H fused decode applied for %s", model_name)
+
     if for_vlm and model_type == "unlimited-ocr":
         from ..patches.mlx_vlm_unlimited_ocr_compat import (
             apply_mlx_vlm_unlimited_ocr_compat_patch,
