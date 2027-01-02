@@ -438,7 +438,7 @@ def _advance_packed(batch, batch_state, total) -> None:
             capture_layer_ids=bg._drafter_capture_ids(batch.model),
         )
     greedy = bool(bg._is_greedy(rows[0]))
-    packet, anchors = bg._packed_packet(
+    packet, anchors, logprobs = bg._packed_packet(
         None if greedy else [bg._resolve_sampler(row) for row in rows],
         logits,
         layout,
@@ -488,6 +488,7 @@ def _advance_packed(batch, batch_state, total) -> None:
             verify_ms=verify_ms,
             defer_commit=True,
             draft_jobs=jobs,
+            greedy_logprobs=logprobs[own] if greedy else None,
             greedy_result=settled if greedy else None,
             stochastic_result=None if greedy else settled,
         )
@@ -578,7 +579,8 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     )
     if raw_logits and all(bg._is_greedy(row) for _, row, _ in rows):
         # Resolve all acceptance counts and token IDs in one host transfer.
-        targets = bg._greedy_targets(bg._logprobs(logits))
+        lp_all = bg._logprobs(logits)
+        targets = bg._greedy_targets(lp_all)
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)
         accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
@@ -684,6 +686,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             verify_ms=verify_ms,
             defer_commit=vector_rollback,
             draft_jobs=draft_jobs,
+            greedy_logprobs=None if greedy_results is None else lp_all[row_index],
             greedy_result=None if greedy_results is None else greedy_results[row_index],
             stochastic_result=(
                 None if stochastic_results is None else stochastic_results[row_index]

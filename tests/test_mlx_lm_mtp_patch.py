@@ -5281,6 +5281,66 @@ def test_a_lone_request_with_draft_trees_decodes_as_without(
     assert [0, 1, 2, 4] in kept and [0, 2, 4] in kept
 
 
+@pytest.mark.parametrize("family", ["muse", "muse_affine8"])
+def test_greedy_tree_commits_only_the_selected_branch(
+    monkeypatch, apply_drafter_target, family
+):
+    monkeypatch.setattr(packed_rows, "_BANK_STEP", 4)
+    prompt, limit = [1, 2, 3, 4], 40
+    # mlx-lm: the default generation stream stays on the device it was imported on.
+    stream = mx.new_thread_local_stream(mx.cpu)
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        plain = _tiny_drafter_target(family)
+        plain._omlx_mtp_decode_enabled = False
+        plain._language_model._omlx_mtp_decode_enabled = False
+        expected = generate(plain, [prompt], [limit], stream=stream)[0][0]
+        model = _tiny_drafter_target(family)
+        model._omlx_mtp_commit_align = 16
+        vlm, language_model = model._vlm_model, model._language_model
+        apply_drafter_target(language_model)
+        engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+        engine._vlm_model, engine._adapter = vlm, model
+        engine.prepare_dflash_target()
+        last = len(language_model.model.layers) - 1
+        _attach_tiny_dflash2(
+            vlm, language_model, hidden=16, layer_ids=[0, last], seed=1
+        )
+        rng, kept = random.Random(0), []
+        cycle = bg._run_verify_cycle
+
+        settle = draft_tree.TreeStep.settle
+
+        def record_path(self, logits, sampler):
+            assert sampler is None
+            settle(self, logits, sampler)
+            kept.append(self.kept_rows()[0])
+
+        monkeypatch.setattr(draft_tree.TreeStep, "settle", record_path)
+
+        def cycle_with_a_tree(batch, state):
+            start = batch._num_tokens[0]
+            right = [*expected[start : start + 3], 0, 0, 0][:3]
+            wrong = [(token + 1) % 64 for token in right]
+            anchor = state.next_main.item()
+            tokens = [anchor, right[0], right[1], wrong[2], right[2], wrong[0]]
+            parents = [0, 0, 1, 2, 2, 0]
+            if rng.random() < 0.6:
+                tokens = [anchor, wrong[0], right[0], wrong[1], right[1]]
+                parents = [0, 0, 0, 2, 2]
+            state.draft_accept_lps = _tree(tokens, parents)
+            state.drafts = mx.array([right[0]], dtype=mx.uint32)
+            return cycle(batch, state)
+
+        monkeypatch.setattr(bg, "_run_verify_cycle", cycle_with_a_tree)
+        output = generate(model, [prompt], [limit], stream=stream)[0][0]
+    finally:
+        mx.set_default_device(previous_device)
+    assert output == expected
+    assert [0, 1, 2, 4] in kept and [0, 2, 4] in kept
+
+
 def test_drafter_target_rollback_reports_a_cache_that_cannot_trim(
     apply_drafter_target,
 ):
@@ -5959,6 +6019,17 @@ def test_greedy_verify_targets_match_the_serial_greedy_sampler():
     assert serial.tolist() == [5, 4095 - 100]
     assert mx.argmax(rows, axis=-1).tolist() != serial.tolist()
     assert targets.tolist() == serial.tolist()
+
+    step = draft_tree.TreeStep(_tree([1, 5], [0, 0]))
+    step.settle(rows[None], None)
+    assert step.kept_rows() == ([0, 1], serial.tolist())
+
+    layout = packed_rows.share_rows(mx.ones((2, 1)), 4)
+    packet, anchors, _ = bg._packed_packet(
+        None, mx.tile(rows, (2, 1))[None], layout, mx.array([[5], [100]]), []
+    )
+    assert packet[:, 0].tolist() == [1, 0]
+    assert anchors.tolist() == [[4095 - 100], [5]]
 
 
 def test_stochastic_acceptance_preserves_target_marginal():
@@ -8935,12 +9006,14 @@ def test_drafted_children_keep_the_targets_law():
     assert mx.any(children == picks[:, None], axis=1).sum().item() > 0.8 * rows
 
 
-def test_only_a_lone_sampled_request_grows_a_tree():
+def test_only_a_lone_greedy_or_sparse_request_grows_a_tree():
     trusted = SimpleNamespace(trusts_drafts=True)
 
     def grows(sampler, *, takes=True, sizer=trusted, processors=None, uids=(0,), **row):
         batch = SimpleNamespace(
-            model=SimpleNamespace(takes_trees=lambda cache: takes),
+            model=SimpleNamespace(
+                takes_trees=lambda cache: takes, ordered_verify=lambda cache: takes
+            ),
             uids=list(uids),
             prompt_cache=[],
             samplers=[sampler],
@@ -8952,7 +9025,7 @@ def test_only_a_lone_sampled_request_grows_a_tree():
 
     sampled = make_sampler(temp=1.0, top_k=20)
     assert grows(sampled)
-    assert not grows(make_sampler(temp=0.0)) and not grows(make_sampler(temp=1.0))
+    assert grows(make_sampler(temp=0.0)) and not grows(make_sampler(temp=1.0))
     assert not grows(sampled, uids=(0, 1)) and not grows(sampled, group_size=2)
     assert not grows(sampled, takes=False)
     assert not grows(sampled, sizer=SimpleNamespace(trusts_drafts=False))
@@ -8999,7 +9072,7 @@ def test_packed_acceptance_is_each_rows_own_verify_of_its_shared_drafts():
         logq = mx.broadcast_to(logq, (4, 16))
         q = [bg.SparseDraftQ(order[r], logq, vocab) for r in range(3)]
         mx.random.seed(100 + seed)
-        packed, anchors = bg._packed_packet(
+        packed, anchors, _ = bg._packed_packet(
             samplers, layout.pack(logits)[None], layout, drafts, q
         )
         mx.random.seed(100 + seed)

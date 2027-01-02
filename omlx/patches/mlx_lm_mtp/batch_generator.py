@@ -2537,6 +2537,30 @@ def _call_backbone_captured(
         else:
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
+    if n_confirmed and not sampled and inputs.shape[0] == 1 and inputs.shape[1] <= 16:
+        host = getattr(model, "_language_model", model)
+        eligible = getattr(host, "ordered_verify", None)
+        if eligible is not None and eligible(cache):
+            import mlx.core as mx
+            from . import packed_rows
+
+            tree = packed_rows.current()
+            if tree is None or hasattr(tree, "on_path"):
+                n = inputs.shape[1]
+                layout = packed_rows.PathRows(16, tree)
+                with packed_rows.window(layout):
+                    logits, hidden, gdn, captured = _call_backbone_impl(
+                        model,
+                        mx.pad(inputs, [(0, 0), (0, 16 - n)]),
+                        cache,
+                        n_confirmed,
+                        capture_layer_ids,
+                        sampled,
+                    )
+                if tree is None:
+                    for layer in cache:
+                        layer.commit_rows([n])
+                return logits[:, :n], hidden[:, :n], gdn, [h[:, :n] for h in captured]
     return _call_backbone_impl(
         model, inputs, cache, n_confirmed, capture_layer_ids, sampled
     )
@@ -4157,11 +4181,23 @@ def _packs_rows(gen_batch) -> bool:
 def _grows_tree(gen_batch, state: _MtpState) -> bool:
     host = getattr(gen_batch.model, "_language_model", gen_batch.model)
     takes_trees = getattr(host, "takes_trees", None)
-    return (
+    eligible = (
         takes_trees is not None
         and getattr(gen_batch, "group_size", len(gen_batch.uids)) == 1
         and state.depth_sizer is not None
         and state.depth_sizer.trusts_drafts
+    )
+    if eligible and _is_greedy(gen_batch):
+        ordered = getattr(host, "ordered_verify", None)
+        return (
+            ordered is not None
+            and ordered(gen_batch.prompt_cache)
+            and _proc_list(gen_batch) is None
+            and _cluster_mtp(gen_batch.model) is None
+            and takes_trees(gen_batch.prompt_cache)
+        )
+    return (
+        eligible
         and bool(_sparse_top_k(_resolve_sampler(gen_batch)))
         and _proc_list(gen_batch) is None
         and _cluster_mtp(gen_batch.model) is None
@@ -5183,10 +5219,12 @@ def _packed_packet(samplers, logits, layout, drafts, draft_accept_lps_list):
     limit = layout.counts[:, None] - 1
     d = drafts.astype(mx.int32)
     if samplers is None:
-        nexts = layout.spread(mx.argmax(logits[0], axis=-1).astype(mx.int32))
+        logprobs = _logprobs(logits[0])
+        nexts = layout.spread(_greedy_targets(logprobs))
         hits = mx.logical_and(nexts[:, :k] == d, mx.arange(k) < limit)
         kept = mx.cumprod(hits.astype(mx.int32), axis=1).sum(axis=1, keepdims=True)
     else:
+        logprobs = None
         ks = [_sparse_top_k(s) for s in samplers]
         ids, vals = fused_topk_logprobs(logits, max(ks), normalize=True)
         ids, logp = _filter_support(
@@ -5195,7 +5233,8 @@ def _packed_packet(samplers, logits, layout, drafts, draft_accept_lps_list):
         settled = _verify_on_support_batch(ids, logp, d, draft_accept_lps_list, limit)
         kept, nexts = settled[:, :1], settled[:, k + 1 :]
     anchors = mx.take_along_axis(nexts, kept, axis=1)
-    return mx.concatenate([kept, layout.counts[:, None], d, nexts], axis=1), anchors
+    packet = mx.concatenate([kept, layout.counts[:, None], d, nexts], axis=1)
+    return packet, anchors, logprobs
 
 
 def _verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
@@ -5566,6 +5605,7 @@ def _run_verify_cycle_chain(
     verify_ms=0.0,
     defer_commit=False,
     greedy_result=None,
+    greedy_logprobs=None,
     stochastic_result=None,
     draft_jobs=None,
 ) -> None:
@@ -5813,6 +5853,9 @@ def _run_verify_cycle_chain(
                 verified = int(host.pop())
         else:
             host = greedy_result
+            if greedy_logprobs is not None:
+                # MLX leaves the local logsumexp unevaluated for settled rows.
+                combined_lp = greedy_logprobs
         m = int(host[0])
         target_ids = host[1 : k + 2]
         draft_ids = host[k + 2 :]
@@ -6215,10 +6258,14 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
 
     t0 = time.perf_counter()
     drafter = _drafter_for(gen_batch.model)
+    # A cache boundary can fall inside a verify or on this single-row step.
+    host = getattr(gen_batch.model, "_language_model", gen_batch.model)
+    ordered = hasattr(host, "ordered_verify") and _is_greedy(gen_batch)
     logits, hidden, _, captured = _call_backbone_captured(
         gen_batch.model,
         boundary_tok[:, None],
         gen_batch.prompt_cache,
+        n_confirmed=int(ordered),
         capture_layer_ids=_drafter_capture_ids(gen_batch.model),
     )
     _clear_rollback(gen_batch.prompt_cache)
