@@ -325,6 +325,10 @@ class StreamOptions(BaseModel):
     """Options for streaming responses."""
 
     include_usage: bool = False
+    continuous_usage_stats: bool = Field(
+        default=False,
+        description="Include cumulative token usage on streamed generation chunks.",
+    )
 
 
 def _check_ngram_window(size: int | None, window: int | None) -> None:
@@ -806,4 +810,4 @@ class ChatCompletionChunk(BaseModel):
     created: int = Field(default_factory=get_unix_timestamp)
     model: str
     choices: List[ChatCompletionChunkChoice]
-    usage: Optional[Usage] = None  # Present on last chunk when include_usage=true
+    usage: Optional[Usage] = None

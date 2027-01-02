@@ -301,6 +301,10 @@ Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stat
 | `POST /v1/audio/transcriptions` | Speech-to-text, including speaker labels when supported |
 | `POST /tokenize`, `POST /detokenize` | vLLM-compatible tokenizer API (also under `/v1`); embedding models take `prompt` only |
 
+For streaming chat and text completions, set `stream_options.continuous_usage_stats` to `true` for cumulative `usage` on generation chunks. Read `usage.completion_tokens` for the count so far, including reasoning tokens, and `usage.generation_duration` for elapsed seconds since the first token. Several deltas can share a count.
+
+When the chat parser buffers text, the first generated tokens trigger an empty delta with usage. Further empty updates require a higher count and at least 500 ms of generation since the last update. Set `stream_options.include_usage` for a separate final usage chunk with `choices: []`. Both options work independently of `return_progress` for prompt progress.
+
 The admin API for settings, models, downloads, quantization, and benchmarks takes the main API key as a Bearer token and also works in headless mode. See [Admin API](docs/admin-api.md).
 
 #### Multimodal embeddings

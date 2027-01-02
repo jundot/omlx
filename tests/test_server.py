@@ -233,7 +233,7 @@ class _PrefillingChatEngine:
             self.closed = True
 
 
-async def _chat_stream_payloads(engine, return_progress):
+async def _chat_stream_payloads(engine, return_progress, stream_options=None):
     from omlx.api.openai_models import ChatCompletionRequest, Message
     from omlx.server import stream_chat_completion
 
@@ -242,6 +242,7 @@ async def _chat_stream_payloads(engine, return_progress):
         messages=[Message(role="user", content="hello")],
         stream=True,
         return_progress=return_progress,
+        stream_options=stream_options,
     )
     payloads = []
     async for chunk in stream_chat_completion(
@@ -307,6 +308,144 @@ async def test_chat_stream_without_return_progress_is_unchanged(monkeypatch):
 
     assert not any("prompt_progress" in p for p in payloads)
     assert "_request_id" not in engine.kwargs
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_continuous_usage_before_buffered_text():
+    async def stream_chat(**kwargs):
+        for count, start, end in [
+            (0, 9.0, 9.0),
+            (1, 10.0, 10.0),
+            (4, 10.25, 10.25),
+            (8, 10.375, 10.5),
+            (8, 11.0, 11.0),
+        ]:
+            yield GenerationOutput(
+                text="",
+                prompt_tokens=12,
+                completion_tokens=count,
+                generated_at=start,
+                generated_until=end,
+                finished=False,
+            )
+        yield GenerationOutput(
+            text="hi",
+            new_text="hi",
+            prompt_tokens=12,
+            completion_tokens=9,
+            generated_at=11.25,
+        )
+
+    engine = SimpleNamespace(tokenizer=None, stream_chat=stream_chat)
+    options = {"include_usage": True}
+    plain = await _chat_stream_payloads(engine, True, options)
+    assert [p["usage"]["completion_tokens"] for p in plain if "usage" in p] == [9]
+
+    options["continuous_usage_stats"] = True
+    payloads = await _chat_stream_payloads(engine, True, options)
+    assert payloads[2]["prompt_progress"]["processed"] == 12
+    assert all("usage" not in p for p in payloads[:3])
+    for p in payloads[3:5]:
+        assert p["id"] == "cc-1"
+        assert p["model"] == "model"
+        assert p["object"] == "chat.completion.chunk"
+        assert p["choices"] == [{"index": 0, "delta": {}}]
+    assert payloads[5]["choices"][0]["delta"] == {"content": "hi"}
+    assert payloads[6]["choices"][0]["finish_reason"] == "stop"
+    usage = [p["usage"] for p in payloads[3:-1]]
+    assert [u["prompt_tokens"] for u in usage] == [12, 12, 12, 12]
+    assert [u["completion_tokens"] for u in usage] == [1, 8, 9, 9]
+    assert [u["total_tokens"] for u in usage] == [13, 20, 21, 21]
+    assert [u["generation_duration"] for u in usage] == [0, 0.5, 1.25, 1.25]
+    assert payloads[-1]["choices"] == []
+    assert payloads[-1]["usage"]["completion_tokens"] == 9
+    assert payloads[-1]["usage"]["completion_tokens_details"] == {"reasoning_tokens": 0}
+
+
+@pytest.mark.asyncio
+async def test_chat_continuous_usage_on_visible_deltas_without_final_usage():
+    async def stream_chat(**kwargs):
+        for count, text in enumerate(["<think>why", "</think>hi", "!"], 1):
+            yield GenerationOutput(
+                text=text,
+                new_text=text,
+                prompt_tokens=12,
+                completion_tokens=count,
+                finished=count == 3,
+            )
+
+    engine = SimpleNamespace(tokenizer=None, stream_chat=stream_chat)
+    chunks = await _chat_stream_payloads(
+        engine, False, {"continuous_usage_stats": True}
+    )
+    assert [p["choices"][0]["delta"] for p in chunks] == [
+        {"role": "assistant"},
+        {"reasoning_content": "why"},
+        {"content": "hi"},
+        {"content": "!"},
+        {},
+    ]
+    assert [p["usage"]["completion_tokens"] for p in chunks[1:]] == [1, 2, 3, 3]
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_chat_continuous_usage_skips_engine_error_diagnostic():
+    async def stream_chat(**kwargs):
+        yield GenerationOutput(
+            text="", new_text="[Error: aborted]", finish_reason="error"
+        )
+        raise RuntimeError("aborted")
+
+    engine = SimpleNamespace(tokenizer=None, stream_chat=stream_chat)
+    chunks = await _chat_stream_payloads(
+        engine, False, {"continuous_usage_stats": True}
+    )
+    assert chunks[1]["choices"][0]["delta"] == {"content": "[Error: aborted]"}
+    assert "error" in chunks[-1]
+    assert all("usage" not in p for p in chunks)
+
+
+@pytest.mark.asyncio
+async def test_completion_stream_continuous_usage_on_empty_and_visible_text():
+    async def stream_generate(**kwargs):
+        yield GenerationOutput(
+            text="",
+            prompt_tokens=5,
+            completion_tokens=1,
+            finished=False,
+            first_token_at=10.0,
+            generated_at=10.25,
+            generated_until=10.5,
+        )
+        yield GenerationOutput(
+            text="ab",
+            new_text="ab",
+            prompt_tokens=5,
+            completion_tokens=2,
+            generated_at=10.75,
+        )
+
+    engine = SimpleNamespace(tokenizer=None, stream_generate=stream_generate)
+    request = srv.CompletionRequest(
+        model="model",
+        prompt="hello",
+        stream=True,
+        stream_options={"continuous_usage_stats": True},
+    )
+    chunks = [
+        json.loads(chunk.removeprefix("data: "))
+        async for chunk in srv.stream_completion(
+            engine, "hello", request, prompt_token_ids=[], response_id="cmpl-1"
+        )
+        if chunk.strip() != "data: [DONE]"
+    ]
+    assert chunks[0]["id"] == "cmpl-1"
+    assert chunks[0]["object"] == "text_completion"
+    assert [p["choices"][0]["text"] for p in chunks] == ["", "ab"]
+    assert [p["usage"]["completion_tokens"] for p in chunks] == [1, 2]
+    assert [p["usage"]["total_tokens"] for p in chunks] == [6, 7]
+    assert [p["usage"]["generation_duration"] for p in chunks] == [0.5, 0.75]
 
 
 @pytest.mark.asyncio

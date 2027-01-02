@@ -3300,6 +3300,28 @@ class _PromptProgress:
     time_ms: int
 
 
+@dataclass
+class _ContinuousUsage:
+    started_at: float | None = None
+
+    def snapshot(self, output: GenerationOutput) -> Usage:
+        # A coalesced output spans the first and last token it contains.
+        start = output.generated_at
+        if start is None:
+            start = time.perf_counter()
+        if self.started_at is None:
+            self.started_at = (
+                output.first_token_at if output.first_token_at is not None else start
+            )
+        end = output.generated_until if output.generated_until is not None else start
+        elapsed = max(0.0, end - self.started_at)
+        return Usage(
+            prompt_tokens=output.prompt_tokens,
+            completion_tokens=output.completion_tokens,
+            generation_duration=round(elapsed, 3),
+        )
+
+
 async def _with_prompt_progress(
     outputs: AsyncIterator[GenerationOutput],
     request_id: str,
@@ -6937,6 +6959,9 @@ async def stream_completion(
         gen_kwargs["thinking_budget"] = thinking_budget
     if inference_request_id is not None:
         gen_kwargs["_request_id"] = inference_request_id
+    continuous = None
+    if request.stream_options and request.stream_options.continuous_usage_stats:
+        continuous = _ContinuousUsage()
     progress_request_id = None
     if request.return_progress:
         # The engine keys the prefill tracker by this id.
@@ -7013,6 +7038,8 @@ async def stream_completion(
                     }
                 ],
             }
+            if continuous and output.completion_tokens:
+                data["usage"] = continuous.snapshot(output).model_dump(exclude_none=True)
             yield f"data: {json.dumps(data)}\n\n"
     except Exception as e:
         error_data = _streaming_error_payload(e, "completion streaming")
@@ -7475,10 +7502,23 @@ async def stream_chat_completion(
         start_in_thinking=start_in_thinking, leading_only=leading_only
     )
 
-    def mark_visible_delta() -> None:
-        nonlocal first_visible_time
-        if first_visible_time is None:
+    continuous = None
+    if request.stream_options and request.stream_options.continuous_usage_stats:
+        continuous = _ContinuousUsage()
+    running_usage = None
+    reported_tokens = 0
+    next_report = 0.0
+
+    def generation_event(chunk: ChatCompletionChunk, *, visible: bool = True) -> str:
+        nonlocal first_visible_time, reported_tokens, next_report
+        if running_usage is not None:
+            chunk.usage = running_usage
+            reported_tokens = running_usage.completion_tokens
+            next_report = (running_usage.generation_duration or 0.0) + 0.5
+        event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+        if visible and first_visible_time is None:
             first_visible_time = time.perf_counter()
+        return event
 
     # Token logprobs ride on the next emitted delta; the finish chunk takes
     # whatever is left.
@@ -7577,6 +7617,10 @@ async def stream_chat_completion(
                     # exact API-observation time. Never substitute end-of-turn.
                     first_token_time = time.perf_counter()
             last_output = output
+            if continuous:
+                running_usage = (
+                    continuous.snapshot(output) if output.completion_tokens else None
+                )
             if request.logprobs and output.logprobs:
                 pending_logprobs.extend(output.logprobs)
             if output.tool_calls:
@@ -7614,11 +7658,7 @@ async def stream_chat_completion(
                     if thinking_delta:
                         accumulated_reasoning += thinking_delta
                         chunk.choices[0].logprobs = take_logprobs()
-                        event = (
-                            f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                        )
-                        mark_visible_delta()
-                        yield event
+                        yield generation_event(chunk)
 
                 # Emit content delta — filter out tool-call markup when
                 # tools are present so clients see clean streamed text.
@@ -7668,12 +7708,7 @@ async def stream_chat_completion(
                                     )
                                 ],
                             )
-                            event = (
-                                f"data: {chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
-                            mark_visible_delta()
-                            yield event
+                            yield generation_event(chunk)
                             continue
 
                         if segment.kind != "envelope":
@@ -7738,12 +7773,23 @@ async def stream_chat_completion(
                                     )
                                 ],
                             )
-                            event = (
-                                f"data: {tc_chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
-                            mark_visible_delta()
-                            yield event
+                            yield generation_event(tc_chunk)
+
+            # A parser can hold back every delta until the end of the answer.
+            if (
+                running_usage is not None
+                and not output.finished
+                and running_usage.completion_tokens > reported_tokens
+                and (running_usage.generation_duration or 0.0) >= next_report
+            ):
+                empty_chunk = ChatCompletionChunk(
+                    id=response_id,
+                    model=request.model,
+                    choices=[
+                        ChatCompletionChunkChoice(delta=ChatCompletionChunkDelta())
+                    ],
+                )
+                yield generation_event(empty_chunk, visible=False)
     except Exception as e:
         error_data = _streaming_error_payload(e, "chat streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
@@ -7777,9 +7823,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                mark_visible_delta()
-                yield event
+                yield generation_event(chunk)
         if thinking_filter:
             remaining_thinking = thinking_filter.finish()
             if remaining_thinking:
@@ -7796,9 +7840,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                mark_visible_delta()
-                yield event
+                yield generation_event(chunk)
         if content_delta:
             if tool_filter:
                 content_delta = tool_filter.feed(content_delta)
@@ -7813,9 +7855,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                mark_visible_delta()
-                yield event
+                yield generation_event(chunk)
 
         if tool_filter:
             remaining = tool_filter.finish()
@@ -7830,9 +7870,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                mark_visible_delta()
-                yield event
+                yield generation_event(chunk)
 
     # Parse tool calls from accumulated text
     tool_calls = None
@@ -7892,9 +7930,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                mark_visible_delta()
-                yield event
+                yield generation_event(chunk)
             if cleaned_text:
                 chunk = ChatCompletionChunk(
                     id=response_id,
@@ -7906,9 +7942,7 @@ async def stream_chat_completion(
                         )
                     ],
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                mark_visible_delta()
-                yield event
+                yield generation_event(chunk)
 
     # Surface an unterminated paired envelope only when final parsing could not
     # recover a structured tool call. The candidate begins at the opening marker,
@@ -7937,9 +7971,7 @@ async def stream_chat_completion(
                     )
                 ],
             )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-            mark_visible_delta()
-            yield event
+            yield generation_event(chunk)
         if recovered_content:
             chunk = ChatCompletionChunk(
                 id=response_id,
@@ -7951,9 +7983,7 @@ async def stream_chat_completion(
                     )
                 ],
             )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-            mark_visible_delta()
-            yield event
+            yield generation_event(chunk)
 
     # A qwen3_coder raw-envelope stream has no engine-side structured parser,
     # so preserve each already-emitted validated occurrence even if malformed
@@ -8023,9 +8053,7 @@ async def stream_chat_completion(
                     )
                 ],
             )
-            event = f"data: {tc_chunk.model_dump_json(exclude_none=True)}\n\n"
-            mark_visible_delta()
-            yield event
+            yield generation_event(tc_chunk)
 
     if tool_failure:
         yield f"data: {json.dumps(tool_failure)}\n\n"
@@ -8049,7 +8077,7 @@ async def stream_chat_completion(
             )
         ],
     )
-    yield f"data: {final_chunk.model_dump_json(exclude_none=True)}\n\n"
+    yield generation_event(final_chunk, visible=False)
 
     # Record metrics and emit usage chunk
     if last_output and last_output.finished:
