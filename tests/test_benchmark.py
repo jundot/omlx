@@ -785,6 +785,12 @@ class _FakeBenchEnginePool:
         self.force_lm_values.append(force_lm)
         return self._engine
 
+    async def hold_requests(self):
+        pass
+
+    def release_held_requests(self):
+        pass
+
     async def _unload_engine(self, model_id):
         pass
 
@@ -2718,8 +2724,7 @@ class TestBenchmarkConcurrencyLift:
 
         pool = HoldingPool(cap=1, engine=_CapEngine(cap=1))
         run = _batch_run([8])
-        run.request.generation_length = 128  # only this length uploads
-        run.request.hold_other_requests = True
+        run.request.generation_length = 128
         during_upload = []
 
         async def upload(*args):

@@ -1809,6 +1809,7 @@
   "bench.confirm.title": "确定开始该基准测试？",
   "bench.confirm.action": "卸载模型并运行",
   "bench.confirm.body.throughput": "吞吐基准会卸载所有已加载的模型，并中断仍在进行的请求。",
+  "bench.confirm.body.throughput_hold": "The throughput benchmark waits for running requests to finish, then unloads every resident model. New requests from other clients wait until it is over.",
   "bench.confirm.body.accuracy": "智能基准会先卸载其他模型，然后独占加载所选模型。",
   "bench.confirm.body.context": "上下文基准会卸载所有已加载的模型、中断进行中的请求，并把测得的值写入该模型的上下文窗口设置。",
   "bench.progress.starting": "正在启动基准测试…",

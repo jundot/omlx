@@ -6651,8 +6651,6 @@ async def test_loading_a_variant_clears_its_profile_failure(small_mock_model_dir
 
 
 class TestBenchmarkHold:
-    """Throughput benchmark with ``hold_other_requests``."""
-
     @pytest.fixture
     def pool(self, small_mock_model_dir):
         pool = _make_pool(ceiling=10 * 1024**3)
@@ -6661,7 +6659,6 @@ class TestBenchmarkHold:
 
     @pytest.fixture
     def generation(self):
-        """Controls the engine's generation: it blocks until ``finish`` is set."""
         return SimpleNamespace(
             started=asyncio.Event(), finish=asyncio.Event(), error=None, engines=[]
         )
@@ -6754,6 +6751,15 @@ class TestBenchmarkHold:
         assert await asyncio.wait_for(request, 10) is generation.engines[-1]
 
     @pytest.mark.asyncio
+    async def test_unknown_model_is_rejected_without_waiting(self, pool):
+        await pool.hold_requests()
+        request = asyncio.create_task(pool.get_engine("no-such-model"))
+
+        async with pool._lock:
+            with pytest.raises(ModelNotFoundError):
+                await asyncio.wait_for(request, 1)
+
+    @pytest.mark.asyncio
     async def test_running_request_is_not_aborted(self, pool, generation):
         engine = await pool.get_engine("model-a", _lease=True)
         run, bench = self._start(pool)
@@ -6800,14 +6806,12 @@ class TestBenchmarkHold:
 
     @pytest.mark.asyncio
     async def test_hold_covers_a_request_already_past_it(self, pool):
-        # Fails when get_engine() yields between the hold check and the lease
-        # or lock: the hold then finds nothing and the model loads afterwards.
         request = asyncio.create_task(pool.get_engine("model-a"))
         hold = asyncio.create_task(pool.hold_requests())
 
-        await asyncio.wait_for(asyncio.gather(request, hold), 10)
+        await asyncio.wait_for(hold, 10)
 
-        assert pool.loaded_model_count == 0
+        assert request.done()
 
     @pytest.mark.asyncio
     async def test_disconnected_client_stops_waiting_without_loading(
@@ -6818,7 +6822,6 @@ class TestBenchmarkHold:
 
         async def request():
             client_disconnect_waiter.set((asyncio.current_task(), gone.wait))
-            # A task the request leaves behind keeps waiting after the response.
             spawned = asyncio.create_task(pool.get_engine("model-b"))
             try:
                 await pool.get_engine("model-a", _lease=True)

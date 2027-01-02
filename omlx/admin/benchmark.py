@@ -128,8 +128,7 @@ class BenchmarkRequest(BaseModel):
     warmup_mode: BenchmarkWarmupMode = BenchmarkWarmupMode.QUICK
     align_prompt_to_ane: bool = False
     force_lm_engine: bool = False
-    # Ignored for external runs, which do not use this server's engines.
-    hold_other_requests: bool = False
+    hold_other_requests: bool = True
     # When set, the benchmark runs against a remote OpenAI-compatible
     # endpoint instead of a local engine and model_id is the remote
     # model name (not validated against the local catalog).
@@ -2165,7 +2164,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     previous_concurrency: int | None = None
     model_limit_lifted = False
     lifted_concurrency: int | None = None
-    # A cancelled or failed hold must not unload a model that is still serving.
     owns_models = not request.hold_other_requests
 
     try:
@@ -2656,7 +2654,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             logger.warning(f"Benchmark: failed to unload {request.model_id}: {e}")
 
         if request.hold_other_requests:
-            # Held requests load their models as soon as the upload yields.
             _restore_speed_priority(engine_pool, previous_speed_priority)
             _restore_prefill_first(engine_pool, previous_decode_fairness)
             await asyncio.shield(
@@ -2808,8 +2805,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     finally:
         _restore_speed_priority(engine_pool, previous_speed_priority)
         _restore_prefill_first(engine_pool, previous_decode_fairness)
-        # A task of its own: a second cancel must not leave the cap raised or
-        # the requests held.
         restored = asyncio.create_task(
             _restore_concurrency_and_release(
                 engine_pool,

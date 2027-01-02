@@ -1809,6 +1809,7 @@
   "bench.confirm.title": "Запустить этот тест?",
   "bench.confirm.action": "Выгрузить модели и запустить",
   "bench.confirm.body.throughput": "Тест пропускной способности выгружает все загруженные модели и прерывает выполняющиеся запросы.",
+  "bench.confirm.body.throughput_hold": "The throughput benchmark waits for running requests to finish, then unloads every resident model. New requests from other clients wait until it is over.",
   "bench.confirm.body.accuracy": "Тест интеллекта сначала выгружает остальные модели, а затем загружает выбранную модель монопольно.",
   "bench.confirm.body.context": "Тест контекста выгружает все загруженные модели, прерывает текущие запросы и записывает измеренное значение в настройку окна контекста модели.",
   "bench.progress.starting": "Запуск бенчмарка...",

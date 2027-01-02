@@ -165,10 +165,6 @@ def _touch_gpu() -> None:
 # with a resident model still lets the GPU reach its idle power state.
 _GPU_KEEP_WARM_IDLE_WINDOW_S = 300.0
 
-_HOLD_UNLOAD_REASON = "held for a benchmark"
-
-# Set per HTTP request: its task, and a wait that returns once the client leaves.
-# Tasks spawned by a request inherit the value but outlive the response.
 client_disconnect_waiter: ContextVar[
     tuple[asyncio.Task | None, Callable[[], Awaitable[None]]] | None
 ] = ContextVar("client_disconnect_waiter", default=None)
@@ -539,7 +535,6 @@ class EnginePool:
         self._failed_load_reclaim_tasks: set[asyncio.Task[None]] = set()
         self._failed_load_reclaim_task: asyncio.Task[None] | None = None
         self._shutting_down = False
-        # Holding task and the event it sets on release, see hold_requests().
         self._request_hold: tuple[asyncio.Task | None, asyncio.Event] | None = None
         # Last logged forced-offload state per (model_id, kind).
         self._offload_warn_state: dict[tuple[str, str], bool] = {}
@@ -3077,33 +3072,25 @@ class EnginePool:
         return bool(await reachable())
 
     async def hold_requests(self) -> None:
-        """Make other tasks wait in get_engine() and unload every model.
+        """Make other tasks wait in get_engine() and let running requests finish.
 
-        Requests already running finish first. Call release_held_requests()
-        afterwards, also when this call fails or is cancelled.
+        Call release_held_requests() afterwards, also when this call fails or
+        is cancelled.
 
         Raises:
             EnginePoolError: If the pool shuts down while waiting
         """
         self._request_hold = (asyncio.current_task(), asyncio.Event())
         while True:
-            # A load that started before the hold owns or queues for the lock.
             async with self._lock:
-                busy = [
-                    model_id
-                    for model_id, entry in self._entries.items()
-                    if entry.engine is not None or entry.is_loading
-                ]
+                busy = any(
+                    entry.is_loading or not self._entry_is_quiescent(entry)
+                    for entry in self._entries.values()
+                )
             if self._shutting_down:
                 raise EnginePoolError("The server is shutting down")
             if not busy:
                 return
-            for model_id in busy:
-                entry = self._entries.get(model_id)
-                if entry and not (entry.is_loading or entry.pending_unload_reason):
-                    await self.request_unload(
-                        model_id, reason=_HOLD_UNLOAD_REASON, abort_active=False
-                    )
             await asyncio.sleep(0.1)
 
     def release_held_requests(self) -> None:
@@ -3112,11 +3099,6 @@ class EnginePool:
             return
         _, released = self._request_hold
         self._request_hold = None
-        # A cancelled hold leaves markers that would reject the held requests.
-        for entry in self._entries.values():
-            if entry.pending_unload_reason == _HOLD_UNLOAD_REASON:
-                entry.pending_unload_reason = None
-                entry.pending_unload_allow_pinned = False
         released.set()
 
     async def _wait_while_held(self, model_id: str) -> None:
@@ -3124,6 +3106,8 @@ class EnginePool:
             owner, released = self._request_hold
             if owner is asyncio.current_task():
                 return
+            if model_id not in self._entries:
+                raise ModelNotFoundError(model_id, list(self._entries.keys()))
             request_task, wait_for_disconnect = client_disconnect_waiter.get() or (
                 None,
                 None,
