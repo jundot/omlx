@@ -11828,12 +11828,20 @@ class Scheduler:
     def _find_relevant_inflight_store(
         self,
         request: Request,
-    ) -> tuple[str, concurrent.futures.Future, int] | None:
+    ) -> tuple[str, concurrent.futures.Future, int, float] | None:
         if not self._inflight_store_futures:
             return None
 
         prompt = request.prompt_token_ids or []
         keys = _cache_keys(request)
+
+        kept = self._kept_turn_cache
+        if kept is not None and self._kept_turn_cache_serves(request):
+            kept_store = self._inflight_store_futures.get(kept.request_id)
+            if kept_store is not None and not kept_store.done():
+                # A kept cache is handed over only to a lookup of its whole
+                # length, and its own store is what makes that length visible.
+                return kept.request_id, kept_store, len(kept.tokens), kept.expires_at
 
         best_rid: str | None = None
         best_future: concurrent.futures.Future | None = None
@@ -11875,7 +11883,12 @@ class Scheduler:
         ):
             return None
 
-        return best_rid, best_future, best_common
+        return (
+            best_rid,
+            best_future,
+            best_common,
+            time.monotonic() + self._CACHE_FRESHNESS_WAIT_TIMEOUT_S,
+        )
 
     def _prefix_cache_for(self, request: Request) -> BlockAwarePrefixCache | None:
         return None if request.bypass_prefix_cache else self.block_aware_cache
@@ -12228,21 +12241,20 @@ class Scheduler:
         if match is None:
             return False
 
-        store_request_id, future, common_prefix = match
+        store_request_id, future, common_prefix, deadline_s = match
         prompt_len = len(request.prompt_token_ids or [])
-        timeout = self._CACHE_FRESHNESS_WAIT_TIMEOUT_S
         self._cache_freshness_waits[request.request_id] = _CacheFreshnessWait(
             store_request_id=store_request_id,
             future=future,
             common_prefix=common_prefix,
             prompt_len=prompt_len,
-            deadline_s=now + timeout,
+            deadline_s=deadline_s,
         )
 
         logger.debug(
             "Deferring admission up to %.1fs for in-flight store_cache %s before "
             "prefix lookup for %s (common_prefix=%d/%d running=%d prefilling=%d)",
-            timeout,
+            deadline_s - now,
             store_request_id,
             request.request_id,
             common_prefix,

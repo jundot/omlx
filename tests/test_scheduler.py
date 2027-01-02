@@ -1126,6 +1126,54 @@ class TestSchedulerAddRequest:
         assert request.request_id in scheduler._cache_freshness_waits
         future.result.assert_not_called()
 
+    def test_kept_turn_outwaits_the_freshness_timeout_for_its_own_store(
+        self, mock_model, mock_tokenizer, monkeypatch
+    ):
+        """The next turn keeps waiting past 4 s while the kept turn's store runs."""
+        from omlx.cache.paged_cache import BlockTable
+
+        now = 1000.0
+        monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: now)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        tokens = list(range(300))
+        live = KVCache()
+        live.update_and_fetch(mx.zeros((1, 1, 300, 4)), mx.zeros((1, 1, 300, 4)))
+        scheduler._keep_turn_cache(
+            {"turn"}, Request("turn", "Hello", SamplingParams()), tokens, [{}], [live]
+        )
+
+        store = MagicMock()
+        store.done.return_value = False
+        scheduler._inflight_store_futures["turn"] = store
+        scheduler._inflight_store_info["turn"] = scheduler_module._InflightStoreInfo(
+            tokens=tokens
+        )
+
+        request = Request(
+            request_id="next",
+            prompt=tokens + [7, 8, 9],
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+        scheduler.add_request(request)
+        assert scheduler._should_defer_for_cache_freshness(request) is True
+
+        now += scheduler._CACHE_FRESHNESS_WAIT_TIMEOUT_S + 1
+        assert scheduler._should_defer_for_cache_freshness(request) is True
+        scheduler.block_aware_cache.fetch_cache.assert_not_called()
+        assert scheduler.holds_kept_turn_cache is True
+
+        store.done.return_value = True
+        assert scheduler._should_defer_for_cache_freshness(request) is False
+        scheduler.block_aware_cache.fetch_cache.return_value = (
+            BlockTable(request_id="next", block_ids=[1], num_tokens=300),
+            [7, 8, 9],
+        )
+        scheduler._prepare_prefix_cache_for_request(request)
+        assert request.cached_tokens == 300
+        assert request.prompt_cache == [live]
+        scheduler.block_aware_cache.reconstruct_cache.assert_not_called()
+
     @pytest.mark.parametrize(
         ("block_size", "prompt_len", "store_len", "expected"),
         [
