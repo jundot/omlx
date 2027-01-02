@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,7 +102,7 @@ def _patch_hardware(monkeypatch) -> None:
     )
 
 
-def test_collect_status_distinguishes_enabled_from_linked(monkeypatch):
+def test_collect_status_distinguishes_enabled_from_linked(tmp_path, monkeypatch):
     _patch_hardware(monkeypatch)
     runner = FakeRunner(
         {
@@ -120,6 +121,7 @@ def test_collect_status_distinguishes_enabled_from_linked(monkeypatch):
     )
 
     status = probe.collect_cluster_status(
+        base_path=tmp_path,
         route_to="198.51.100.197",
         runner=runner,
         now=lambda: datetime(2026, 7, 26, 12, 0, tzinfo=UTC),
@@ -145,7 +147,7 @@ def test_collect_status_distinguishes_enabled_from_linked(monkeypatch):
     assert serialized["transport"]["rdma"]["addresses"]["rdma_en1"] == "169.254.42.1"
 
 
-def test_collect_status_reports_connected_rdma_route(monkeypatch):
+def test_collect_status_reports_connected_rdma_route(tmp_path, monkeypatch):
     _patch_hardware(monkeypatch)
     runner = FakeRunner(
         {
@@ -162,6 +164,7 @@ def test_collect_status_reports_connected_rdma_route(monkeypatch):
     )
 
     status = probe.collect_cluster_status(
+        base_path=tmp_path,
         route_to="169.254.42.2",
         runner=runner,
     )
@@ -174,9 +177,9 @@ def test_collect_status_reports_connected_rdma_route(monkeypatch):
     assert not any("no Thunderbolt peer" in item for item in status.warnings)
 
 
-def test_collect_status_rejects_non_ip_route_target():
+def test_collect_status_rejects_non_ip_route_target(tmp_path):
     with pytest.raises(ValueError, match="IPv4 or IPv6"):
-        probe.collect_cluster_status(route_to="studio.local")
+        probe.collect_cluster_status(base_path=tmp_path, route_to="studio.local")
 
 
 def test_parse_invalid_thunderbolt_payload_returns_no_ports():
@@ -188,12 +191,31 @@ def test_parse_invalid_thunderbolt_payload_returns_no_ports():
     assert probe.parse_thunderbolt_ports(result) == ()
 
 
-def test_collect_status_does_not_advertise_an_ssh_user():
+def test_collect_status_does_not_advertise_an_ssh_user(tmp_path):
     # Dropped until a consumer lands: an unvalidated login-name string on the
     # wire is exactly the shape the validate_ssh_target fix exists to keep out
     # of ssh argv construction.
-    status = probe.collect_cluster_status()
+    status = probe.collect_cluster_status(base_path=tmp_path)
     assert "ssh_user" not in status.to_dict()["node"]
+
+
+def test_collect_status_advertises_the_shim_under_the_base_path(tmp_path, monkeypatch):
+    """#6057: the shim lives under the base path, not under ~/.omlx."""
+
+    home = tmp_path / "home"
+    base_path = tmp_path / "volumes" / "ssd"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bin_dir = base_path / "bin"
+    bin_dir.mkdir(parents=True)
+    shim = bin_dir / "omlx-cluster-python"
+    shim.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+    shim.chmod(0o755)
+
+    status = probe.collect_cluster_status(
+        base_path=base_path, runner=FakeRunner({})
+    )
+
+    assert status.runtime.python_executable == str(shim)
 
 
 def test_mlx_version_uses_core_module_version(monkeypatch):
