@@ -21,7 +21,12 @@ from omlx import oq
 from omlx.oq import quantize_oq_streaming
 from omlx.patches.bailing_hybrid import csa
 from omlx.patches.bailing_moe_v3_vl import vlm
-from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
+from omlx.patches.bailing_moe_v3_vl.model import (
+    Model,
+    ModelArgs,
+    bailing_hybrid,
+    text_model_args,
+)
 from omlx.patches.bailing_moe_v3_vl.vlm import Processor
 from omlx.patches.mlx_lm_mtp import prompt_priming, set_mtp_active
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
@@ -338,6 +343,25 @@ def test_ling33_verify_uses_one_pool_and_each_rows_original_prefix(monkeypatch, 
     assert grouped.offset == serial.offset == end
     assert mx.array_equal(grouped.keys[:, :, :end], serial.keys[:, :, :end])
     assert mx.array_equal(grouped.values[:, :, :end], serial.values[:, :, :end])
+
+
+def test_ling33_verify_sums_experts_like_its_decode_steps(monkeypatch):
+    kernels = bailing_hybrid.decode_kernels
+    monkeypatch.setattr(kernels, "fused_decode_supported", lambda: False)
+    mx.random.seed(121)
+    config = _ling33_config()
+    config["text_config"].update(
+        hidden_size=512, moe_intermediate_size=64, num_experts=16, num_experts_per_tok=8
+    )
+    args = text_model_args(ModelArgs.from_dict(config))
+    block = bailing_hybrid.SparseMoeBlock(args, layer_idx=1)
+    block.set_dtype(mx.bfloat16)
+    nn.quantize(block.switch_mlp, group_size=64, bits=2)
+    block.eval()
+    x = mx.random.normal((1, 192, 512)).astype(mx.bfloat16)
+    serial = mx.concatenate([block(row) for row in mx.split(x, 192, axis=1)], axis=1)
+    verify = [block(rows, verify=True) for rows in mx.split(x, 32, axis=1)]
+    assert mx.array_equal(mx.concatenate(verify, axis=1), serial)
 
 
 def test_ling33_indexer_excludes_low_scoring_group_but_not_partial_tail():

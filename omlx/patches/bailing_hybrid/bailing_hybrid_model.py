@@ -1390,7 +1390,7 @@ class SparseMoeBlock(nn.Module):
         block = self._trellis_experts(topk_idx.shape[-1])
         if block:
             return block(x, topk_idx, topk_weight, residual)
-        out = self.switch_mlp(x, topk_idx, scores=topk_weight, weighted_sum=True)
+        out = self.switch_mlp(x, topk_idx, scores=topk_weight, weighted_sum=not verify)
         if out.ndim > x.ndim:
             out = (out * topk_weight[..., None]).sum(axis=-2).astype(out.dtype)
         if self.shared_experts is not None:
