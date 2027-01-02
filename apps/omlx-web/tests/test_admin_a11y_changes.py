@@ -75,6 +75,11 @@ def keyboard_page():
             )
         elif path.startswith("/admin/api/"):
             route.fulfill(json=[] if path.endswith("/parsers") else {})
+        elif path == "/admin/chat":
+            route.fulfill(
+                body=env.get_template("chat.html").render(api_key=""),
+                content_type="text/html",
+            )
         else:
             route.fulfill(body=rendered, content_type="text/html")
 
@@ -124,6 +129,70 @@ def test_dashboard_tab_keyboard_navigation(keyboard_page):
     page.keyboard.press("ArrowRight")
     expect(page.locator("#tab-cluster")).to_be_focused()
     expect(page.locator("#panel-cluster")).to_be_visible()
+
+
+@pytest.mark.integration
+def test_model_name_with_engine_badge_survives_resize(keyboard_page):
+    page, expect = keyboard_page
+    name = "Example/Language-Vision-Model-120B-Instruct-8bit"
+    page.evaluate(
+        """name => {
+            const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+            app.models[0].display_name = name;
+            app.models[0].external_engines = [
+                {id: 'example', label: 'Example Engine', compatible: true}
+            ];
+            app.setSettingsTab('models');
+        }""",
+        name,
+    )
+    panel = page.locator("#panel-settings")
+    title = panel.get_by_text(name, exact=True)
+    for width in (466, 867):
+        page.set_viewport_size({"width": width, "height": 620})
+        expect(title).to_be_in_viewport(ratio=1)
+        assert title.evaluate("el => el.scrollWidth - el.clientWidth") == 0
+        expect(panel.get_by_text("Example Engine", exact=True)).to_be_visible()
+
+
+@pytest.mark.integration
+def test_usage_row_fits_narrow_dashboard(keyboard_page):
+    page, expect = keyboard_page
+    row = {
+        "model_id": "sample-model",
+        "requests": 3,
+        "prompt_tokens": 20,
+        "completion_tokens": 12,
+        "cached_tokens": 7,
+        "total_tokens": 32,
+        "generation_tps": 8.5,
+    }
+    usage = {"available": True, "totals": row, "models": [row], "heatmap": []}
+    page.route("**/admin/api/usage?*", lambda route: route.fulfill(json=usage))
+    page.locator("#tab-status").click()
+    page.set_viewport_size({"width": 466, "height": 678})
+    expect(page.locator("#panel-status")).to_be_visible()
+    page.evaluate(
+        """() => Alpine.$data(document.querySelector('[x-data="dashboard()"]'))
+            .ensureDashboardGrid()"""
+    )
+    table = page.locator(".usage-model-table")
+    expect(table.get_by_text("sample-model", exact=True)).to_be_visible()
+    expect(table.locator("td")).to_have_text(["3", "20", "12", "7", "32", "8.5"])
+    assert table.evaluate("el => el.offsetWidth - el.parentElement.clientWidth") == 0
+
+
+@pytest.mark.integration
+def test_chat_sidebar_tracks_changes_between_inline_and_overlay(keyboard_page):
+    page, expect = keyboard_page
+    page.goto("http://omlx.test/admin/chat")
+    sidebar = page.locator(".sidebar-width")
+    expect(sidebar).to_be_in_viewport()
+    page.set_viewport_size({"width": 466, "height": 678})
+    expect(page.locator(".sidebar-overlay")).to_be_hidden()
+    expect(sidebar).not_to_be_in_viewport()
+    page.set_viewport_size({"width": 951, "height": 669})
+    expect(sidebar).to_be_in_viewport()
 
 
 @pytest.mark.integration

@@ -10,16 +10,16 @@
 
         <!-- Modal -->
         <div class="flex min-h-full items-center justify-center p-4">
-            <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-4xl flex flex-col max-h-[calc(100vh-2rem)] overflow-hidden"
+            <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-4xl flex flex-col max-h-[calc(100dvh-2rem)] overflow-hidden"
                  @click.stop>
 
                 <!-- Title bar; the body scrolls below it and the actions stay pinned -->
-                <div class="flex-shrink-0 flex items-start justify-between gap-4 max-sm:flex-wrap max-sm:gap-y-2 px-4 sm:px-8 py-4 sm:py-5 bg-neutral-50 border-b border-neutral-200">
+                <div class="flex-shrink-0 flex items-start justify-between gap-4 max-lg:flex-wrap max-lg:gap-y-2 px-4 sm:px-8 py-4 sm:py-5 bg-neutral-50 border-b border-neutral-200">
                     <div class="min-w-0">
                         <h3 class="eyebrow mb-1">{{ t('modal.model_settings.section_label') }}</h3>
                         <h4 id="model-settings-modal-title" tabindex="-1" autofocus class="text-lg font-semibold tracking-tight text-neutral-900 break-words focus:outline-none" x-text="selectedModel?.display_name || selectedModel?.name || selectedModel?.id"></h4>
                     </div>
-                    <div class="flex items-start gap-2 flex-shrink-0 max-sm:flex-shrink max-sm:min-w-0 max-sm:max-w-full max-sm:justify-end max-sm:ml-auto max-sm:pr-9">
+                    <div class="flex items-start gap-2 flex-shrink-0 max-lg:flex-shrink max-lg:min-w-0 max-lg:max-w-full max-lg:justify-end max-lg:ml-auto max-lg:pr-9">
                         <!-- Snapshot actions: reset / optimal (omlx.ai) / custom recipe -->
                         <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
                             <button type="button" @click="openSettingsApply('reset')"
@@ -33,7 +33,7 @@
                                     class="btn btn--sm btn--secondary">{{ t('modal.model_settings.actions.recipe') }}</button>
                         </div>
                         <button @click="closeModelSettings()"
-                                class="icon-btn max-sm:absolute max-sm:right-2 max-sm:top-1.5 max-sm:z-10">
+                                class="icon-btn max-lg:absolute max-lg:right-2 max-lg:top-1.5 max-lg:z-10">
                             <i data-lucide="x"></i>
                         </button>
                     </div>
