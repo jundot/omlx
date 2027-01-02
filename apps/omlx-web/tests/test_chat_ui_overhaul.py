@@ -215,6 +215,19 @@ def test_empty_thinking_content_is_not_rendered_or_replayed():
     assert 'x-show="hasVisibleThinking(currentStream()?.streamingThinking)"' in html
 
 
+def test_collapsed_live_thinking_is_not_rendered():
+    bubble = _section(
+        _template(),
+        "<!-- Live thinking bubble",
+        'x-ref="streamingOutput"',
+    )
+
+    assert (
+        'x-html="currentStream()?.streamingThinkingOpen'
+        " ? renderMarkdown(currentStream()?.streamingThinking || '') : ''\""
+    ) in bubble
+
+
 def test_regenerate_with_model_switches_the_chat_model():
     regenerate = _section(
         _template(),
