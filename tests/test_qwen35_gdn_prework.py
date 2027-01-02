@@ -1788,6 +1788,34 @@ def test_qwen4_verify_plan_selects_8bit_tiles_and_matches_serial(qwen4_verify):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows,tile", [(7, (2, 7)), (8, (4, 4)), (16, (4, 4))])
+def test_qwen4_m4_max_output_matches_serial_after_rejection(
+    monkeypatch, qwen4_verify, rows, tile
+):
+    monkeypatch.setattr(prework_mod, "get_mlx_device_name", lambda: "Apple M4 Max")
+    module = _real_qwen4_decode_module(((8, 64),) * 4, 924, mx.bfloat16, 2048, 32)
+    module.out_proj = _random_projection(4096, 2048, 8, 64)
+    module.eval()
+    plan = prework_mod._build_qwen4_verify_plan(module)
+    assert plan[1]._geometry(rows) == tile
+    assert plan[1]._geometry(12) == (2, 4)
+    inputs, conv, state = _verify_inputs(rows, 177 + rows, mx.bfloat16, 2048, 32)
+    steps = [inputs[:, t : t + 1] for t in range(rows)]
+    expected, _ = _decode_steps(module, steps, conv, state)
+    kept = rows - 3
+    _, partial = _decode_steps(module, steps[:kept], conv, state)
+    result, cache, transaction = _verify_block(module, inputs, conv, state)
+    assert qwen4_verify == [rows]
+    assert _same(mx.concatenate(expected, axis=1), result)
+    transaction.commit([kept])
+    assert _same(partial[0], cache[0]) and _same(partial[1], cache[1])
+
+    monkeypatch.setattr(prework_mod, "get_mlx_device_name", lambda: "Apple M5 Pro")
+    other = prework_mod._build_qwen4_verify_plan(module)
+    assert other[1]._geometry(rows) == prework_mod._qwen4_verify_out_tile_8bit(rows)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("rows", [24, 32, 64])
 def test_qwen4_batched_decode_engages_above_16_rows(monkeypatch, qwen4_verify, rows):
     from mlx_vlm.models.cache import ArraysCache

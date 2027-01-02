@@ -45,6 +45,7 @@ from mlx_vlm.speculative.ops import linear as vlm_linear
 from ..custom_kernels import matrix_rows_qmm
 from ..lora_adapters import lora_base
 from ..oqh.trellis import TrellisLinear
+from ..utils.hardware import get_mlx_device_name
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .mlx_lm_mtp import packed_rows
 from .module_cache import cached_per_module, stacked_weights
@@ -1859,6 +1860,14 @@ def _qwen4_verify_out_tile_8bit(rows):
     return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
+def _qwen4_m4_max_out_tile(rows):
+    if rows == 7:
+        return 2, 7
+    if rows in (8, 16):
+        return 4, 4
+    return _qwen4_verify_out_tile_8bit(rows)
+
+
 @functools.cache
 def _ultra_without_nax() -> bool:
     # mlx: use_qmv_mma returns false on an Ultra without NAX
@@ -1932,6 +1941,16 @@ def _build_qwen4_verify_plan(module):
         out_tile = (
             _qwen4_verify_out_tile_8bit if base_out.bits == 8 else _qwen4_verify_out_tile
         )
+        if (
+            base_out.bits == 8
+            and base_out.group_size == 64
+            and base_out.mode == "affine"
+            and dtype == mx.bfloat16
+            and module.hidden_size == 2048
+            and module.value_dim == 4096
+            and get_mlx_device_name() == "Apple M4 Max"
+        ):
+            out_tile = _qwen4_m4_max_out_tile
         in_rows = rows_qmv(
             weights,
             scales,
