@@ -11,7 +11,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -119,12 +119,15 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 # Lightning-MTP prompt priming has one small attention cache of its own.  The
 # normal prefix cache stores only the backbone cache, so a warm trunk restore
 # used to lose the MTP history and restart speculative decode unprimed.  Keep a
-# deliberately tiny in-memory sidecar of cache boundary snapshots.  Four
-# entries bounds the worst-case Qwen4 100K-context footprint to roughly the
-# same order as one ordinary request cache while covering the recent branches
-# of an interactive conversation.  The entries are keyed by the *same* chain
-# hash as the backbone block and are dropped with that block/hash lifecycle.
-_MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
+# deliberately tiny in-memory sidecar of cache boundary snapshots.  A
+# conversation keeps its newest tail, one boundary inside a reply and its two
+# newest prefill boundaries on the block grid; those four entries bound the
+# worst-case Qwen4 100K-context footprint to roughly the same order as one
+# ordinary request cache, and eight cover two conversations.  The entries
+# are keyed by the *same* chain hash as the backbone block and are dropped
+# with that block/hash lifecycle.
+_MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 8
+_MTP_PREFIX_GRID_SNAPSHOTS = 2
 
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
@@ -5675,23 +5678,53 @@ class BlockAwarePrefixCache(CacheManager):
         requests and a single request-wide ``extra_keys`` tuple remain exact.
         """
         boundary_tokens = int(boundary_tokens)
-        if (
-            boundary_tokens <= 0
-            or boundary_tokens > len(tokens)
-            or extra_key_token_start is not None
-            or extra_key_ranges is not None
+        if not self._mtp_prefix_keyed(
+            tokens, boundary_tokens, extra_key_token_start, extra_key_ranges
         ):
             return None
-        parent_hash: BlockHash | None = None
-        for start in range(0, boundary_tokens, self.block_size):
-            parent_hash = compute_block_hash(
-                parent_hash,
-                tokens[start : min(start + self.block_size, boundary_tokens)],
+        return self._chain_tips(tokens, [boundary_tokens], extra_keys)[boundary_tokens]
+
+    @staticmethod
+    def _mtp_prefix_keyed(
+        tokens: list[int],
+        boundary_tokens: int,
+        extra_key_token_start: int | None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
+    ) -> bool:
+        return (
+            0 < boundary_tokens <= len(tokens)
+            and extra_key_token_start is None
+            and extra_key_ranges is None
+        )
+
+    def _chain_tips(
+        self,
+        tokens: list[int],
+        lengths: Iterable[int],
+        extra_keys: tuple[Any, ...] | None,
+    ) -> dict[int, BlockHash | None]:
+        """Return the backbone chain hash of ``tokens[:n]`` for each ``n``."""
+
+        def block_hash(parent: BlockHash | None, end: int) -> BlockHash:
+            return compute_block_hash(
+                parent,
+                tokens[start:end],
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
                 cache_revision=self.paged_cache.cache_revision,
             )
-        return parent_hash
+
+        tips: dict[int, BlockHash | None] = {}
+        parent_hash: BlockHash | None = None
+        start = 0
+        for length in sorted(set(lengths)):
+            while start + self.block_size <= length:
+                parent_hash = block_hash(parent_hash, start + self.block_size)
+                start += self.block_size
+            tips[length] = (
+                parent_hash if start == length else block_hash(parent_hash, length)
+            )
+        return tips
 
     def store_mtp_prefix_snapshot(
         self,
@@ -5703,6 +5736,7 @@ class BlockAwarePrefixCache(CacheManager):
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
         replaces: int = 0,
+        resumed_from: int = 0,
     ) -> bool:
         """Keep an exact Lightning-MTP history at one backbone cache boundary.
 
@@ -5711,22 +5745,40 @@ class BlockAwarePrefixCache(CacheManager):
         an unsupported or stale sidecar must merely fall back to unprimed MTP,
         never make the target model consume an invented history.
         ``replaces`` names an earlier boundary of ``tokens`` whose snapshot this
-        one supersedes.
+        one supersedes. Of the other earlier boundaries of ``tokens``, the
+        newest on the block grid stay as restore points. ``resumed_from`` is
+        the boundary the request's prefill began at: a tail at or below it is
+        an earlier turn's and gives way to this tail, so a conversation's
+        turns do not evict the snapshots of other conversations. A tail above
+        it is a shared-tail stop of this prompt and stays.
         """
-        tip = self._mtp_prefix_chain_tip(
-            tokens,
-            boundary_tokens,
-            extra_keys=extra_keys,
-            extra_key_token_start=extra_key_token_start,
-            extra_key_ranges=extra_key_ranges,
-        )
-        if tip is None or snapshot is None:
+        boundary_tokens = int(boundary_tokens)
+        if snapshot is None or not self._mtp_prefix_keyed(
+            tokens, boundary_tokens, extra_key_token_start, extra_key_ranges
+        ):
             return False
-        replaced = self._mtp_prefix_chain_tip(tokens, replaces, extra_keys=extra_keys)
         with self._mtp_prefix_snapshot_lock:
             snapshots = self._mtp_prefix_snapshots
-            snapshots.pop(replaced, None)
-            snapshots[tip] = (int(boundary_tokens), snapshot)
+            earlier = {n for n, _ in snapshots.values() if n < boundary_tokens}
+            tips = self._chain_tips(tokens, earlier | {boundary_tokens}, extra_keys)
+            tip = tips[boundary_tokens]
+            snapshots.pop(tips.get(int(replaces)), None)
+            on_grid = 0
+            for length in sorted(earlier, reverse=True):
+                own = tips[length]
+                if own not in snapshots or self.paged_cache.is_shared_tail(own):
+                    continue
+                if length % self.block_size:
+                    superseded = (
+                        boundary_tokens % self.block_size != 0
+                        and length <= resumed_from
+                    )
+                else:
+                    on_grid += 1
+                    superseded = on_grid > _MTP_PREFIX_GRID_SNAPSHOTS
+                if superseded:
+                    del snapshots[own]
+            snapshots[tip] = (boundary_tokens, snapshot)
             snapshots.move_to_end(tip)
             # As in the tail index, sidecars of shared tails have their own cap.
             while len(snapshots) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
