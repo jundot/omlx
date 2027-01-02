@@ -5219,12 +5219,20 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
     assert any(len(counts) == 3 for counts in shared)
 
 
+@pytest.mark.parametrize("budget", [None, 24])
 @pytest.mark.parametrize("family", ["muse", "muse_affine8"])
 def test_a_lone_request_with_draft_trees_decodes_as_without(
-    monkeypatch, apply_drafter_target, family
+    monkeypatch, apply_drafter_target, family, budget
 ):
     monkeypatch.setattr(packed_rows, "_BANK_STEP", 4)
     prompt, limit = [1, 2, 3, 4], 40
+
+    def processors():
+        return [[ThinkingBudgetProcessor([60], budget)] if budget else []]
+
+    def budget_acts(batch):
+        return bg._live_processors(bg._proc_list(batch), 7) is not None
+
     # mlx-lm: the default generation stream stays on the device it was imported on.
     stream = mx.new_thread_local_stream(mx.cpu)
     previous_device = mx.default_device()
@@ -5233,7 +5241,9 @@ def test_a_lone_request_with_draft_trees_decodes_as_without(
         plain = _tiny_drafter_target(family)
         plain._omlx_mtp_decode_enabled = False
         plain._language_model._omlx_mtp_decode_enabled = False
-        expected = generate(plain, [prompt], [limit], stream=stream)[0][0]
+        expected = generate(
+            plain, [prompt], [limit], processors=processors(), stream=stream
+        )[0][0]
         model = _tiny_drafter_target(family)
         model._omlx_mtp_commit_align = 16
         vlm, language_model = model._vlm_model, model._language_model
@@ -5259,6 +5269,8 @@ def test_a_lone_request_with_draft_trees_decodes_as_without(
         monkeypatch.setattr(draft_tree.TreeStep, "settle", picks_of_greedy_decode)
 
         def cycle_with_a_tree(batch, state):
+            if budget_acts(batch):
+                return cycle(batch, state)
             start = batch._num_tokens[0]
             right = [*expected[start : start + 3], 0, 0, 0][:3]
             wrong = [(token + 1) % 64 for token in right]
@@ -5273,11 +5285,14 @@ def test_a_lone_request_with_draft_trees_decodes_as_without(
             return cycle(batch, state)
 
         monkeypatch.setattr(bg, "_run_verify_cycle", cycle_with_a_tree)
-        monkeypatch.setattr(bg, "_is_greedy", lambda batch: False)
-        output = generate(model, [prompt], [limit], stream=stream)[0][0]
+        monkeypatch.setattr(bg, "_is_greedy", budget_acts)
+        output = generate(
+            model, [prompt], [limit], processors=processors(), stream=stream
+        )[0][0]
     finally:
         mx.set_default_device(previous_device)
     assert output == expected
+    assert budget is None or output[budget - 1] == 60
     assert [0, 1, 2, 4] in kept and [0, 2, 4] in kept
 
 
@@ -8948,7 +8963,7 @@ def test_only_a_lone_sampled_request_grows_a_tree():
             logits_processors=[processors],
             **row,
         )
-        return bg._grows_tree(batch, bg._MtpState(depth_sizer=sizer))
+        return bg._grows_tree(batch, bg._MtpState(depth_sizer=sizer), 8)
 
     sampled = make_sampler(temp=1.0, top_k=20)
     assert grows(sampled)
@@ -8957,6 +8972,8 @@ def test_only_a_lone_sampled_request_grows_a_tree():
     assert not grows(sampled, takes=False)
     assert not grows(sampled, sizer=SimpleNamespace(trusts_drafts=False))
     assert not grows(sampled, processors=[lambda tokens, logits: logits])
+    assert grows(sampled, processors=[ThinkingBudgetProcessor([31], 18)])
+    assert not grows(sampled, processors=[ThinkingBudgetProcessor([31], 17)])
 
 
 @pytest.mark.parametrize("cache_cls", ["KVCache", "RotatingKVCache"])
