@@ -10,15 +10,18 @@ when mlx-audio is not installed.
 
 import asyncio
 import gc
+import inspect
 import logging
+import math
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, Dict, Optional, get_args, get_type_hints
 
 import mlx.core as mx
 import numpy as np
 
 from ..engine_core import get_mlx_executor
+from ..exceptions import InvalidRequestError
 from ..patches.mlx_audio_compat import ensure_ming_post_load_skips_campplus_conversion
 from ..patches.mlx_audio_ming3 import (
     apply_ming3_patches,
@@ -153,6 +156,46 @@ def _resolve_ref_audio(model: Any, ref_audio: str) -> Any:
     return load_audio(ref_audio, sample_rate=model.sample_rate)
 
 
+def _supports_voxcpm2_options(parameters: Mapping[str, inspect.Parameter]) -> bool:
+    return {
+        "ref_audio",
+        "prompt_audio",
+        "prompt_text",
+        "cfg_value",
+        "inference_timesteps",
+    }.issubset(parameters)
+
+
+def _apply_speech_options(
+    gen_kwargs: dict,
+    parameters: Mapping[str, inspect.Parameter],
+    cloning_mode: str | None,
+    inference_timesteps: int | None,
+    cfg_scale: float | None,
+) -> None:
+    if cloning_mode is not None and "ref_audio" not in parameters:
+        raise InvalidRequestError(
+            "This model does not support voice cloning", field="cloning_mode"
+        )
+    if cloning_mode == "hifi":
+        if not _supports_voxcpm2_options(parameters):
+            raise InvalidRequestError(
+                "This model does not support Hi-Fi cloning", field="cloning_mode"
+            )
+        gen_kwargs.pop("instruct", None)
+        gen_kwargs["prompt_audio"] = gen_kwargs["ref_audio"]
+        gen_kwargs["prompt_text"] = gen_kwargs["ref_text"].rstrip() + " "
+    if inference_timesteps is not None:
+        if "inference_timesteps" not in parameters:
+            raise InvalidRequestError(
+                "This model does not support diffusion steps",
+                field="inference_timesteps",
+            )
+        gen_kwargs["inference_timesteps"] = inference_timesteps
+    if cfg_scale is not None and "cfg_scale" in parameters:
+        gen_kwargs["cfg_scale"] = cfg_scale
+
+
 class TTSEngine(BaseNonStreamingEngine):
     """
     Engine for speech synthesis (Text-to-Speech).
@@ -285,6 +328,11 @@ class TTSEngine(BaseNonStreamingEngine):
         max_tokens: Optional[int] = None,
         language: Optional[str] = None,
         cfg_scale: float | None = None,
+        cloning_mode: str | None = None,
+        inference_timesteps: int | None = None,
+        retry_badcase: bool = False,
+        retry_badcase_max_times: int = 3,
+        retry_badcase_ratio_threshold: float = 6.0,
         **kwargs,
     ) -> bytes:
         """
@@ -332,8 +380,6 @@ class TTSEngine(BaseNonStreamingEngine):
                 "text": text,
                 "verbose": False,
             }
-            import inspect
-
             gen_params = inspect.signature(model.generate).parameters
             if voice is not None:
                 # Route voice to the correct generate() kwarg.
@@ -370,8 +416,9 @@ class TTSEngine(BaseNonStreamingEngine):
                 gen_kwargs["repetition_penalty"] = repetition_penalty
             if max_tokens is not None:
                 gen_kwargs["max_tokens"] = max_tokens
-            if cfg_scale is not None and "cfg_scale" in gen_params:
-                gen_kwargs["cfg_scale"] = cfg_scale
+            _apply_speech_options(
+                gen_kwargs, gen_params, cloning_mode, inference_timesteps, cfg_scale
+            )
             gen_kwargs.update(kwargs)
             return gen_kwargs
 
@@ -380,23 +427,59 @@ class TTSEngine(BaseNonStreamingEngine):
             # each with .audio (array) and .sample_rate (int).
             gen_kwargs = _build_generate_kwargs()
 
-            results = model.generate(**gen_kwargs)
-
-            # Use model.sample_rate if available (e.g. Qwen3-TTS)
             sample_rate = getattr(model, "sample_rate", _DEFAULT_SAMPLE_RATE)
-            audio_chunks = []
+            if retry_badcase:
+                if not _supports_voxcpm2_options(
+                    inspect.signature(model.generate).parameters
+                ):
+                    raise InvalidRequestError(
+                        "This model does not support abnormal-generation retries",
+                        field="retry_badcase",
+                    )
+                limit = min(
+                    1990,
+                    max(
+                        40,
+                        int(len(model._tokenize(text)) * retry_badcase_ratio_threshold),
+                    ),
+                )
+                gen_kwargs["max_tokens"] = min(
+                    gen_kwargs.get("max_tokens", 2000), limit + 10
+                )
+                limit = min(limit, gen_kwargs["max_tokens"])
+                patch_samples = model.patch_size * model.audio_vae.decode_chunk_size
 
-            for result in results:
-                audio = result.audio
-                if isinstance(audio, mx.array) and audio.dtype == mx.bfloat16:
-                    audio = audio.astype(mx.float32)
-                audio_chunks.append(np.array(audio))
+            for attempt in range(retry_badcase_max_times if retry_badcase else 1):
+                audio_chunks = []
+                for result in model.generate(**gen_kwargs):
+                    audio = result.audio
+                    if isinstance(audio, mx.array) and audio.dtype == mx.bfloat16:
+                        audio = audio.astype(mx.float32)
+                    audio_chunks.append(np.array(audio))
 
-            if not audio_chunks:
-                raise RuntimeError("TTS model produced no audio output")
-
-            audio = np.concatenate(audio_chunks, axis=0)
-            return _audio_to_wav_bytes(audio, int(sample_rate))
+                if not audio_chunks and not retry_badcase:
+                    raise RuntimeError("TTS model produced no audio output")
+                audio = (
+                    np.concatenate(audio_chunks, axis=0)
+                    if audio_chunks
+                    else np.empty(0)
+                )
+                if not retry_badcase or (
+                    audio.size >= sample_rate // 10
+                    and math.ceil(audio.size / patch_samples) < limit
+                    and np.isfinite(audio).all()
+                    and np.max(np.abs(audio)) > 0.0001
+                ):
+                    return _audio_to_wav_bytes(audio, int(sample_rate))
+                logger.warning(
+                    "TTS rejected abnormal output: model=%s, attempt=%d/%d",
+                    self._model_name,
+                    attempt + 1,
+                    retry_badcase_max_times,
+                )
+            raise RuntimeError(
+                "TTS failed to produce plausible audio within the retry limit"
+            )
 
         activity_id = self._begin_activity(
             "synthesizing speech",
@@ -434,6 +517,8 @@ class TTSEngine(BaseNonStreamingEngine):
         streaming_interval: float = 0.4,
         language: Optional[str] = None,
         cfg_scale: float | None = None,
+        cloning_mode: str | None = None,
+        inference_timesteps: int | None = None,
         **kwargs,
     ) -> AsyncIterator[tuple[int, int, int, bytes]]:
         """Stream synthesized PCM chunks from models that natively support it."""
@@ -444,7 +529,6 @@ class TTSEngine(BaseNonStreamingEngine):
                 "Loaded TTS model does not expose native streaming"
             )
 
-        import inspect
         import time
 
         logger.info(
@@ -498,8 +582,9 @@ class TTSEngine(BaseNonStreamingEngine):
                 gen_kwargs["repetition_penalty"] = repetition_penalty
             if max_tokens is not None:
                 gen_kwargs["max_tokens"] = max_tokens
-            if cfg_scale is not None and "cfg_scale" in gen_params:
-                gen_kwargs["cfg_scale"] = cfg_scale
+            _apply_speech_options(
+                gen_kwargs, gen_params, cloning_mode, inference_timesteps, cfg_scale
+            )
             gen_kwargs.update(kwargs)
             return gen_kwargs
 

@@ -314,6 +314,135 @@ class TestTTSCfgScale:
         assert captured == [expected, expected]
 
 
+class TestVoxCPM2Options:
+    @staticmethod
+    def _engine(calls, audio_lengths):
+        class FakeVoxCPM2:
+            sample_rate = 48000
+            patch_size = 4
+            audio_vae = SimpleNamespace(decode_chunk_size=1920)
+
+            def _tokenize(self, text):
+                return text.split()
+
+            def generate(
+                self,
+                *,
+                text,
+                ref_audio=None,
+                ref_text=None,
+                prompt_audio=None,
+                prompt_text=None,
+                cfg_scale=None,
+                cfg_value=2.0,
+                inference_timesteps=10,
+                max_tokens=2000,
+                instruct=None,
+                **kwargs,
+            ):
+                calls.append(
+                    (
+                        ref_audio,
+                        prompt_audio,
+                        prompt_text,
+                        cfg_scale,
+                        inference_timesteps,
+                        max_tokens,
+                        instruct,
+                    )
+                )
+                samples = audio_lengths.pop(0)
+                return [SimpleNamespace(audio=np.ones(samples, dtype=np.float32) * 0.1)]
+
+        engine = TTSEngine("VoxCPM2-8bit")
+        engine._model = FakeVoxCPM2()
+        return engine
+
+    @pytest.mark.asyncio
+    async def test_modes_and_steps_use_same_model(self):
+        calls = []
+        engine = self._engine(calls, [48000, 48000])
+        ref = "/tmp/voice.wav"
+        common = dict(
+            ref_audio=ref, ref_text="Reference.", cfg_scale=1.8, inference_timesteps=15
+        )
+        first = await engine.synthesize(
+            "Hello", cloning_mode="reference", instructions="cheerful", **common
+        )
+        second = await engine.synthesize("Hello", cloning_mode="hifi", **common)
+        assert calls == [
+            (ref, None, None, 1.8, 15, 2000, "cheerful"),
+            (ref, ref, "Reference. ", 1.8, 15, 2000, None),
+        ]
+        for data in (first, second):
+            with wave.open(io.BytesIO(data), "rb") as wav:
+                assert (wav.getframerate(), wav.getnframes()) == (48000, 48000)
+
+    @pytest.mark.asyncio
+    async def test_retry_rejects_runaway_and_preserves_valid_audio(self):
+        calls = []
+        engine = self._engine(calls, [48000 * 10, 48000])
+        data = await engine.synthesize("Hello there", retry_badcase=True)
+        assert [call[5] for call in calls] == [50, 50]
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            assert wav.getnframes() == 48000
+
+    @pytest.mark.asyncio
+    async def test_retry_limit_fails_instead_of_returning_runaway(self):
+        calls = []
+        engine = self._engine(calls, [48000 * 10, 48000 * 10])
+        with pytest.raises(RuntimeError, match="retry limit"):
+            await engine.synthesize(
+                "Hello", retry_badcase=True, retry_badcase_max_times=2
+            )
+        assert len(calls) == 2
+
+    def test_api_forwards_options(self, server_tts_client):
+        client, pool = server_tts_client
+        payload = dict(
+            model="qwen3-tts",
+            input="Hello",
+            ref_text="Reference.",
+            ref_audio=base64.b64encode(DUMMY_WAV).decode(),
+            cloning_mode="hifi",
+            inference_timesteps=15,
+            retry_badcase=True,
+            retry_badcase_max_times=2,
+            retry_badcase_ratio_threshold=5,
+        )
+        for stream in (False, True):
+            response = client.post(
+                "/v1/audio/speech", json={**payload, "stream": stream}
+            )
+            assert response.status_code == 200
+            options = pool.get_engine.return_value.synthesize.call_args.kwargs
+            assert {
+                key: options[key]
+                for key in (
+                    "cloning_mode",
+                    "inference_timesteps",
+                    "retry_badcase",
+                    "retry_badcase_max_times",
+                    "retry_badcase_ratio_threshold",
+                )
+            } == {
+                "cloning_mode": "hifi",
+                "inference_timesteps": 15,
+                "retry_badcase": True,
+                "retry_badcase_max_times": 2,
+                "retry_badcase_ratio_threshold": 5,
+            }
+
+    def test_invalid_hifi_request_rejected(self, server_tts_client):
+        client, pool = server_tts_client
+        response = client.post(
+            "/v1/audio/speech",
+            json={"model": "qwen3-tts", "input": "Hello", "cloning_mode": "hifi"},
+        )
+        assert response.status_code == 400
+        assert not pool.get_engine.called
+
+
 class TestTTSEndpointBasic:
     """Core TTS endpoint behaviour."""
 

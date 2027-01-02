@@ -7,7 +7,7 @@ These models define the request and response schemas for:
 - Audio speech synthesis (text-to-speech)
 """
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -47,6 +47,13 @@ class AudioSpeechRequest(BaseModel):
     repetition_penalty: Optional[float] = Field(default=None, ge=0)
     max_tokens: Optional[int] = Field(default=None, gt=0)
     cfg_scale: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    cloning_mode: Literal["reference", "hifi"] | None = None
+    inference_timesteps: int | None = Field(default=None, ge=4, le=30)
+    retry_badcase: bool = False
+    retry_badcase_max_times: int = Field(default=3, ge=1, le=5)
+    retry_badcase_ratio_threshold: float = Field(
+        default=6.0, gt=0, le=20, allow_inf_nan=False
+    )
     stream: Optional[bool] = False
     streaming_interval: Optional[float] = None
 
