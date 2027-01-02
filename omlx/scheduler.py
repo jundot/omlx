@@ -5609,7 +5609,8 @@ class Scheduler:
             ewma = tracker.bytes_per_token_for(gathered_core)
             recent_reclaim = tracker.recent_reclaim_bytes
             scaled = tracker.scaled_tokens_for(gathered_core, n_tokens) / n_tokens
-            per_token = max(per_token, ewma * scaled)
+            limit = tracker.width_limit_for(gathered_core, n_tokens) / n_tokens
+            per_token = max(per_token, min(ewma * scaled, limit))
             last_n_tokens = tracker.last_n_tokens_for(gathered_core)
             last_delta_bytes = tracker.last_delta_bytes_for(gathered_core)
             # Charge an EWMA outlier only while its own prefill runs. Once
@@ -5620,8 +5621,10 @@ class Scheduler:
                 if request is None or request.status != RequestStatus.WAITING:
                     last_delta_bytes = 0
             if last_n_tokens > 0 and last_delta_bytes > 0:
-                measured = last_delta_bytes / last_n_tokens
-                per_token = max(per_token, measured * scaled)
+                measured = last_delta_bytes / last_n_tokens * scaled
+                if last_n_tokens < n_tokens:
+                    measured = min(measured, limit)
+                per_token = max(per_token, measured)
         base_prediction = per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
         reallocation_prediction = (
             static_per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY

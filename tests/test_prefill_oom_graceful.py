@@ -867,6 +867,22 @@ def test_non_qwen4_prediction_keeps_existing_measured_rate_behavior():
     assert predicted >= 20 * _GB / 1600 * 2048
 
 
+@pytest.mark.parametrize("widest", [(8192, 2973), (4092, 1500)])
+def test_a_narrow_chunk_does_not_set_the_price_of_a_wide_one(widest):
+    ns = _throttle_ctx(current=12 * _GB, hard=30 * _GB)
+    ns._fake_current = 12 * _GB
+    for n_tokens, peak_mb in (widest, (128, 241)):
+        Scheduler._record_chunk_transient(
+            ns,
+            n_tokens,
+            request_id="r",
+            loop_label="test",
+            peak_growth_bytes=peak_mb * 1024**2,
+        )
+
+    assert _call(ns, 8192) == 8192
+
+
 def test_qwen4_route_and_reclaim_accounting_are_model_scoped():
     generic = SimpleNamespace(
         memory_monitor=_monitor(head_dim=192),
