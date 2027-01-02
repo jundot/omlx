@@ -634,55 +634,59 @@ for (uint pass = 1; pass <= 2; pass++) {
               const float lbv = elb[r];
               const bool alive = mmin + lbv < Tw;
               float best = Tw;
-              if (alive && one) {
-                float e;
-                if (SPLIT) {
-                  const uint2 sk2 = ((threadgroup uint2*)symK)[r];
-                  const uint A = gA + sk2.x;
-                  uint cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-                  if (!Q2) cw += (gB + sk2.y) & 0x0F0F0F0Fu;
-                  e = e0s[r] + tab[64 + ((cw >> 8) & 0xFFu)];
-                  e = e + tab[128 + ((cw >> 16) & 0xFFu)];
-                  e = e + tab[192 + (cw >> 24)];
-                } else {
-                  const uint r1 = gA + gB + symK[r];
-                  const uint w = ((r1 & 0x87878787u) * 0x11u) + r1;
-                  const float d1 = fma(-(U2F((w >> 8) & 0xFFu) - CEN), UNIT, x1);
-                  const float d2 = fma(-(U2F((w >> 16) & 0xFFu) - CEN), UNIT, x2);
-                  const float d3 = fma(-(U2F(w >> 24) - CEN), UNIT, x3);
-                  e = e0s[r];
-                  e = fma(d1, d1, e);
-                  e = fma(d2, d2, e);
-                  e = fma(d3, d3, e);
+              if (alive && !SPLIT) {
+                // The bucket and symbol fix the low 32-KS bits through the SYAV map:
+                // three shared bytes for t2, two for t2p5 and t3.
+                const uint tail = gB + symK[r];
+                const uint a0 = gA + tail;
+                const uint w0 = ((a0 & 0x87878787u) * 0x11u) + a0;
+                const float d1 = fma(-(U2F((w0 >> 8) & 0xFFu) - CEN), UNIT, x1);
+                const float e01 = fma(d1, d1, e0s[r]);
+                const float d2 = fma(-(U2F((w0 >> 16) & 0xFFu) - CEN), UNIT, x2);
+                const float d3 = fma(-(U2F(w0 >> 24) - CEN), UNIT, x3);
+                const float e012 = fma(d2, d2, e01);
+                best = min(Tw, mmin + fma(d3, d3, e012));
+                if (!one) {
+                  // jslot selected the first parent. Costs are nondecreasing within the bucket.
+                  const float bound = max(lbv, KS == 8 ? e012 : e01);
+                  for (uint m = m0 + 1; m < m1; m++) {
+                    const uint jm = mem[m];
+                    const float Mj = bM[jm];
+                    if (!(Mj + bound < best)) break;
+                    const uint a = (bG[jm] << KS) * SYK[ph] + tail;
+                    const uint w = ((a & 0x87878787u) * 0x11u) + a;
+                    float e = e012;
+                    if (KS != 8) {
+                      const float y2 = fma(-(U2F((w >> 16) & 0xFFu) - CEN), UNIT, x2);
+                      e = fma(y2, y2, e01);
+                    }
+                    const float y3 = fma(-(U2F(w >> 24) - CEN), UNIT, x3);
+                    best = min(best, Mj + fma(y3, y3, e));
+                  }
                 }
+              } else if (alive && one) {
+                const uint2 sk2 = ((threadgroup uint2*)symK)[r];
+                const uint A = gA + sk2.x;
+                uint cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+                if (!Q2) cw += (gB + sk2.y) & 0x0F0F0F0Fu;
+                float e = e0s[r] + tab[64 + ((cw >> 8) & 0xFFu)];
+                e = e + tab[128 + ((cw >> 16) & 0xFFu)];
+                e = e + tab[192 + (cw >> 24)];
                 best = mmin + e;
               } else if (alive) {
                 const float e0 = e0s[r];
-                const uint c = SPLIT ? (uint)ro[r] : (((idx & HMASK) << 8) | ro[r]);
+                const uint c = (uint)ro[r];
                 for (uint m = m0; m < m1; m++) {
                   const uint jm = mem[m];
                   const float Mj = bM[jm];
                   if (!(Mj + lbv < best)) break;
                   const uint s = (bG[jm] << KS) | c;
-                  float e;
-                  if (SPLIT) {
-                    const uint A = s * SK0[ph];
-                    uint cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-                    if (!Q2) cw += (s * SK1[ph]) & 0x0F0F0F0Fu;
-                    e = e0 + tab[64 + ((cw >> 8) & 0xFFu)];
-                    e = e + tab[128 + ((cw >> 16) & 0xFFu)];
-                    e = e + tab[192 + (cw >> 24)];
-                  } else {
-                    const uint r1 = s * SYK[ph];
-                    const uint w = ((r1 & 0x87878787u) * 0x11u) + r1;
-                    const float d1 = fma(-(float((w >> 8) & 0xFFu) - CEN), UNIT, x1);
-                    const float d2 = fma(-(float((w >> 16) & 0xFFu) - CEN), UNIT, x2);
-                    const float d3 = fma(-(float(w >> 24) - CEN), UNIT, x3);
-                    e = e0;
-                    e = fma(d1, d1, e);
-                    e = fma(d2, d2, e);
-                    e = fma(d3, d3, e);
-                  }
+                  const uint A = s * SK0[ph];
+                  uint cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+                  if (!Q2) cw += (s * SK1[ph]) & 0x0F0F0F0Fu;
+                  float e = e0 + tab[64 + ((cw >> 8) & 0xFFu)];
+                  e = e + tab[128 + ((cw >> 16) & 0xFFu)];
+                  e = e + tab[192 + (cw >> 24)];
                   const float cst = Mj + e;
                   if (cst < best) best = cst;
                 }
