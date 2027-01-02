@@ -2912,6 +2912,8 @@ def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
     fn = qsa_fast.contiguous_causal_gathered_qsa
     native_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
     monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", True)
+    monkeypatch.setattr(qsa_fast.qsa_rows, "takes", lambda *args: False)
+    monkeypatch.setattr(qsa_fast.qsa_nax, "nax_available", lambda: False)
     portable_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
     mx.eval(native_out, portable_out)
     assert mx.max(mx.abs((native_out - portable_out).astype(mx.float32))).item() < 0.02

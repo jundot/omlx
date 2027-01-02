@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
+from omlx.memory_monitor import qwen4_dense_kv_max_tokens
 from omlx.patches import live_rows
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
@@ -1561,8 +1562,20 @@ def _native_sparse_gqa_ready(queries: mx.array, kv_heads: int) -> bool:
         or queries.shape[3] != 256
         or kv_heads != 2
         or queries.dtype not in {mx.float16, mx.bfloat16}
-        or _NATIVE_QSA_MAIN_DISABLED
     ):
+        return False
+    if mx.default_device() == mx.gpu and (
+        (queries.dtype == mx.bfloat16 and _nax_main_ready())
+        or qsa_rows.takes(
+            queries.shape[1],
+            kv_heads,
+            queries.shape[3],
+            qsa_nax.COMPRESS,
+            queries.dtype,
+        )
+    ):
+        return True
+    if _NATIVE_QSA_MAIN_DISABLED:
         return False
     try:
         from omlx.custom_kernels.attention import fast
@@ -1898,6 +1911,64 @@ def _native_sparse_gqa_attention(
     except Exception:
         _NATIVE_QSA_MAIN_DISABLED = True
         return None
+
+
+def _nax_main_ready() -> bool:
+    return not _NAX_QSA_MAIN_DISABLED and qsa_nax.nax_available()
+
+
+def _packed_affine_family(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array, mx.array],
+    values: tuple[mx.array, mx.array, mx.array],
+    bits: int,
+) -> str | None:
+    if (
+        bits not in (4, 8)
+        or queries.ndim != 4
+        or queries.shape[0] != 1
+        or queries.shape[-1] != 256
+        or queries.dtype not in (mx.bfloat16, mx.float16)
+        or keys[0].ndim != 4
+        or keys[0].shape[0] != 1
+        or keys[0].shape[1] != 2
+        or keys[0].shape[3] != 8 * bits
+        or values[0].shape != keys[0].shape
+        or any(
+            part.dtype != queries.dtype
+            for part in (keys[1], keys[2], values[1], values[2])
+        )
+    ):
+        return None
+    if (
+        _nax_main_ready()
+        and queries.dtype == mx.bfloat16
+        and queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
+    ):
+        return "nax"
+    if qsa_rows.takes(
+        queries.shape[1], 2, 256, qsa_nax.COMPRESS, queries.dtype
+    ):
+        return "rows"
+    return None
+
+
+def _dequantize_qsa_kv(
+    keys: tuple[mx.array, mx.array, mx.array],
+    values: tuple[mx.array, mx.array, mx.array],
+    group_size: int,
+    bits: int,
+    dtype: mx.Dtype,
+) -> tuple[mx.array, mx.array]:
+    return tuple(
+        mx.dequantize(
+            *(mx.contiguous(x) for x in parts),
+            group_size=group_size,
+            bits=bits,
+            dtype=dtype,
+        )
+        for parts in (keys, values)
+    )
 
 
 def _nax_sparse_gqa_attention(
@@ -2241,23 +2312,24 @@ def contiguous_causal_gathered_qsa(
             raise ValueError("QSA pooled index-key cache has the wrong shape")
         pooled = None
 
-    if (
+    native_quantized = (
         quantized_kv
         and use_native_sparse
         and min(max_blocks, block_budget) == 512
         and query_tokens >= _NATIVE_MAIN_MIN_ROWS
+    )
+    packed_family = (
+        _packed_affine_family(queries, keys, values, kv_bits)
+        if native_quantized and kv_group_size == 64
+        else None
+    )
+    if packed_family is not None and key_tokens <= qwen4_dense_kv_max_tokens(
+        kv_bits, tensor_units=(packed_family == "nax"), query_tokens=query_tokens
     ):
-        keys = mx.dequantize(
-            *(mx.contiguous(x) for x in keys),
-            group_size=kv_group_size,
-            bits=kv_bits,
-            dtype=queries.dtype,
-        )
-        values = mx.dequantize(
-            *(mx.contiguous(x) for x in values),
-            group_size=kv_group_size,
-            bits=kv_bits,
-            dtype=queries.dtype,
+        packed_family = None
+    if native_quantized and packed_family is None:
+        keys, values = _dequantize_qsa_kv(
+            keys, values, kv_group_size, kv_bits, queries.dtype
         )
         quantized_kv = False
 
@@ -2335,6 +2407,42 @@ def contiguous_causal_gathered_qsa(
                 selected_block_rows = mx.sort(selected_block_rows, axis=-1)
 
             selected_count = mx.minimum(complete_counts, block_budget)
+
+            if packed_family == "nax" and chunk_tokens >= _NATIVE_MAIN_MIN_ROWS:
+                outputs.append(
+                    qsa_nax.sparse_gqa_attention_affine(
+                        queries[:, :, start:stop],
+                        keys,
+                        values,
+                        selected_block_rows,
+                        q_offset=query_start + start,
+                        bits=kv_bits,
+                    )
+                )
+                continue
+            if packed_family == "rows" or (
+                packed_family == "nax"
+                and qsa_rows.takes(
+                    num_query_heads,
+                    num_key_value_heads,
+                    head_dim,
+                    ratio,
+                    queries.dtype,
+                )
+            ):
+                outputs.append(
+                    qsa_rows.attend_blocks_affine(
+                        queries[:, :, start:stop],
+                        keys,
+                        values,
+                        mx.contiguous(selected_block_rows[0].astype(mx.uint32)),
+                        query_start + start,
+                        head_dim**-0.5,
+                        bits=kv_bits,
+                        prompt=chunk_tokens >= _NATIVE_MAIN_MIN_ROWS,
+                    )
+                )
+                continue
 
             nax_output = _nax_sparse_gqa_attention(
                 queries[:, :, start:stop],

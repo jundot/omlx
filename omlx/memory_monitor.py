@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Optional, Protocol
 if TYPE_CHECKING:
     from omlx.cache.paged_cache import PagedCacheManager
 
+from omlx.custom_kernels import nax
 from omlx.exceptions import PrefillMemoryExceededError, describe_ceiling_binding
 from omlx.model_settings import is_qwen4_exp_model_type
 from omlx.patches.deepseek_v4.indexer_dispatch import (
@@ -37,7 +38,11 @@ from omlx.patches.ernie5_5 import (
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
 from omlx.patches.mistral_large5.config import TextConfig as MistralLarge5TextConfig
 from omlx.patches.mistral_large5.kv_affine8 import row_width as mistral_large5_row_width
-from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
+from omlx.utils.hardware import (
+    format_bytes,
+    get_apple_gpu_generation,
+    get_max_working_set_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +78,24 @@ def qwen4_gathered_prefill_route(
         query_tokens >= _QWEN4_GATHERED_MIN_QUERY_TOKENS
         and cache_tokens + query_tokens > indexer_budget
     )
+
+
+_QWEN4_DENSE_KV_MAX_TOKENS = {
+    False: {4: 32_768, 8: 32_768},
+    True: {4: 262_144, 8: 262_144},
+}
+
+
+def qwen4_dense_kv_max_tokens(
+    bits: int, *, tensor_units: bool, query_tokens: int
+) -> int:
+    """Longest cache prefill still reads through a dense copy of affine K/V."""
+    if tensor_units and query_tokens >= 8192:
+        return 524_288
+    if not tensor_units and get_apple_gpu_generation() == 13:
+        # M1 unpacks the same K/V groups for every query in the packed kernel.
+        return 131_072 if query_tokens <= 64 else 262_144
+    return _QWEN4_DENSE_KV_MAX_TOKENS[bool(tensor_units)][bits]
 
 
 _SDPA_FULL_SUPPORTED_HEAD_DIMS = frozenset({64, 72, 80, 96, 128})
@@ -1364,6 +1387,8 @@ class _Qwen4ExpPrefillMemoryProfile:
     dtype_size: float
     score_dtype_size: float
     kv_dtype_size: float
+    packed_kv_bits: int | None = None
+    packed_tensor_units: bool = False
 
     def estimate_resident_kv_bytes(
         self, num_tokens: int, *, chunk_tokens: int = 1
@@ -1434,7 +1459,16 @@ class _Qwen4ExpPrefillMemoryProfile:
                 self.num_attention_heads * query_tokens * self.head_dim * 4
             )
             core = int(output + tile_scores)
-        if self.kv_dtype_size != self.dtype_size:
+        if self.kv_dtype_size != self.dtype_size and not (
+            gathered_core
+            and kv_len > self.indexer_budget
+            and self.packed_kv_bits is not None
+            and kv_len > qwen4_dense_kv_max_tokens(
+                self.packed_kv_bits,
+                tensor_units=self.packed_tensor_units,
+                query_tokens=query_tokens,
+            )
+        ):
             core += int(
                 2
                 * self.num_kv_heads
@@ -1680,7 +1714,9 @@ def _make_qwen4_exp_prefill_memory_profile(
     config: Any,
     *,
     compute_dtype_size: float,
+    wsdpa_dtype_supported: bool = False,
     kv_dtype_size: float | None = None,
+    kv_bits: int | None = None,
 ) -> PrefillMemoryProfile | None:
     num_layers = _cfg_get(config, "num_hidden_layers")
     num_attention_heads = _cfg_get(config, "num_attention_heads")
@@ -1717,6 +1753,21 @@ def _make_qwen4_exp_prefill_memory_profile(
         qsa_layers = int(num_layers) // int(interval)
     if qsa_layers <= 0:
         return None
+    packed_kv_bits = None
+    use_nax = False
+    if (
+        kv_bits in (4, 8)
+        and compute_dtype_size == 2
+        and int(head_dim) == 256
+        and int(num_kv_heads) == 2
+        and int(compress_ratio) == 4
+        and int(indexer_budget) // int(compress_ratio) == 512
+    ):
+        use_nax = wsdpa_dtype_supported and nax.is_nax_available()
+        if (use_nax and int(num_attention_heads) in (16, 24)) or (
+            not use_nax and int(num_attention_heads) == 16
+        ):
+            packed_kv_bits = int(kv_bits)
     return _Qwen4ExpPrefillMemoryProfile(
         qsa_layers=qsa_layers,
         num_attention_heads=int(num_attention_heads),
@@ -1731,6 +1782,8 @@ def _make_qwen4_exp_prefill_memory_profile(
         kv_dtype_size=float(
             compute_dtype_size if kv_dtype_size is None else kv_dtype_size
         ),
+        packed_kv_bits=packed_kv_bits,
+        packed_tensor_units=use_nax,
     )
 
 
@@ -1954,6 +2007,7 @@ def make_prefill_memory_profile(
     compute_dtype_size: float,
     wsdpa_dtype_supported: bool = False,
     kv_dtype_size: float | None = None,
+    kv_bits: int | None = None,
 ) -> PrefillMemoryProfile | None:
     """Build a model-specific prefill strategy when the uniform formulas fail.
 
@@ -1966,7 +2020,9 @@ def make_prefill_memory_profile(
         return _make_qwen4_exp_prefill_memory_profile(
             config,
             compute_dtype_size=compute_dtype_size,
+            wsdpa_dtype_supported=wsdpa_dtype_supported,
             kv_dtype_size=kv_dtype_size,
+            kv_bits=kv_bits,
         )
     if model_type.startswith("glm5_next"):
         return _make_glm5_next_prefill_memory_profile(

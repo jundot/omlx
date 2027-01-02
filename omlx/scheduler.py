@@ -18060,7 +18060,12 @@ class Scheduler:
             # weight that produces the hidden-state stream. ``mx.Dtype`` cannot
             # be compared with ``None`` safely, so keep matching guarded.
             model_dtype = getattr(self.model, "dtype", None)
-            if model_dtype is None:
+            if model_dtype is None and is_qwen4_exp_model_type(
+                _cfg_get(config, "model_type")
+            ):
+                language_model = getattr(self.model, "_language_model", self.model)
+                _, model_dtype = _dense_kv_template([], language_model)
+            elif model_dtype is None:
                 model_body = getattr(self.model, "model", None)
                 embed_tokens = getattr(model_body, "embed_tokens", None)
                 embed_weight = getattr(embed_tokens, "weight", None)
@@ -18157,6 +18162,7 @@ class Scheduler:
 
             kv_bytes_per_token = None
             qsa_kv_dtype_size = None
+            qsa_kv_bits = None
             if estimate_qwen4_exp_kv_bytes_per_token is not None:
                 qsa_kv_dtype_size = base_dtype_size
                 if (
@@ -18169,11 +18175,17 @@ class Scheduler:
                     and isinstance(head_dim, int)
                     and head_dim > 0
                 ):
-                    qsa_bits = int(round(float(self._turboquant_kv_bits)))
+                    qsa_kv_bits = int(round(float(self._turboquant_kv_bits)))
                     quant_dtype_size = (
-                        (head_dim * qsa_bits + 31) // 32 * 4
+                        (head_dim * qsa_kv_bits + 31) // 32 * 4
                         + 2 * max(1, head_dim // 64) * base_dtype_size
                     ) / head_dim
+                    # Without an activation dtype the adapter may still dispatch BF16 NAX.
+                    if nax.is_nax_available() and not (
+                        _dtype_matches(model_dtype, mx.bfloat16)
+                        or _dtype_matches(model_dtype, mx.float16)
+                    ):
+                        qsa_kv_bits = None
                     qsa_count = sum(1 for c in cache_list_for_tq if _is_qsa_kv_cache(c))
                     if self._turboquant_skip_last and qsa_count > 1:
                         qsa_kv_dtype_size = (
@@ -18208,6 +18220,7 @@ class Scheduler:
                     compute_dtype_size=base_dtype_size,
                     wsdpa_dtype_supported=_dtype_matches(model_dtype, mx.bfloat16),
                     kv_dtype_size=qsa_kv_dtype_size,
+                    kv_bits=qsa_kv_bits,
                 )
                 if make_prefill_memory_profile is not None
                 else None
