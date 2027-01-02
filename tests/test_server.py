@@ -914,6 +914,24 @@ class TestExceptionHandlers:
         assert response.json()["type"] == "error"
 
     @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "input_file", "file_id": "file-1"},
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": "aGVsbG8="}},
+            {"type": "input_image", "file_id": "file-1"},
+            {"type": "input_image"},
+        ],
+    )
+    def test_responses_file_part_returns_400(self, client, part):
+        text = {"type": "input_text", "text": "summarise this"}
+        response = client.post(
+            "/v1/responses",
+            json={"model": "m", "input": [{"role": "user", "content": [text, part]}]},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == "input[0].content[1]"
+
+    @pytest.mark.parametrize(
         ("exc", "status", "code"),
         [
             (srv.SchedulerQueueFullError(current_depth=32, max_depth=32), 503, None),
