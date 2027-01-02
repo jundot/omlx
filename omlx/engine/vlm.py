@@ -58,10 +58,12 @@ from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ane_prefill_gdn_fraction,
     ced_prefill_on,
     is_qwen4_exp_model_type,
     oq_a8_model_supported,
     specprefill_draft,
+    validate_ane_prefill,
 )
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint, reads_a8
@@ -2634,10 +2636,11 @@ class VLMBatchedEngine(BaseEngine):
         ane_count = 0
         requested_ane_sequence_length = 2048
         oqh = is_oqh_checkpoint(self._model_name)
+        ane_backend = ane_prefill_backend(self.model_type)
         ane_on = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
         if ane_on and oqh:
             logger.warning("ANE prefill does not read oQh weights; it stays off")
-        elif ane_on and ane_prefill_backend(self.model_type) == "qwen":
+        elif ane_on and ane_backend == "qwen":
             ane_fraction = ane_prefill_fraction(
                 self._model_settings.qwen35_ane_prefill_fraction, self.model_type
             )
@@ -2675,10 +2678,13 @@ class VLMBatchedEngine(BaseEngine):
                             "qwen35_ane_prefill_gdn",
                             True,
                         ),
-                        gdn_fraction=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_gdn_fraction",
-                            0.50,
+                        gdn_fraction=ane_prefill_gdn_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_gdn_fraction",
+                                None,
+                            ),
+                            self.model_type,
                         ),
                         gdn_max_layers=getattr(
                             self._model_settings,
@@ -2778,6 +2784,91 @@ class VLMBatchedEngine(BaseEngine):
                 )
             except Exception:
                 logger.warning("Qwen ANE prefill not enabled", exc_info=True)
+        elif ane_on and ane_backend == "glimmer":
+            validate_ane_prefill(self._model_settings.to_dict(), self.model_type)
+            ane_fraction = ane_prefill_fraction(
+                self._model_settings.qwen35_ane_prefill_fraction,
+                self.model_type,
+            )
+            ane_gdn_fraction = ane_prefill_gdn_fraction(
+                self._model_settings.qwen35_ane_prefill_gdn_fraction,
+                self.model_type,
+            )
+            try:
+                from ..patches.muse_glimmer_ane_prefill import (
+                    enable_muse_glimmer_ane_prefill,
+                )
+
+                requested_ane_sequence_length = int(
+                    getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_sequence_length",
+                        2048,
+                    )
+                )
+
+                def _enable_glimmer_ane_prefill():
+                    max_layers = getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_max_layers",
+                        64,
+                    )
+                    raw_gdn_max_layers = getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_gdn_max_layers",
+                        64,
+                    )
+                    # ModelSettings defaults qwen35_ane_prefill_gdn_max_layers
+                    # to 48 (Qwen3.5's 48 GDN layers), which would clip Muse
+                    # Glimmer's 52 dense layers.
+                    gdn_max_layers = (
+                        max_layers
+                        if raw_gdn_max_layers == 48
+                        else raw_gdn_max_layers
+                    )
+                    raw_tail_pad = int(
+                        getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_tail_padding_min_tokens",
+                            0,
+                        )
+                        or 0
+                    )
+                    return enable_muse_glimmer_ane_prefill(
+                        self._vlm_model,
+                        sequence_length=requested_ane_sequence_length,
+                        tail_padding_min_tokens=(
+                            raw_tail_pad if raw_tail_pad > 0 else None
+                        ),
+                        fraction=ane_fraction,
+                        max_layers=max_layers,
+                        gdn=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn",
+                            True,
+                        ),
+                        gdn_fraction=ane_gdn_fraction,
+                        gdn_max_layers=gdn_max_layers,
+                        dual_ane=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_dual_ane",
+                            True,
+                        ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                    )
+
+                ane_count = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    _enable_glimmer_ane_prefill,
+                )
+            except Exception:
+                logger.warning("Muse Glimmer ANE prefill not enabled", exc_info=True)
 
         # Dense Qwen3.5-family 4-bit projections -> tile-repacked layout for
         # the M5 tensor units. Replaces the layers in place, so resident
@@ -3166,7 +3257,28 @@ class VLMBatchedEngine(BaseEngine):
                     install_qwen35_ane_prefill_dispatch,
                 )
 
-                if install_qwen35_ane_prefill_dispatch():
+                if ane_backend == "glimmer":
+                    from ..patches.muse_glimmer_ane_prefill import (
+                        muse_glimmer_ane_prefill_transient_bytes,
+                    )
+
+                    gl_cfg = getattr(
+                        self._vlm_model, "_omlx_ane_causal_pipeline_config", None
+                    )
+                    configure_qwen35_ane_prefill_scheduler(
+                        scheduler,
+                        requested_ane_sequence_length,
+                        causal_pipeline=bool(
+                            gl_cfg is not None
+                            and getattr(gl_cfg, "causal_pipeline", True)
+                        ),
+                    )
+                    monitor = getattr(scheduler, "memory_monitor", None)
+                    if monitor is not None:
+                        monitor.set_ane_prefill_transient_bytes(
+                            muse_glimmer_ane_prefill_transient_bytes(self._vlm_model)
+                        )
+                elif install_qwen35_ane_prefill_dispatch():
                     configure_qwen35_ane_prefill_scheduler(
                         scheduler,
                         requested_ane_sequence_length,
@@ -3348,6 +3460,21 @@ class VLMBatchedEngine(BaseEngine):
         engram = getattr(self._vlm_model, "_omlx_engram_ssd", None)
         if engram is not None:
             engram.close()
+
+        if self._vlm_model is not None:
+            ane_backend = getattr(self._vlm_model, "_omlx_ane_backend", None)
+            if ane_backend == "glimmer":
+                try:
+                    from ..patches.muse_glimmer_ane_prefill import (
+                        disable_muse_glimmer_ane_prefill,
+                    )
+
+                    disable_muse_glimmer_ane_prefill(self._vlm_model)
+                except Exception:
+                    logger.warning(
+                        "Muse Glimmer ANE prefill state release failed during stop",
+                        exc_info=True,
+                    )
 
         if self._vision_cache is not None:
             try:

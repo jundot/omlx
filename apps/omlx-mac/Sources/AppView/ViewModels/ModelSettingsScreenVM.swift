@@ -794,7 +794,9 @@ final class ModelSettingsScreenVM {
                 self.turboquantKvEnabled = s?.turboquantKvEnabled ?? false
                 self.turboquantKvScheme = s?.turboquantKvScheme ?? "turboquant"
                 self.turboquantKvBits = s?.turboquantKvBits.map { Self.formatBits($0) } ?? "4"
-                self.qwen35AnePrefillSharedFraction = s?.qwen35AnePrefillSharedFraction.map { String($0) } ?? "1"
+                self.qwen35AnePrefillSharedFraction = s?.qwen35AnePrefillSharedFraction.map { String($0) }
+                    ?? m.anePrefillDefaultSharedFraction.map { Self.formatPct($0) }
+                    ?? (m.anePrefillBackend == "glimmer" ? "0" : "1")
                 self.a8PrefillEnabled = s?.a8PrefillEnabled ?? false
                 self.a8PrefillMinTokens = s?.a8PrefillMinTokens.map(String.init) ?? "128"
                 self.qwen35AnePrefillEnabled = s?.qwen35AnePrefillEnabled ?? false
@@ -804,7 +806,9 @@ final class ModelSettingsScreenVM {
                 self.qwen35AnePrefillMaxLayers = s?.qwen35AnePrefillMaxLayers.map(String.init) ?? "64"
                 self.qwen35AnePrefillDualAne = s?.qwen35AnePrefillDualAne ?? true
                 self.qwen35AnePrefillGdn = s?.qwen35AnePrefillGdn ?? true
-                self.qwen35AnePrefillGdnFraction = s?.qwen35AnePrefillGdnFraction.map { Self.formatPct($0) } ?? "0.5"
+                self.qwen35AnePrefillGdnFraction = s?.qwen35AnePrefillGdnFraction.map { Self.formatPct($0) }
+                    ?? m.anePrefillDefaultGdnFraction.map { Self.formatPct($0) }
+                    ?? "0.5"
                 self.qwen35AnePrefillGdnMaxLayers = s?.qwen35AnePrefillGdnMaxLayers.map(String.init) ?? "48"
                 self.qwen35AnePrefillCpuEnabled = s?.qwen35AnePrefillCpuEnabled ?? false
                 self.qwen35AnePrefillCpuFraction = s?.qwen35AnePrefillCpuFraction.map { Self.formatPct($0) } ?? "0.135"
@@ -1256,6 +1260,23 @@ final class ModelSettingsScreenVM {
             lastError = nil
             return
         }
+        if recommendation.backend == "glimmer" {
+            qwen35AnePrefillTailPaddingMinTokens = String(
+                recommendation.tailPaddingMinTokens ?? 0
+            )
+            if let fraction = recommendation.mlpFraction {
+                qwen35AnePrefillFraction = Self.formatPct(fraction)
+            }
+            qwen35AnePrefillSharedFraction = "0"
+            qwen35AnePrefillGdn = recommendation.gdnEnabled
+            qwen35AnePrefillGdnFraction = Self.formatPct(recommendation.gdnFraction ?? 1)
+            qwen35AnePrefillCausalPipeline = recommendation.causalPipeline ?? false
+            qwen35AnePrefillCpuEnabled = false
+            qwen35AnePrefillFusedDown = false
+            refreshProfileDirty()
+            lastError = nil
+            return
+        }
         qwen35AnePrefillTailPaddingMinTokens = String(
             recommendation.tailPaddingMinTokens ?? 0
         )
@@ -1455,6 +1476,7 @@ final class ModelSettingsScreenVM {
     }
 
     var isQwen35AnePrefillModel: Bool { model?.anePrefillBackend == "qwen" }
+    var isGlimmerAnePrefillModel: Bool { model?.anePrefillBackend == "glimmer" }
 
     /// A8 here reaches only the layers on the Prefill Accelerator Mac.
     /// The INT8 kernels run only on GPUs with native INT8 tensor ops
@@ -1957,6 +1979,16 @@ final class ModelSettingsScreenVM {
                     putDouble(ProfileSettingsKey.qwen35AnePrefillSharedFraction, qwen35AnePrefillSharedFraction)
                 }
             }
+            if qwen35AnePrefillEnabled && isGlimmerAnePrefillModel {
+                putInt(ProfileSettingsKey.qwen35AnePrefillTailPaddingMinTokens, qwen35AnePrefillTailPaddingMinTokens)
+                putDouble(ProfileSettingsKey.qwen35AnePrefillSharedFraction, qwen35AnePrefillSharedFraction)
+                putBool(ProfileSettingsKey.qwen35AnePrefillDualAne, qwen35AnePrefillDualAne)
+                putBool(ProfileSettingsKey.qwen35AnePrefillGdn, qwen35AnePrefillGdn)
+                if qwen35AnePrefillGdn {
+                    putDouble(ProfileSettingsKey.qwen35AnePrefillGdnFraction, qwen35AnePrefillGdnFraction)
+                }
+                putBool(ProfileSettingsKey.qwen35AnePrefillCausalPipeline, qwen35AnePrefillCausalPipeline)
+            }
             if qwen35AnePrefillEnabled && isQwen35AnePrefillModel {
                 putInt(ProfileSettingsKey.qwen35AnePrefillTailPaddingMinTokens, qwen35AnePrefillTailPaddingMinTokens)
                 putInt(ProfileSettingsKey.qwen35AnePrefillMaxLayers, qwen35AnePrefillMaxLayers)
@@ -2405,7 +2437,7 @@ final class ModelSettingsScreenVM {
         return validateAneWorkingSettings()
     }
 
-    private func validateAneWorkingSettings() -> Bool {
+    func validateAneWorkingSettings() -> Bool {
         guard qwen35AnePrefillEnabled else { return true }
         if model?.anePrefillBackend == "k2" {
             guard let width = Int(qwen35AnePrefillSequenceLength), width >= 32, width % 32 == 0,
@@ -2417,6 +2449,23 @@ final class ModelSettingsScreenVM {
             return true
         }
 
+        if isGlimmerAnePrefillModel {
+            switch QwenAneSettingsValidator.promptBlock(qwen35AnePrefillSequenceLength) {
+            case .success: break
+            case .failure(let error): lastError = error.message; return false
+            }
+            guard let dense = Double(qwen35AnePrefillFraction), dense >= 0, dense <= 1 else {
+                lastError = "MLP ANE fraction must be in [0, 1]."
+                return false
+            }
+            if qwen35AnePrefillGdn {
+                guard let gdn = Double(qwen35AnePrefillGdnFraction), gdn >= 0, gdn <= 1 else {
+                    lastError = "Attention ANE fraction must be in [0, 1]."
+                    return false
+                }
+            }
+            return true
+        }
         switch QwenAneSettingsValidator.promptBlock(qwen35AnePrefillSequenceLength) {
         case .success: break
         case .failure(let error): lastError = error.message; return false

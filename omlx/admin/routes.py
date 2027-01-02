@@ -98,6 +98,8 @@ from ..model_settings import (
     ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ane_prefill_gdn_fraction,
+    ane_prefill_shared_fraction,
     lora_adapter_conflict,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
@@ -2605,6 +2607,10 @@ def _model_options(model_info: dict, settings) -> dict:
         "reasoning_levels": reasoning_levels(model_info),
         "ane_prefill_backend": ane_backend,
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
+        "ane_prefill_default_gdn_fraction": ane_prefill_gdn_fraction(None, model_type),
+        "ane_prefill_default_shared_fraction": ane_prefill_shared_fraction(
+            None, model_type
+        ),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
         "embedding_audio_supported": model_type == "embedding_gemma2"
@@ -3544,7 +3550,7 @@ async def update_model_settings(
     if "qwen35_ane_prefill_shared_fraction" in sent:
         value = request.qwen35_ane_prefill_shared_fraction
         current_settings.qwen35_ane_prefill_shared_fraction = (
-            1.0 if value is None else value
+            None if value is None else float(value)
         )
     if "qwen35_ane_prefill_max_layers" in sent:
         value = request.qwen35_ane_prefill_max_layers
@@ -3561,12 +3567,23 @@ async def update_model_settings(
         current_settings.qwen35_ane_prefill_gdn = bool(request.qwen35_ane_prefill_gdn)
     if "qwen35_ane_prefill_gdn_fraction" in sent:
         value = request.qwen35_ane_prefill_gdn_fraction
-        if value is None or not 0.05 <= value <= 0.90:
-            raise HTTPException(
-                status_code=400,
-                detail="GDN ANE fraction must be between 0.05 and 0.90.",
+        gdn_backend = ane_prefill_backend(entry.config_model_type)
+        if gdn_backend == "glimmer":
+            if value is not None and not 0.0 <= value <= 1.0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Attention ANE fraction must be between 0.0 and 1.0.",
+                )
+            current_settings.qwen35_ane_prefill_gdn_fraction = (
+                None if value is None else float(value)
             )
-        current_settings.qwen35_ane_prefill_gdn_fraction = float(value)
+        else:
+            if value is None or not 0.05 <= value <= 0.90:
+                raise HTTPException(
+                    status_code=400,
+                    detail="GDN ANE fraction must be between 0.05 and 0.90.",
+                )
+            current_settings.qwen35_ane_prefill_gdn_fraction = float(value)
     if "qwen35_ane_prefill_gdn_max_layers" in sent:
         value = request.qwen35_ane_prefill_gdn_max_layers
         if value is None or value < 0:
@@ -9936,7 +9953,8 @@ async def start_ane_tuning(
             detail="ANE prefill cannot run with a LoRA adapter; remove the adapter to tune.",
         )
 
-    tuning_request.backend = "k2" if entry.config_model_type == "k2_horizon" else "qwen"
+    resolved_backend = ane_prefill_backend(entry.config_model_type)
+    tuning_request.backend = resolved_backend or "qwen"
     cleanup_old_runs()
     run = create_run(tuning_request)
     _drop_idle_gpu_power_cap()

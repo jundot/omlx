@@ -3888,7 +3888,14 @@ def _ane_prefill_status(pool) -> dict:
             )
             if mdl is None:
                 continue
-            st = qwen35_ane_prefill_status(mdl)
+            if getattr(mdl, "_omlx_ane_backend", None) == "glimmer":
+                from .patches.muse_glimmer_ane_prefill import (
+                    muse_glimmer_ane_prefill_status,
+                )
+
+                st = muse_glimmer_ane_prefill_status(mdl)
+            else:
+                st = qwen35_ane_prefill_status(mdl)
             if not st["attempted"]:
                 continue
             st["model_id"] = model_id

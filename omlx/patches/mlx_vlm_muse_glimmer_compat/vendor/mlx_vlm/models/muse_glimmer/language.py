@@ -444,6 +444,33 @@ class TextModel(nn.Module):
             hidden_states = layout.pack(hidden_states)[None]
         elif self._is_lone_chain(hidden_states, cache):
             return self._run_lone_chain(hidden_states, cache)
+        else:
+            ane_cfg = self.__dict__.get("_omlx_ane_causal_pipeline_config")
+            if (
+                ane_cfg is not None
+                and ane_cfg.active
+                and not self.training
+                and inputs is not None
+                and inputs_embeds is None
+                and hidden_states.shape[0] == 1
+            ):
+                from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
+
+                seq_len = int(ane_cfg.sequence_length)
+                cur_len = int(hidden_states.shape[1])
+                pad_min = int(getattr(ane_cfg, "tail_padding_min_tokens", 0) or 0)
+                ane_hit = cur_len >= seq_len or (pad_min > 0 and cur_len >= pad_min)
+                if ane_hit and not is_row_exact_armed():
+                    from omlx.patches.muse_glimmer_ane_prefill import (
+                        run_glimmer_ane_tiled,
+                    )
+
+                    active_cache = (
+                        [None] * len(self.layers) if cache is None else cache
+                    )
+                    return run_glimmer_ane_tiled(
+                        self, hidden_states, active_cache, ane_cfg
+                    )
         return self._run_layers(hidden_states, cache, layout)
 
     def _is_lone_chain(self, hidden_states, cache) -> bool:
