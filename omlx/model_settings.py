@@ -1336,27 +1336,19 @@ class ModelSettingsManager:
             }
 
     def get_unloaded_alias_owners(self) -> Dict[str, str]:
-        """Map each alias held by a preserved unloaded record to its model ID.
-
-        Records that fail load validation are preserved in the settings file
-        but are absent from get_all_settings, so alias conflict checks that
-        only see loaded records would let another model take a preserved
-        record's alias; once the record is repaired and reloaded, both models
-        would silently claim it.
-        """
+        """Map the aliases held by preserved unloaded records to their model IDs."""
         with self._lock:
             owners: Dict[str, str] = {}
             for model_id, record in self._unloaded.items():
-                if not isinstance(record, dict):
+                if model_id in self._settings:
                     continue
-                alias = record.get("model_alias")
-                if isinstance(alias, str) and alias:
-                    owners.setdefault(alias, model_id)
+                aliases = [record.get("model_alias")]
                 additional = record.get("additional_aliases")
                 if isinstance(additional, list):
-                    for item in additional:
-                        if isinstance(item, str) and item:
-                            owners.setdefault(item, model_id)
+                    aliases += additional
+                for alias in aliases:
+                    if isinstance(alias, str) and alias:
+                        owners.setdefault(alias, model_id)
             return owners
 
     def get_model_id_for_alias(self, alias: str) -> Optional[str]:
