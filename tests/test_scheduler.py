@@ -1684,6 +1684,23 @@ class TestSchedulerAddRequest:
         assert calls[1].kwargs["_store_tail_terminal"] is False
 
 
+class _CacheSumModel(nn.Module):
+    # Whole-number sums of a row's own KV are exact at every batch width.
+    def __init__(self):
+        super().__init__()
+        self.widths = []
+
+    def make_cache(self):
+        return [KVCache()]
+
+    def __call__(self, inputs, cache=None):
+        self.widths.append(inputs.shape[0])
+        values = inputs[:, None, :, None].astype(mx.float32)
+        cached, _ = cache[0].update_and_fetch(values, values)
+        sums = mx.cumsum(cached[:, 0, :, 0], axis=-1)[:, -inputs.shape[1] :]
+        return mx.where(mx.arange(61) == (sums % 61)[..., None], 10.0, -10.0)
+
+
 class TestSchedulerAbortRequest:
     """Tests for Scheduler.abort_request() (deferred abort pattern)."""
 
@@ -2034,6 +2051,63 @@ class TestSchedulerAbortRequest:
         # The pending clear counts as work so the idle engine loop keeps
         # stepping until it fires.
         assert scheduler.has_requests() is True
+
+    @pytest.mark.parametrize("prefix_cache", [False, True])
+    def test_abort_half_of_batch_keeps_survivors_decoding(
+        self, mock_tokenizer, tmp_path, prefix_cache
+    ):
+        model = _CacheSumModel()
+        scheduler = Scheduler(
+            model=model,
+            tokenizer=mock_tokenizer,
+            config=SchedulerConfig(
+                model_name="cache-sum",
+                paged_ssd_cache_dir=str(tmp_path) if prefix_cache else None,
+                paged_cache_block_size=4,
+                decode_fairness=False,
+            ),
+        )
+        prompts = [[7, 3, 30, 22, 14], [5, 9, 12], [41, 8, 17, 6], [11, 49]]
+        requests = [
+            Request(
+                request_id=f"r{i}",
+                prompt=prompt,
+                sampling_params=SamplingParams(
+                    max_tokens=24, temperature=0, ignore_eos=True
+                ),
+            )
+            for i, prompt in enumerate(prompts)
+        ]
+        try:
+            for request in requests:
+                scheduler.add_request(request)
+            for _ in range(8):
+                scheduler.step()
+            assert model.widths[-1] == 4
+
+            scheduler.abort_request("r0", keep_cache=True)
+            scheduler.abort_request("r2", keep_cache=True)
+            model.widths.clear()
+            scheduler.step()
+            if prefix_cache:
+                for store in list(scheduler._inflight_store_futures.values()):
+                    store.result(timeout=30)
+                table, _ = scheduler.block_aware_cache.fetch_cache("probe", prompts[0])
+                assert table.num_tokens == 4
+                model.widths.clear()
+                scheduler.step()
+            assert model.widths == [2]
+
+            for _ in range(24):
+                scheduler.step()
+        finally:
+            scheduler.shutdown()
+
+        for i in (1, 3):
+            tokens = list(prompts[i])
+            for _ in range(24):
+                tokens.append(sum(tokens) % 61)
+            assert prompts[i] + list(requests[i].output_token_ids) == tokens
 
     def test_abort_defers_cleanup_while_async_store_is_pending(
         self, mock_model, mock_tokenizer
