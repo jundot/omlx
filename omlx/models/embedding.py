@@ -462,6 +462,7 @@ class MLXEmbeddingModel:
             "Qwen2ForCausalLM": "qwen2_embedding",
             "Ministral3Model": "ministral3_embedding",
             "Ministral3BidirectionalModel": "ministral3_embedding",
+            "Mistral3Model": "mistral3_embedding",
         }
         module_name = native_arch_modules.get(arch)
         if module_name is None:
@@ -478,13 +479,15 @@ class MLXEmbeddingModel:
             Model = native_module.Model
             ModelArgs = native_module.ModelArgs
 
-            known_fields = {f.name for f in ModelArgs.__dataclass_fields__.values()}
-            model_config = {
-                k: v for k, v in config_dict.items() if k in known_fields
-            }
-            model_config["architectures"] = architectures
-
-            config = ModelArgs(**model_config)
+            if hasattr(ModelArgs, "from_config"):
+                config = ModelArgs.from_config(config_dict)
+            else:
+                known_fields = {f.name for f in ModelArgs.__dataclass_fields__.values()}
+                model_config = {
+                    k: v for k, v in config_dict.items() if k in known_fields
+                }
+                model_config["architectures"] = architectures
+                config = ModelArgs(**model_config)
             model_instance = Model(config)
 
             weights = {}
@@ -496,8 +499,24 @@ class MLXEmbeddingModel:
             for wf in weight_files:
                 weights.update(mx.load(str(wf)))
 
-            weights = model_instance.sanitize(weights)
             quantization = config_dict.get("quantization")
+            quantization_config = config_dict.get("quantization_config")
+            scaled_nvfp4 = False
+            if quantization is None and isinstance(quantization_config, dict):
+                # compressed-tensors NVFP4 checkpoints (e.g. NVIDIA
+                # Nemotron-3.5-Embed-*-NVFP4) store packed FP4 weights plus
+                # FP8 block scales and a per-tensor global scale. Transform
+                # them into the MLX nvfp4 layout before sanitizing keys.
+                from mlx_vlm.quantization.checkpoint import transform_quantized_weights
+
+                weights, transformed_quantization = transform_quantized_weights(
+                    weights, quantization_config
+                )
+                if transformed_quantization is not None:
+                    quantization = transformed_quantization
+                    scaled_nvfp4 = quantization.get("mode") == "nvfp4"
+
+            weights = model_instance.sanitize(weights)
             if isinstance(quantization, dict):
                 nn.quantize(
                     model_instance,
@@ -507,6 +526,12 @@ class MLXEmbeddingModel:
                     class_predicate=lambda p, m: hasattr(m, "to_quantized")
                     and f"{p}.scales" in weights,
                 )
+                if scaled_nvfp4:
+                    from mlx_vlm.quantization.nvfp4 import (
+                        replace_scaled_quantized_linears,
+                    )
+
+                    replace_scaled_quantized_linears(model_instance, weights)
             self._validate_native_weights(model_instance, weights)
             model_instance.load_weights(list(weights.items()), strict=False)
             mx.eval(model_instance.parameters())
@@ -529,7 +554,13 @@ class MLXEmbeddingModel:
                 )
 
             self.model = model_instance
-            self.processor = tokenizer
+            if hasattr(native_module, "EmbeddingInputs"):
+                self.processor = native_module.EmbeddingInputs(
+                    model_path, config, tokenizer
+                )
+                self._media_processor = self.processor
+            else:
+                self.processor = tokenizer
             self._hidden_size = config.hidden_size
             self._loaded = True
             self._using_native = True
@@ -1091,12 +1122,17 @@ class MLXEmbeddingModel:
                     if "text" in item:
                         item["text"] = prompt + item["text"]
         media_rows = [
-            row for row, item in enumerate(normalized_inputs) if item.keys() - {"text"}
+            row
+            for row, item in enumerate(normalized_inputs)
+            if item.keys() - {"text", "instruction"}
         ]
         if (
-            isinstance(self._media_processor, JinaOmniInputs)
-            and media_rows
+            media_rows
             and len(normalized_inputs) > 1
+            and (
+                isinstance(self._media_processor, JinaOmniInputs)
+                or getattr(self._media_processor, "separate_media_items", False)
+            )
         ):
             return self._embed_media_separately(
                 normalized_inputs, media_rows, max_length, padding, truncation
@@ -1157,7 +1193,10 @@ class MLXEmbeddingModel:
         ):
             processor = processor._tokenizer
 
-        if has_image_inputs and (self._using_native or not uses_custom_embedding_inputs):
+        if has_image_inputs and (
+            not uses_custom_embedding_inputs
+            or (self._using_native and self._media_processor is None)
+        ):
             raise ValueError(
                 f"Embedding model '{self.model_name}' does not support image inputs"
             )
@@ -1261,7 +1300,7 @@ class MLXEmbeddingModel:
         total_tokens: int | None = None
         input_texts = [item["text"] for item in normalized_inputs if "text" in item]
 
-        if self._using_native:
+        if self._using_native and not uses_custom_embedding_inputs:
             if hasattr(processor, "__call__"):
                 encoded = processor(
                     input_texts,

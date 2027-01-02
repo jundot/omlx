@@ -298,6 +298,7 @@ EMBEDDING_ARCHITECTURES = {
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
     "Ministral3Model",
     "Ministral3BidirectionalModel",
+    "Mistral3Model",
 }
 
 # Supported reranker architectures
