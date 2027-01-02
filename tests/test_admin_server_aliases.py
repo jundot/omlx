@@ -1451,3 +1451,52 @@ def test_unavailable_ssd_cache_dir_stays_off_on_save(tmp_path):
         asyncio.run(admin_routes._apply_cache_settings_runtime(None, gs))
     assert pool._scheduler_config.paged_ssd_cache_dir is None
     assert pool._scheduler_config.paged_ssd_cache_max_size == 0
+
+
+class TestUpdateGlobalSettingsSsdCacheDir:
+    """admin update_global_settings must reject an unresolvable ssd_cache_dir
+    with a 400 before any cache setting from the same request is applied."""
+
+    def _gs(self, tmp_path, monkeypatch):
+        gs = GlobalSettings(base_path=tmp_path)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        pool = MagicMock()
+        pool.get_loaded_model_ids.return_value = []
+        monkeypatch.setattr(_server_state, "engine_pool", pool)
+        return gs
+
+    def test_unresolvable_home_path_returns_400(self, tmp_path, monkeypatch):
+        self._gs(tmp_path, monkeypatch)
+        request = GlobalSettingsRequest.model_validate(
+            {"ssd_cache_dir": "~no_such_user_9f31/cache"}
+        )
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                admin_routes.update_global_settings(request=request, is_admin=True)
+            )
+        assert exc.value.status_code == 400
+
+    def test_unresolvable_home_path_leaves_cache_enabled_untouched(
+        self, tmp_path, monkeypatch
+    ):
+        gs = self._gs(tmp_path, monkeypatch)
+        request = GlobalSettingsRequest.model_validate(
+            {"cache_enabled": False, "ssd_cache_dir": "~no_such_user_9f31/cache"}
+        )
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(
+                admin_routes.update_global_settings(request=request, is_admin=True)
+            )
+        assert exc.value.status_code == 400
+        assert gs.cache.enabled is True
+
+    def test_valid_cache_dir_still_applies(self, tmp_path, monkeypatch):
+        gs = self._gs(tmp_path, monkeypatch)
+        new_dir = tmp_path / "ssd-cache"
+        request = GlobalSettingsRequest.model_validate(
+            {"ssd_cache_dir": str(new_dir)}
+        )
+        asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+        assert gs.cache.ssd_cache_dir == str(new_dir)

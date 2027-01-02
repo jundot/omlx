@@ -6125,6 +6125,22 @@ async def update_global_settings(
                 "fp32, bf16, int8, rht_int8, rht_int16"
             ),
         )
+    # Resolve and validate the requested SSD cache directory before applying
+    # any cache setting, so an unresolvable ~user path fails with a 400
+    # instead of an unhandled RuntimeError after earlier fields were applied.
+    requested_cache_dir: Path | None = None
+    if request.ssd_cache_dir is not None:
+        try:
+            requested_cache_dir = (
+                Path(request.ssd_cache_dir).expanduser().resolve()
+                if request.ssd_cache_dir
+                else (global_settings.base_path / "cache").resolve()
+            )
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid ssd_cache_dir: {exc}",
+            ) from exc
     # Apply cache settings
     # The dashboard sends all cache fields. Unchanged values must not unload engines.
     cache_changed = False
@@ -6132,17 +6148,13 @@ async def update_global_settings(
         if request.cache_enabled != global_settings.cache.enabled:
             global_settings.cache.enabled = request.cache_enabled
             cache_changed = True
-    if request.ssd_cache_dir is not None:
-        requested_cache_dir = (
-            Path(request.ssd_cache_dir).expanduser().resolve()
-            if request.ssd_cache_dir
-            else (global_settings.base_path / "cache").resolve()
-        )
-        if requested_cache_dir != global_settings.cache.get_ssd_cache_dir(
-            global_settings.base_path
-        ).resolve():
-            global_settings.cache.ssd_cache_dir = request.ssd_cache_dir
-            cache_changed = True
+    if (
+        requested_cache_dir is not None
+        and requested_cache_dir
+        != global_settings.cache.get_ssd_cache_dir(global_settings.base_path).resolve()
+    ):
+        global_settings.cache.ssd_cache_dir = request.ssd_cache_dir
+        cache_changed = True
     if request.ssd_cache_max_size is not None:
         if request.ssd_cache_max_size != global_settings.cache.ssd_cache_max_size:
             global_settings.cache.ssd_cache_max_size = request.ssd_cache_max_size
