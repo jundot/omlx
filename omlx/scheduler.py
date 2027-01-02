@@ -11668,6 +11668,198 @@ class Scheduler:
         return n
 
     @staticmethod
+    def _token_array(seq: Any) -> Any:
+        """Token ids as a numpy array, without a per-item Python pass."""
+        import numpy as np
+
+        if isinstance(seq, np.ndarray):
+            return seq
+        if isinstance(seq, array):
+            return np.frombuffer(seq, dtype=np.int32 if seq.itemsize == 4 else np.int64)
+        return np.frombuffer(array("q", seq), dtype=np.int64)
+
+    @staticmethod
+    def _first_mismatch(a: Any, a_start: int, b: Any, b_start: int) -> int:
+        """Length of the common run of ``a[a_start:]`` and ``b[b_start:]``."""
+        import numpy as np
+
+        x = Scheduler._token_array(a)[a_start:]
+        y = Scheduler._token_array(b)[b_start:]
+        n = min(len(x), len(y))
+        diff = np.flatnonzero(x[:n] != y[:n])
+        return int(diff[0]) if len(diff) else n
+
+    # A reply comes back as text and is tokenized again, and the tokenizer can
+    # split that text differently from how the model generated it (" `" then
+    # "\n\n" against one " `\n\n" token), so the prompt leaves the stored
+    # reply although the text is the same. At most this many tokens on each
+    # side are compared as text at such a point, and at most this many points
+    # are mended in one prompt.
+    _SAME_TEXT_WINDOW_TOKENS = 16
+    _SAME_TEXT_MAX_SITES = 64
+
+    def _same_text_special_ids(self) -> frozenset:
+        cached = getattr(self, "_same_text_special_ids_cache", None)
+        if cached is None:
+            ids = getattr(self.tokenizer, "all_special_ids", None)
+            try:
+                cached = frozenset(int(i) for i in ids) if ids else frozenset()
+            except (TypeError, ValueError):
+                cached = frozenset()
+            self._same_text_special_ids_cache = cached
+        return cached
+
+    def _same_text_resync(
+        self, prompt: Any, a: int, stored: Any, b: int
+    ) -> Optional[tuple[int, int]]:
+        """Find how many stored and prompt tokens spell the same text from here.
+
+        ``prompt[a - 1] == stored[b - 1]`` is decoded in front of both sides so
+        tokenizers that drop a leading space on the first token compare alike.
+        Returns ``(stored_tokens, prompt_tokens)`` for the shortest pair whose
+        text is equal and after which both sides go on with the same token (or
+        the stored sequence ends), or None.
+        """
+        window = self._SAME_TEXT_WINDOW_TOKENS
+        special = self._same_text_special_ids()
+        decode = self.tokenizer.decode
+        anchor = [int(stored[b - 1])]
+        s_end = min(len(stored), b + window)
+        p_end = min(len(prompt), a + window)
+
+        def texts(seq: Any, start: int, end: int) -> list[Optional[str]]:
+            out: list[Optional[str]] = [None]
+            for k in range(start, end):
+                tok = int(seq[k])
+                if tok in special or out[-1] is None and k > start:
+                    out.append(None)
+                    continue
+                # A token that decodes to nothing (a skipped control token)
+                # would let different sequences read alike.
+                if not decode([tok]):
+                    out.append(None)
+                    continue
+                out.append(decode(anchor + [int(t) for t in seq[start : k + 1]]))
+            return out
+
+        s_texts = texts(stored, b, s_end)
+        p_texts = texts(prompt, a, p_end)
+
+        def reads_on(side: list[Optional[str]], n: int, text: str) -> bool:
+            # Each shorter piece must read as the start of the text (a piece
+            # may end inside a multi-byte character), or the tokenizer does
+            # not decode faithfully enough to compare.
+            return all(
+                side[k] is not None and text.startswith(side[k].rstrip("\ufffd"))
+                for k in range(1, n)
+            )
+
+        by_text: dict[str, int] = {}
+        for j in range(1, len(p_texts)):
+            text = p_texts[j]
+            if text is not None and "\ufffd" not in text:
+                by_text.setdefault(text, j)
+        best: Optional[tuple[int, int]] = None
+        for i in range(1, len(s_texts)):
+            text = s_texts[i]
+            if text is None:
+                break
+            j = by_text.get(text)
+            if j is None:
+                continue
+            if not reads_on(s_texts, i, text) or not reads_on(p_texts, j, text):
+                continue
+            ends = b + i == len(stored)
+            if not ends and (a + j >= len(prompt) or prompt[a + j] != stored[b + i]):
+                continue
+            if best is None or i + j < sum(best):
+                best = (i, j)
+        return best
+
+    def _mend_same_text_tokens(self, request: Request) -> None:
+        """Take a stored sequence's tokens where the prompt spells the same text.
+
+        The stored sequence of a finished reply holds the tokens the model
+        generated. When the client sends that reply back, the chat template
+        renders its text and the tokenizer may split it otherwise, so the
+        prompt diverges inside the stored reply and the restore falls back to
+        a block boundary. Where both sides decode to the same text, the
+        prompt takes the stored tokens: the model reads the same text, as the
+        tokens it wrote itself, and the stored cache covers it.
+        """
+        prompt = request.prompt_token_ids
+        if not prompt or not self._cache_probe_seqs:
+            return
+        if self._prefix_cache_for(request) is None:
+            return
+        if (
+            request.vlm_extra_keys_for_cache is not None
+            or request.vlm_extra_key_ranges_for_cache
+        ):
+            return
+        keys = _cache_keys(request)
+        prompt = self._token_array(prompt)
+        best_id, best_seq, best_p = None, None, 0
+        for ref_id, seq, seq_keys in list(self._cache_probe_seqs):
+            seq = self._token_array(seq)
+            p = self._first_mismatch(prompt, 0, seq, 0)
+            if self._common_key_prefix_len(p, keys, seq_keys) < p:
+                continue
+            if p > best_p:
+                best_id, best_seq, best_p = ref_id, seq, p
+        if best_seq is None or best_p >= len(best_seq) or best_p >= len(prompt):
+            return
+
+        pieces: list[Any] = [prompt[:best_p].tolist()]
+        a = b = best_p
+        sites = generated = rendered = 0
+        try:
+            while (
+                a < len(prompt)
+                and b < len(best_seq)
+                and sites < self._SAME_TEXT_MAX_SITES
+            ):
+                hit = self._same_text_resync(prompt, a, best_seq, b)
+                if hit is None:
+                    break
+                i, j = hit
+                pieces.append(best_seq[b : b + i].tolist())
+                generated += i
+                rendered += j
+                a += j
+                b += i
+                sites += 1
+                run = self._first_mismatch(prompt, a, best_seq, b)
+                pieces.append(prompt[a : a + run].tolist())
+                a += run
+                b += run
+        except Exception as e:  # a tokenizer that cannot decode a piece
+            logger.debug("Same-text token check skipped for %s: %s", request.request_id, e)
+            return
+        if not sites:
+            return
+        pieces.append(prompt[a:].tolist())
+        mended = [t for piece in pieces for t in piece]
+        request.prompt_token_ids = mended
+        request.num_prompt_tokens = len(mended)
+        request.generation_prompt_start = 0
+        request.system_prefix_end = 0
+        self._resolve_generation_prompt_start(request)
+        self._resolve_system_prefix_end(request)
+        logger.info(
+            "prefix cache: request %s takes %d stored tokens for %d re-rendered "
+            "ones of the same text at %d place(s); it now shares %d tokens "
+            "(was %d) with stored sequence %s",
+            request.request_id,
+            generated,
+            rendered,
+            sites,
+            b,
+            best_p,
+            best_id,
+        )
+
+    @staticmethod
     def _common_key_prefix_len(n: int, a: _CacheKeys, b: _CacheKeys) -> int:
         starts: set[int] = set()
         for extra_keys, key_start, key_ranges in (a, b):
@@ -14901,6 +15093,8 @@ class Scheduler:
             # MLX_METAL_FAST_SYNCH=1 while the async store-cache worker keeps
             # gpu,0 busy — the #2330 twin-prefill hang. Same class as the
             # #2183/#2197 chunk-view and #2235 batch-KV-mutation fixes.
+            if request.request_id not in self._prefix_cache_prepared:
+                self._mend_same_text_tokens(request)
             try:
                 with mx.stream(self._stream):
                     self._publish_live_prefix(request)
