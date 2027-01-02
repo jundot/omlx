@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # xgrammar keeps each compiled grammar for the compiler lifetime. Bound its LRU
 # so distinct schemas cannot grow the process footprint without limit.
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
+JSON_CONTAINER_SCHEMA = {"type": ["object", "array"]}
 
 JSON_CONTAINER_SCHEMA = {"type": ["object", "array"]}
 _NAMED_SCHEMAS = ("properties", "patternProperties", "$defs", "definitions")
