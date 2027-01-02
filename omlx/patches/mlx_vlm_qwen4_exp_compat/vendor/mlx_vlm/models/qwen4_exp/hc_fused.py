@@ -434,7 +434,8 @@ def _ndn_source(load: str, write: bool) -> str:
 _NDN_SOURCE = _ndn_source(_NDN_LOAD, write=False)
 _NDNW_SOURCE = _ndn_source(_NDN_WRITE_LOAD, write=True)
 
-# _U2_SOURCE: threadgroup y owns up rows j = s * HB + hh (n = s * H + y * HB + hh).
+# Each tile shares a weight chunk across MR rows. Preserve the 40 ordered
+# partial sums of the Q8 up projection in each row.
 # Every threadgroup combines the slice sums as _D_SOURCE does (part[0] + part[1]
 # + part[2] + part[3], then / HC and the BF16-rounded silu; 2 * sigmoid for the
 # inject rows in threadgroup 0) into threadgroup memory. Thread t then owns chunk
@@ -456,48 +457,58 @@ _U2_SOURCE = r"""
     constexpr int PR = R + HC;
     static_assert(HC == 4 && NO % 32 == 0 && TGS % NC == 0 && JS > 0,
                   "up tiles: four streams, whole simdgroups, whole chunk rows");
-    threadgroup T acts[R];
-    threadgroup float q[NO * NCP];
-    const uint t = thread_index_in_threadgroup;
-    const int r = threadgroup_position_in_grid.z;
+    static_assert(MR * NO <= TGS, "one epilogue thread per output");
+    threadgroup T acts[MR * R];
+    threadgroup float q[MR * NO * NCP];
+    const int tid = int(thread_index_in_threadgroup);
+    const int row0 = int(threadgroup_position_in_grid.z) * MR;
+    const int m_out = tid / NO;
+    const int t = tid % NO;
+    const int r = row0 + m_out;
     const int h0 = int(threadgroup_position_in_grid.y) * HB;
-    const int s = int(t & 3);
-    const int h = h0 + int(t >> 2);
+    const int s = t & 3;
+    const int h = h0 + (t >> 2);
     const int n = s * H + h;
-    // Epilogue threads fetch their normed element before the weights.
-    const float xnv = int(t) < NO ? float(xn[(size_t)r * K + n]) : 0.0f;
-    const device float* pp = parts + (size_t)r * KS * PR;
-    for (int i = int(t); i < R; i += TGS) {
+    const float xnv = m_out < MR ? float(xn[(size_t)r * K + n]) : 0.0f;
+    for (int u = tid; u < MR * R; u += TGS) {
+        const int i = u % R;
+        const device float* pp = parts + (size_t)(row0 + u / R) * KS * PR;
         float v = pp[i] + pp[PR + i] + pp[2 * PR + i] + pp[3 * PR + i];
         v = v / float(HC);
-        acts[i] = T(v / (1.0f + metal::exp(-v)));
+        acts[u] = T(v / (1.0f + metal::exp(-v)));
     }
-    const bool inj_thread = INJ != 0 && threadgroup_position_in_grid.y == 0 && int(t) < HC;
+    const bool inj_thread = INJ != 0 && h0 == 0 && m_out < MR && t < HC;
     T injv = T(0.0f);
     if (inj_thread) {
-        const int i = R + int(t);
+        const device float* pp = parts + (size_t)r * KS * PR;
+        const int i = R + t;
         float v = pp[i] + pp[PR + i] + pp[2 * PR + i] + pp[3 * PR + i];
         v = v / float(HC);
         injv = T(2.0f / (1.0f + metal::exp(-v)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {
-        const int c = int(t) % NC;
+        const int c = tid % NC;
         const int gq = c / CPG;
         const int e = c * CH;
-        float xv[CH];
-        float sum = hc_load_vector_tg<T, CH, BITS_U>(acts + e, xv);
-        for (int j = int(t) / NC; j < NO; j += JS) {
+        float xv[MR][CH], sum[MR];
+        for (int m = 0; m < MR; ++m) {
+            sum[m] = hc_load_vector_tg<T, CH, BITS_U>(acts + m * R + e, xv[m]);
+        }
+        for (int j = tid / NC; j < NO; j += JS) {
             const int nj = (j / HB) * H + h0 + j % HB;
             const device uint8_t* w = (const device uint8_t*)up_w + (size_t)nj * ROW_BYTES;
             const float sc = float(up_s[(size_t)nj * GROUPS_R + gq]);
             const float bi = float(up_b[(size_t)nj * GROUPS_R + gq]);
-            q[j * NCP + c] = hc_qdot<CH, BITS_U>(w + e * BP / PF, xv, sc, bi, sum);
+            for (int m = 0; m < MR; ++m) {
+                q[(m * NO + j) * NCP + c] = hc_qdot<CH, BITS_U>(
+                    w + e * BP / PF, xv[m], sc, bi, sum[m]);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (int(t) >= NO) return;
-    const threadgroup float* qp = q + (s * HB + int(t >> 2)) * NCP;
+    if (m_out >= MR) return;
+    const threadgroup float* qp = q + (m_out * NO + s * HB + (t >> 2)) * NCP;
     float acc = 0.0f;
     for (int c = 0; c < NC; ++c) {
         acc += qp[c];
@@ -507,7 +518,7 @@ _U2_SOURCE = r"""
     v += simd_shuffle_down(v, 1);
     v += simd_shuffle_down(v, 2);
     if (s == 0) mixed[(size_t)r * H + h] = T(v / float(HC));
-    if (inj_thread) inj[(size_t)r * HC + int(t)] = injv;
+    if (inj_thread) inj[(size_t)r * HC + t] = injv;
 """
 
 
@@ -1099,6 +1110,16 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
     chunks = _up_chunks(up.bits, lowrank)
     threads = chunks * (_V2_UP_THREADS // chunks)
     outputs = _up_outputs(rows)
+    # A live window can leave trailing inputs unwritten. Keep its per-row guard.
+    share = (
+        up.bits == 8
+        and lowrank == 320
+        and hidden == 2560
+        and outputs == 32
+        and 2 <= rows <= 4
+        and not live_rows.active(rows)
+    )
+    tile = rows if share else 1
     return _kernel(
         "omlx_qwen4_hc_decode_up",
         ["xn", "parts", "up_w", "up_s", "up_b"],
@@ -1119,8 +1140,9 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
             ("INJ", int(inject)),
             ("NO", outputs),
             ("TGS", threads),
+            ("MR", tile),
         ],
-        grid=(threads, hc * hidden // outputs, rows),
+        grid=(threads, hc * hidden // outputs, rows // tile),
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, hidden), (rows, hc)],
         output_dtypes=[dtype, dtype],
@@ -1593,6 +1615,7 @@ def fused_forward(module, hyper_input, write=None):
             inject.group_size if inject is not None else None,
             write is not None,
             v2,
+            live_rows.active(rows),
         )
         if signature not in _VALIDATED:
             # Metal compilation is lazy. Validate once, without synchronizing

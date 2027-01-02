@@ -472,3 +472,74 @@ def test_live_window_of_another_size_or_paused_runs_every_row():
     with live_rows.window(_live(2), 8), live_rows.paused():
         assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), want)
     assert not live_rows.active(8)
+
+
+@pytest.mark.parametrize("rows", range(5, 17))
+def test_q8_vocab_shares_one_weight_pass_across_all_rows(rows, monkeypatch):
+    k, n = 2560, 2048
+    monkeypatch.setattr(row_exact_qmv, "_PADDED_ROWS_MIN_WEIGHT_BYTES", n * k)
+    linear = _linear(k, n, 8, 64, seed=rows)
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+    got = row_exact_qmv.quantized_linear(linear, x)
+    assert _bit_equal(got, _serial(linear, x))
+    plan = row_exact_qmv._plan(linear, x, rows)
+    assert dict(plan.template)["ROWS"] == rows
+    assert plan.grid[1] == plan.threadgroup[1]
+    assert plan.padding == 0
+
+
+@pytest.mark.parametrize("live", [1, 4, 5, 10, 13])
+def test_q8_vocab_live_rows_match_serial_after_weight_change(live, monkeypatch):
+    k, n, rows = 2560, 2048, 13
+    monkeypatch.setattr(row_exact_qmv, "_PADDED_ROWS_MIN_WEIGHT_BYTES", n * k)
+    linear = _linear(k, n, 8, 64, seed=17)
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+    old = row_exact_qmv.quantized_linear(linear, x)
+    mx.eval(old)
+    other = _linear(k, n, 8, 64, seed=18)
+    linear.weight, linear.scales, linear.biases = (
+        other.weight,
+        other.scales,
+        other.biases,
+    )
+    linear["bias"] = mx.random.normal((n,)).astype(mx.bfloat16)
+    with live_rows.window(_live(live), rows):
+        got = row_exact_qmv.quantized_linear(linear, x)
+    assert _bit_equal(got[:, :live], _serial(linear, x[:, :live]))
+    assert not _bit_equal(got[:, :live], old[:, :live])
+
+
+def test_q8_vocab_falls_back_on_bad_compilation(monkeypatch):
+    k, n, rows = 2560, 2048, 16
+    monkeypatch.setattr(row_exact_qmv, "_PADDED_ROWS_MIN_WEIGHT_BYTES", n * k)
+    linear = _linear(k, n, 8, 64, seed=81)
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+    real = row_exact_qmv._staged_vocab_kernel()
+
+    def corrupt(**launch):
+        return [real(**launch)[0] + 1]
+
+    monkeypatch.setattr(row_exact_qmv, "_staged_vocab_kernel", lambda: corrupt)
+    got = row_exact_qmv.quantized_linear(linear, x)
+    assert _bit_equal(got, _serial(linear, x))
+    assert False in row_exact_qmv._UNROLLED_VERDICTS.values()
+
+
+@pytest.mark.parametrize("device_failure", [False, True])
+def test_q8_vocab_only_recovers_from_compile_errors(monkeypatch, device_failure):
+    k, n, rows = 2560, 2048, 12
+    monkeypatch.setattr(row_exact_qmv, "_PADDED_ROWS_MIN_WEIGHT_BYTES", n * k)
+    linear = _linear(k, n, 8, 64, seed=95)
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+
+    def failed(**launch):
+        if device_failure:
+            raise RuntimeError("Command buffer execution failed")
+        raise RuntimeError("[metal::Device] Unable to build metal library from source")
+
+    monkeypatch.setattr(row_exact_qmv, "_staged_vocab_kernel", lambda: failed)
+    if device_failure:
+        with pytest.raises(RuntimeError, match="Command buffer execution failed"):
+            row_exact_qmv.quantized_linear(linear, x)
+    else:
+        assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), _serial(linear, x))

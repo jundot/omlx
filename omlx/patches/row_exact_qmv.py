@@ -10,11 +10,15 @@ one-row ``qmv_fast`` (K of the kernel block: 512 for
 ``moe_verify_gather``, so row ``r`` of the output equals
 ``quantized_matmul(x[r:r+1])`` bit for bit.
 
-A threadgroup computes one ``2 * RPS``-column output tile for ``ROWS`` rows:
+The general kernel computes one ``2 * RPS``-column output tile for ``ROWS`` rows:
 each weight block is decoded once and applied to all of them, and every
 (row, column) accumulator still sums its K blocks in qmv order and finishes
 with the same ``simd_sum`` (qmv's lane layout per column does not depend on
 how many columns a simdgroup owns or how many rows share the threadgroup).
+
+Wide Q8 vocabulary projections share the weight pass across all verify
+rows. Up to eight rows reuse the decoded weights in registers. For longer
+windows four simdgroups share a packed tile in threadgroup memory.
 
 ``one_row_qmv`` runs the same tile for the one-row decode call itself, with
 a narrower column tile than stock ``qmv_fast`` so more threadgroups stream
@@ -167,6 +171,67 @@ _SOURCE = r"""
         int(threadgroup_position_in_grid.y) * ROWS,
         simdgroup_index_in_threadgroup,
         thread_index_in_simdgroup);
+"""
+
+
+_STAGED_VOCAB = r"""
+    constexpr uint GROUPS = K_SIZE / GS;
+    constexpr uint PER_SIMD = (ROWS + 3) / 4;
+    constexpr uint VECTORS = K_SIZE / 16;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = sg * 32 + lane;
+    const uint out = threadgroup_position_in_grid.z * RPS;
+
+    threadgroup uint4 packed[RPS * VECTORS];
+    threadgroup T scale[RPS * GROUPS], bias[RPS * GROUPS];
+    for (uint j = tid; j < RPS * VECTORS; j += 128) {
+        packed[j] = ((const device uint4*)w)[out * VECTORS + j];
+    }
+    for (uint j = tid; j < RPS * GROUPS; j += 128) {
+        scale[j] = scales[out * GROUPS + j];
+        bias[j] = biases[out * GROUPS + j];
+    }
+    // Even a simdgroup with no live rows owns part of the weight load.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint live = ROWS;
+    const uint row0 = sg * PER_SIMD;
+    if (row0 >= live) return;
+
+    float result[PER_SIMD][RPS] = {};
+    #pragma clang loop unroll(disable)
+    for (uint k = 0; k < K_SIZE; k += BLOCK_SIZE) {
+        float wt[RPS][VALUES_PER_THREAD], sc[RPS], bi[RPS];
+        ROW_EXACT_UNROLL
+        for (uint r = 0; r < RPS; ++r) {
+            const uint g = r * GROUPS + k / GS + lane / SCALE_STEP_PER_THREAD;
+            sc[r] = scale[g];
+            bi[r] = bias[g];
+            const threadgroup uint8_t* wp = (const threadgroup uint8_t*)packed
+                + r * K_SIZE + k + lane * VALUES_PER_THREAD;
+            for (uint j = 0; j < VALUES_PER_THREAD; ++j) wt[r][j] = wp[j];
+        }
+        ROW_EXACT_UNROLL
+        for (uint i = 0; i < PER_SIMD; ++i) {
+            const uint row = min(row0 + i, live - 1);
+            float xv[VALUES_PER_THREAD];
+            float sum = load_vector<T>(x + row * K_SIZE + k + lane * VALUES_PER_THREAD, xv);
+            ROW_EXACT_UNROLL
+            for (uint r = 0; r < RPS; ++r) {
+                result[i][r] += sc[r] * wdot(wt[r], xv) + sum * bi[r];
+            }
+        }
+    }
+    ROW_EXACT_UNROLL
+    for (uint i = 0; i < PER_SIMD; ++i) {
+        ROW_EXACT_UNROLL
+        for (uint r = 0; r < RPS; ++r) {
+            float value = simd_sum(result[i][r]);
+            if (lane == 0 && row0 + i < live) {
+                y[(row0 + i) * N_SIZE + out + r] = T(value);
+            }
+        }
+    }
 """
 
 
@@ -431,6 +496,22 @@ def _kernel(bits: int, group_size: int, fast: bool, unrolled: bool = False):
 
 
 @cache
+def _staged_vocab_kernel():
+    return live_rows.kernel(
+        name="omlx_q8_vocab_staged",
+        rows=live_rows.template_rows("ROWS"),
+        input_names=["x", "w", "scales", "biases"],
+        output_names=["y"],
+        header=_header(8, 64, True, True),
+        source=_STAGED_VOCAB,
+        live_source=_STAGED_VOCAB.replace(
+            "const uint live = ROWS;",
+            "const uint live = min(uint(ROWS), live_row_count[0]);",
+        ),
+    )
+
+
+@cache
 def _group_kernel(bits: int, group_size: int, fast: bool, count: int, unrolled: bool = False):
     inputs = ["x"]
     for i in range(count):
@@ -506,9 +587,9 @@ class _Plan:
         "kernel",
         "template",
         "grid",
+        "threadgroup",
         "output_shapes",
         "output_dtypes",
-        "bias",
         "padding",
     )
 
@@ -518,7 +599,40 @@ class _Plan:
         bits = int(linear.bits)
         group_size = int(linear.group_size)
         fast = qmv_fast_layout(k, n, bits)
+        self.output_dtypes = [x.dtype]
         rows_per_group, rps = _launch_geometry(bits, fast, n, rows, k)
+        if (
+            bits == 8
+            and group_size == 64
+            and k == 2560
+            and n % 4 == 0
+            and x.dtype == mx.bfloat16
+            and n * k >= _PADDED_ROWS_MIN_WEIGHT_BYTES
+            and 5 <= rows <= MAX_ROWS
+        ):
+            if rows <= 8:
+                rows_per_group, rps = rows, 2
+            else:
+                self.padding = 0
+                self.template = [
+                    ("T", x.dtype),
+                    ("K_SIZE", k),
+                    ("N_SIZE", n),
+                    ("ROWS", rows),
+                    ("RPS", 4),
+                ]
+                self.grid = (32, 4, n // 4)
+                self.threadgroup = (32, 4, 1)
+                self.output_shapes = [(rows, n)]
+                try:
+                    self.kernel = _staged_vocab_kernel()
+                    if self._verified(linear, self.kernel, "staged_vocab"):
+                        return
+                except RuntimeError as error:
+                    if "Unable to build metal library from source" not in str(error):
+                        raise
+                    logger.warning("Q8 vocabulary tile failed to compile: %s", error)
+
         self.padding = -rows % rows_per_group
         padded_rows = rows + self.padding
         self.kernel = _kernel(bits, group_size, fast)
@@ -534,45 +648,41 @@ class _Plan:
             2 * (padded_rows // rows_per_group),
             (n + 2 * rps - 1) // (2 * rps),
         )
+        self.threadgroup = (32, 2, 1)
         self.output_shapes = [(padded_rows, n)]
-        self.output_dtypes = [x.dtype]
-        self.bias = "bias" in linear
         if fast and rows_per_group > 1 and unrolled_tile_ok(bits, rps, rows_per_group):
             unrolled = _kernel(bits, group_size, True, True)
-            shape = (
-                "single",
-                bits,
-                group_size,
-                k,
-                n,
-                rows_per_group,
-                rps,
-                x.dtype,
-            )
-            probe_grid = (32, 2, self.grid[2])
-            probe_shapes = [(rows_per_group, n)]
-
-            def run(probe):
-                return unrolled(
-                    inputs=[probe, linear.weight, linear.scales, linear.biases],
-                    template=self.template,
-                    grid=probe_grid,
-                    threadgroup=(32, 2, 1),
-                    output_shapes=probe_shapes,
-                    output_dtypes=self.output_dtypes,
-                )
-
-            if unrolled_tile_verified(
-                shape,
-                run,
-                [(linear.weight, linear.scales, linear.biases)],
-                bits,
-                group_size,
-                rows_per_group,
-                k,
-                x.dtype,
-            ):
+            if self._verified(linear, unrolled, "single"):
                 self.kernel = unrolled
+
+    def _verified(self, linear, kernel, kind):
+        values = dict(self.template)
+        rows = values["ROWS"]
+        k, n = values["K_SIZE"], values["N_SIZE"]
+        bits, group_size = linear.bits, linear.group_size
+        dtype = values["T"]
+        shape = (kind, bits, group_size, k, n, rows, values["RPS"], dtype)
+
+        def run(probe):
+            return kernel(
+                inputs=[probe, linear.weight, linear.scales, linear.biases],
+                template=self.template,
+                grid=(32, self.threadgroup[1], self.grid[2]),
+                threadgroup=self.threadgroup,
+                output_shapes=[(rows, n)],
+                output_dtypes=self.output_dtypes,
+            )
+
+        return unrolled_tile_verified(
+            shape,
+            run,
+            [(linear.weight, linear.scales, linear.biases)],
+            bits,
+            group_size,
+            rows,
+            k,
+            dtype,
+        )
 
 
 def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
@@ -614,13 +724,13 @@ def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
         inputs=[flat, linear.weight, linear.scales, linear.biases],
         template=plan.template,
         grid=plan.grid,
-        threadgroup=(32, 2, 1),
+        threadgroup=plan.threadgroup,
         output_shapes=plan.output_shapes,
         output_dtypes=plan.output_dtypes,
     )[0]
     if plan.padding:
         y = y[:rows]
-    if plan.bias:
+    if "bias" in linear:
         y = y + linear["bias"]
     return y.reshape(*lead, -1)
 

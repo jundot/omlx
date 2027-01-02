@@ -1445,10 +1445,10 @@ _U2_EPILOGUE = """    float gate = 1.0f / (1.0f + metal::exp(-acc));
     v += simd_shuffle_down(v, 1);
     v += simd_shuffle_down(v, 2);
     if (s == 0) mixed[(size_t)r * H + h] = T(v / float(HC));
-    if (inj_thread) inj[(size_t)r * HC + int(t)] = injv;
+    if (inj_thread) inj[(size_t)r * HC + t] = injv;
 """
 _U2_ACT_COMBINE = """        v = v / float(HC);
-        acts[i] = T(v / (1.0f + metal::exp(-v)));
+        acts[u] = T(v / (1.0f + metal::exp(-v)));
 """
 _U2_INJ_COMBINE = """        v = v / float(HC);
         injv = T(2.0f / (1.0f + metal::exp(-v)));
@@ -1460,7 +1460,15 @@ _NDN_INV = "    const float inv = metal::rsqrt(tot / float(H) + e);\n"
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "bits,rows,group_size,gpu_class",
-    [(4, 1, 32, "d"), (5, 3, 64, "d"), (6, 16, 64, "s"), (8, 3, 32, "s")],
+    [
+        (4, 1, 32, "d"),
+        (5, 3, 64, "d"),
+        (6, 16, 64, "s"),
+        (8, 3, 32, "s"),
+        (8, 2, 64, "d"),
+        (8, 3, 64, "d"),
+        (8, 4, 64, "d"),
+    ],
 )
 def test_two_launch_decode_keeps_three_launch_fp32_sums(
     bits, rows, group_size, gpu_class, monkeypatch
@@ -1620,11 +1628,12 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
     chunks = hc_fused._up_chunks(bits, LOWRANK)
     threads = chunks * (hc_fused._V2_UP_THREADS // chunks)
     outputs = hc_fused._up_outputs(rows)
+    tile = rows if bits == 8 and gpu_class == "d" else 1
     up2_probe = _probe(
         _probe(
             _probe(hc_fused._U2_SOURCE, _U2_EPILOGUE, store_acc),
             _U2_ACT_COMBINE,
-            "        if (threadgroup_position_in_grid.y == 0) sums[(size_t)r * PR + i] = v;\n"
+            "        if (threadgroup_position_in_grid.y == 0) sums[(size_t)(row0 + u / R) * PR + i] = v;\n"
             + _U2_ACT_COMBINE,
         ),
         _U2_INJ_COMBINE,
@@ -1638,8 +1647,14 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
         source=up2_probe,
     )(
         inputs=[normed, parts, up.weight, up.scales, up.biases],
-        template=[*up_template, ("INJ", 1), ("NO", outputs), ("TGS", threads)],
-        grid=(threads, WIDTH // outputs, rows),
+        template=[
+            *up_template,
+            ("INJ", 1),
+            ("NO", outputs),
+            ("TGS", threads),
+            ("MR", tile),
+        ],
+        grid=(threads, WIDTH // outputs, rows // tile),
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, WIDTH), (rows, HC), (rows, LOWRANK + HC)],
         output_dtypes=[mx.float32, mx.bfloat16, mx.float32],
@@ -1994,3 +2009,37 @@ def test_live_window_rows_keep_verify_bits(live, with_write):
     if get_apple_gpu_generation() >= 15:
         for a, b in zip(run(live), want, strict=True):
             assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live_first", [True, False])
+def test_q8_up_mix_preserves_the_live_prefix(monkeypatch, live_first):
+    monkeypatch.setattr(hc_fused, "_VALIDATED", set())
+    monkeypatch.setattr(hc_fused, "_gpu_class", lambda: "d")
+    mx.random.seed(932)
+    module = _module(8)
+    x = mx.random.normal((1, 4, WIDTH)).astype(mx.bfloat16)
+    branch = mx.random.normal((1, 4, HIDDEN)).astype(mx.bfloat16)
+    gate = mx.random.normal((1, 4, HC)).astype(mx.bfloat16)
+    serial = [
+        hc_fused.fused_forward(
+            module,
+            x[:, i : i + 1],
+            write=(branch[:, i : i + 1], gate[:, i : i + 1]),
+        )
+        for i in range(4)
+    ]
+    want = [mx.concatenate(parts, axis=1) for parts in zip(*serial, strict=True)]
+    mx.eval(want)
+    for partial in (live_first, not live_first):
+        if partial:
+            with live_rows.window(mx.array([2], dtype=mx.uint32), 4):
+                got = hc_fused.fused_forward(module, x, write=(branch, gate))
+        else:
+            got = hc_fused.fused_forward(module, x, write=(branch, gate))
+        assert got is not None
+        rows = 2 if partial else 4
+        for left, right in zip(got, want, strict=True):
+            assert mx.array_equal(
+                left[:, :rows].view(mx.uint16), right[:, :rows].view(mx.uint16)
+            ).item()

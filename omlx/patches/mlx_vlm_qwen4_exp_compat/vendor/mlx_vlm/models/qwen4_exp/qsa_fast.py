@@ -10,6 +10,7 @@ use mlx-vlm's general implementation.
 from __future__ import annotations
 
 import functools
+import logging
 import math
 import threading
 from collections.abc import Callable
@@ -82,7 +83,7 @@ def _native_causal_query_chunk(key_tokens: int) -> int:
 # Tests set _DECODE_SELECT_DISABLED to compare against the MLX ops.
 _DECODE_SELECT_DISABLED = False
 _DECODE_SELECT_THREADS = 1024
-# Keys held per thread; larger block banks keep the MLX ops.
+# A selection bit per key. The separate score pass allows a two-word mask.
 _DECODE_SELECT_MAX_PER_THREAD = 32
 _DECODE_SELECT_KERNELS: dict[str, object] = {}
 _DECODE_SELECT_VALIDATED: set[tuple] = set()
@@ -173,77 +174,66 @@ _DECODE_SELECT_ROWS_PROLOGUE = r"""
     }
 """
 
-_DECODE_SELECT_SCORES_ROWS_PROLOGUE = r"""
-    constexpr uint TG = 1024;
+# Score independently across pooled blocks. Only radix selection needs
+# a whole row in one threadgroup, including the tie at the cutoff.
+_DECODE_SCORE_ORDER = r"""
     const uint row = threadgroup_position_in_grid.y;
     const uint rows = uint(iq_shape[2]);
+    const uint e = thread_position_in_grid.x;
+    const uint blocks = uint(pk_shape[1]);
+    if (e >= blocks) return;
+
+    float acc[H] = {};
+    const device T* kp = pk + size_t(e) * uint(D_IDX);
+    for (uint d = 0; d < uint(D_IDX); ++d) {
+        const float kv = float(kp[d]);
+        for (uint h = 0; h < H; ++h) {
+            acc[h] += kv * float(iq[(h * rows + row) * uint(D_IDX) + d]);
+        }
+    }
+    float total = 0.0f;
+    for (uint h = 0; h < H; ++h) {
+        const float v = acc[h];
+        total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+    }
+    order[size_t(row) * blocks + e] = qsa_order_key(metal::precise::divide(total, divisor[0]));
+"""
+
+_DECODE_SELECT_ORDER_PROLOGUE = r"""
+    constexpr uint TG = 1024;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint rows = uint(order_shape[0]);
     const uint past = uint(past_len[0]);
     const uint key_tokens = past + row + 1u;
     const uint n = key_tokens / uint(R);
     const uint tail = key_tokens - n * uint(R);
     const uint n_last = past + rows;
-    const float div = divisor[0];
+    const uint blocks = uint(order_shape[1]);
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    threadgroup float tq[H * D_IDX];
     threadgroup atomic_uint hist[256];
     threadgroup uint decided[2];
     threadgroup uint sg_counts[PER][TG / 32];
 
-    for (uint idx = tid; idx < uint(H * D_IDX); idx += TG) {
-        const uint h = idx / uint(D_IDX);
-        const uint d = idx % uint(D_IDX);
-        tq[idx] = float(iq[(h * rows + row) * uint(D_IDX) + d]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
 
+_DECODE_SELECT_ORDER_KEYS = r"""
     uint keys[PER];
     for (uint j = 0; j < PER; ++j) {
         const uint e = j * TG + tid;
-        if (e < n) {
-            float acc[H];
-            for (uint h = 0; h < H; ++h) {
-                acc[h] = 0.0f;
-            }
-            const device T* kp = pk + size_t(e) * uint(D_IDX);
-            for (uint d = 0; d < uint(D_IDX); ++d) {
-                const float kv = float(kp[d]);
-                for (uint h = 0; h < H; ++h) {
-                    acc[h] += kv * tq[h * uint(D_IDX) + d];
-                }
-            }
-            float total = 0.0f;
-            for (uint h = 0; h < H; ++h) {
-                const float v = acc[h];
-                total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
-            }
-            keys[j] = qsa_order_key(metal::precise::divide(total, div));
-        } else {
-            keys[j] = 0u;
-        }
+        keys[j] = e < n ? order[size_t(row) * blocks + e] : 0u;
     }
 """
 
-_DECODE_SELECT_RADIX_CORE = r"""
-    // Radix-select the K-th largest key, eight bits per pass from the top:
-    // `prefix` holds the decided high bits, `remaining` how many of the keys
-    // sharing them are still to be selected.
-    uint prefix = 0;
-    uint remaining = K;
-    for (uint pass = 0; pass < 4; ++pass) {
-        const uint shift = 24 - 8 * pass;
+_RADIX_CLEAR = r"""
         if (tid < 256) {
             atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = 0; j < PER; ++j) {
-            const uint e = j * TG + tid;
-            if (e < n && (pass == 0 || (keys[j] >> (shift + 8)) == prefix)) {
-                atomic_fetch_add_explicit(
-                    &hist[(keys[j] >> shift) & 255u], 1u, memory_order_relaxed);
-            }
-        }
+"""
+
+_RADIX_DECIDE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
             // Lane l owns digits 8l..8l+7; find the digit where the count of
@@ -270,8 +260,88 @@ _DECODE_SELECT_RADIX_CORE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix = decided[0];
         remaining = decided[1];
-    }
+"""
 
+_DECODE_SELECT_RADIX_PASSES = (
+    r"""
+    // Radix-select the K-th largest key, eight bits per pass from the top:
+    // `prefix` holds the decided high bits, `remaining` how many of the keys
+    // sharing them are still to be selected.
+    uint prefix = 0;
+    uint remaining = K;
+    for (uint pass = 0; pass < 4; ++pass) {
+        const uint shift = 24 - 8 * pass;
+"""
+    + _RADIX_CLEAR
+    + r"""
+        for (uint j = 0; j < PER; ++j) {
+            const uint e = j * TG + tid;
+            if (e < n && (pass == 0 || (keys[j] >> (shift + 8)) == prefix)) {
+                atomic_fetch_add_explicit(
+                    &hist[(keys[j] >> shift) & 255u], 1u, memory_order_relaxed);
+            }
+        }
+"""
+    + _RADIX_DECIDE
+    + r"""
+    }
+"""
+)
+
+# The K-th column maximum (truncated down to 16 high bits) cannot exceed
+# the K-th key in the whole row. Keep ties, including zero and NaN keys.
+_DECODE_SELECT_BOUNDED_PASSES = (
+    r"""
+    static_assert(K <= TG && PER == 64, "one maximum per lane");
+    const device uint* bank = order + size_t(row) * blocks;
+    uint high = 0;
+    for (uint e = tid; e < n; e += TG) {
+        high = max(high, bank[e]);
+    }
+    uint prefix = 0;
+    uint remaining = K;
+    ulong candidates = 0;
+    for (uint pass = 0; pass < 6; ++pass) {
+        const uint digit = pass < 2 ? pass : pass - 2;
+        const uint shift = 24 - 8 * digit;
+        if (pass == 2) {
+            const uint bound = prefix << 16;
+            for (uint j = 0, e = tid; e < n; ++j, e += TG) {
+                candidates |= ulong(bank[e] >= bound) << j;
+            }
+            prefix = 0;
+            remaining = K;
+        }
+"""
+    + _RADIX_CLEAR
+    + r"""
+        if (pass < 2) {
+            if (digit == 0 || (high >> (shift + 8)) == prefix) {
+                atomic_fetch_add_explicit(
+                    &hist[(high >> shift) & 255u], 1u, memory_order_relaxed);
+            }
+        } else {
+            ulong active = candidates;
+            while (active) {
+                const uint j = ctz(active);
+                active &= active - 1;
+                const uint v = bank[j * TG + tid];
+                if (digit == 0 || (v >> (shift + 8)) == prefix) {
+                    atomic_fetch_add_explicit(
+                        &hist[(v >> shift) & 255u], 1u, memory_order_relaxed);
+                } else {
+                    candidates &= ~(1ul << j);
+                }
+            }
+        }
+"""
+    + _RADIX_DECIDE
+    + r"""
+    }
+"""
+)
+
+_DECODE_SELECT_HITS = r"""
     // Keys equal to the threshold tie. The stable sort puts the highest-index
     // ties last, so the lowest `skip` of them stay unselected.
     const uint threshold = prefix;
@@ -281,16 +351,17 @@ _DECODE_SELECT_RADIX_CORE = r"""
     // Bit j of `hits`: block j * TG + tid is selected. Ties rank by block
     // index: chunk j holds blocks [j * TG, (j + 1) * TG), and the simdgroups'
     // tie counts of every chunk meet in threadgroup memory at once.
-    uint hits = 0;
+    using Bits = metal::conditional_t<(PER > 32), ulong, uint>;
+    Bits hits = 0;
     if (skip == 0) {
         for (uint j = 0; j < PER; ++j) {
-            hits |= uint(j * TG + tid < n && keys[j] >= threshold) << j;
+            hits |= Bits(j * TG + tid < n && keys[j] >= threshold) << j;
         }
     } else {
-        uint ties = 0;
+        Bits ties = 0;
         for (uint j = 0; j < PER; ++j) {
             const uint tie = uint(j * TG + tid < n && keys[j] == threshold);
-            ties |= tie << j;
+            ties |= Bits(tie) << j;
             const uint simd_ties = simd_sum(tie);
             if (lane == 0) {
                 sg_counts[j][sg] = simd_ties;
@@ -303,12 +374,13 @@ _DECODE_SELECT_RADIX_CORE = r"""
             const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
             const uint tie = (ties >> j) & 1u;
             const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
-            hits |= uint(j * TG + tid < n && (keys[j] > threshold || (tie && rank >= skip))) << j;
+            hits |= Bits(j * TG + tid < n && (keys[j] > threshold || (tie && rank >= skip))) << j;
             carry += simd_sum(v);
         }
     }
 """
 
+_DECODE_SELECT_RADIX_CORE = _DECODE_SELECT_RADIX_PASSES + _DECODE_SELECT_HITS
 _DECODE_SELECT_SOURCE = _DECODE_SELECT_PROLOGUE + _DECODE_SELECT_RADIX_CORE
 
 _DECODE_SELECT_ROWS_MASK_EPILOGUE = r"""
@@ -535,11 +607,11 @@ def _select_divisor(head_dim: int) -> mx.array:
     return divisor
 
 
-def _select_per_thread(blocks: int) -> int | None:
+def _select_per_thread(blocks: int, *, wide: bool = False) -> int | None:
     per_thread = 1
     while per_thread * _DECODE_SELECT_THREADS < blocks:
         per_thread *= 2
-    if per_thread > _DECODE_SELECT_MAX_PER_THREAD:
+    if per_thread > _DECODE_SELECT_MAX_PER_THREAD * (2 if wide else 1):
         return None
     return per_thread
 
@@ -698,7 +770,7 @@ def decode_block_selection_scores_masks(
     compress_ratio: int,
     block_topk: int,
 ) -> mx.array | None:
-    """Fused FP32 block scoring and top-k selection ``[rows, past_len + rows]``
+    """FP32 block scoring and top-k selection ``[rows, past_len + rows]``
     directly from 16-bit ``index_queries`` ``[1, heads, rows, head_dim]`` and
     ``pooled_keys`` ``[1, max_blocks, head_dim]``, or None."""
     if _DECODE_SELECT_DISABLED:
@@ -726,13 +798,16 @@ def decode_block_selection_scores_masks(
     need_blocks = (past_len + rows) // compress_ratio
     if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < need_blocks:
         return None
-    per_thread = _select_per_thread(need_blocks)
+    per_thread = _select_per_thread(need_blocks, wide=True)
     if per_thread is None:
         return None
     if not _fused_score_select_exact(index_queries.dtype, heads, head_dim):
         return None
+    bounded = per_thread == 64 and block_topk <= _DECODE_SELECT_THREADS
+    variant = "bounded" if bounded else "scores_mask_rows"
     signature = (
-        "scores_mask_rows",
+        variant,
+        live_rows.active(rows),
         index_queries.dtype,
         heads,
         head_dim,
@@ -743,33 +818,56 @@ def decode_block_selection_scores_masks(
     if signature in _DECODE_SELECT_FAILED:
         return None
     try:
-        kernel = _DECODE_SELECT_KERNELS.get("scores_mask_rows")
+        score = _DECODE_SELECT_KERNELS.get("score_order")
+        first_launch = score is None
+        if first_launch:
+            score = live_rows.kernel(
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
+                name="omlx_qwen4_qsa_decode_score_order",
+                input_names=["iq", "pk", "divisor"],
+                output_names=["order"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SCORE_ORDER,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["score_order"] = score
+        kernel = _DECODE_SELECT_KERNELS.get(variant)
         if kernel is None:
+            passes = (
+                _DECODE_SELECT_BOUNDED_PASSES + _DECODE_SELECT_ORDER_KEYS
+                if bounded
+                else _DECODE_SELECT_ORDER_KEYS + _DECODE_SELECT_RADIX_PASSES
+            )
             kernel = live_rows.kernel(
                 row="int(threadgroup_position_in_grid.y)",
                 rows=live_rows.grid_rows(1),
-                name="omlx_qwen4_qsa_decode_score_select_masks",
-                input_names=["iq", "pk", "divisor", "past_len"],
+                name="omlx_qwen4_qsa_decode_select_order_" + variant,
+                input_names=["order", "past_len"],
                 output_names=["masks"],
                 header=_DECODE_SELECT_HEADER,
-                source=_DECODE_SELECT_SCORES_ROWS_PROLOGUE
-                + _DECODE_SELECT_RADIX_CORE
+                source=_DECODE_SELECT_ORDER_PROLOGUE
+                + passes
+                + _DECODE_SELECT_HITS
                 + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
                 ensure_row_contiguous=True,
             )
-            _DECODE_SELECT_KERNELS["scores_mask_rows"] = kernel
-        past_array = mx.array([past_len], dtype=mx.int32)
-        result = kernel(
+            _DECODE_SELECT_KERNELS[variant] = kernel
+        order = score(
             inputs=[
                 index_queries,
                 pooled_keys[:, :need_blocks, :],
                 _select_divisor(head_dim),
-                past_array,
             ],
+            template=[("T", index_queries.dtype), ("H", heads), ("D_IDX", head_dim)],
+            grid=(-(-need_blocks // 128) * 128, rows, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, need_blocks)],
+            output_dtypes=[mx.uint32],
+        )[0]
+        result = kernel(
+            inputs=[order, mx.array([past_len], dtype=mx.int32)],
             template=[
-                ("T", index_queries.dtype),
-                ("H", heads),
-                ("D_IDX", head_dim),
                 ("K", block_topk),
                 ("R", compress_ratio),
                 ("PER", per_thread),
@@ -782,6 +880,12 @@ def decode_block_selection_scores_masks(
         if signature not in _DECODE_SELECT_VALIDATED:
             mx.eval(result)
             _DECODE_SELECT_VALIDATED.add(signature)
+            if first_launch:
+                logging.getLogger(__name__).info(
+                    "Qwen4 QSA parallel block scoring active (rows=%d, blocks=%d)",
+                    rows,
+                    need_blocks,
+                )
         return result
     except Exception as error:
         _DECODE_SELECT_FAILED[signature] = str(error)
@@ -1403,6 +1507,174 @@ def masked_decode_sdpa_rows(
         return output
     except Exception:
         _DECODE_SDPA_DISABLED = True
+        return None
+
+
+# MLX's BF16 GemvWide consumes two four-value vectors per lane at D=256.
+# Keep its halving reduction and round the score before precise softmax.
+_HEAD_QK = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint pos = thread_position_in_grid.y;
+    const uint head = threadgroup_position_in_grid.z;
+    const uint n = keys_shape[2];
+    if (pos >= n) return;
+
+    bool active[R];
+    bool any_active = false;
+    for (int r = 0; r < R; ++r) {
+        active[r] = mask[r * n + pos];
+        any_active |= active[r];
+    }
+
+    float4 lo = 0, hi = 0;
+    if (any_active) {
+        const device T* k = keys + (head / 12) * keys_strides[1] + pos * keys_strides[2];
+        const device vec<T, 4>* ptr = (const device vec<T, 4>*)k;
+        lo = float4(ptr[lane]);
+        hi = float4(ptr[lane + 32]);
+    }
+    for (int r = 0; r < R; ++r) {
+        float score = -INFINITY;
+        if (active[r]) {
+            const device T* q = queries + head * queries_strides[1] + r * queries_strides[2];
+            const device vec<T, 4>* ptr = (const device vec<T, 4>*)q;
+            score = dot(lo, float4(ptr[lane])) + dot(hi, float4(ptr[lane + 32]));
+            for (uint offset = 16; offset; offset >>= 1) {
+                score += simd_shuffle_down(score, offset);
+            }
+        }
+        if (lane == 0) scores[(head * R + r) * n + pos] = T(score);
+    }
+"""
+
+# Match Steel's unaligned K tile first, then visit the aligned prefix in
+# order. A four-token QSA block can be empty, full or a causal prefix.
+_HEAD_PV = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint col = threadgroup_position_in_grid.x * 8;
+    const uint head = threadgroup_position_in_grid.y * 2;
+    const uint n = values_shape[2];
+    const uint y = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint x = (lane & 1) * 2 + ((lane >> 1) & 4);
+    const device T* v = values + (head / 12) * values_strides[1] + col + x;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const uint full = n - n % 16;
+    for (int base = -256; base < int(full); base += 256) {
+        const uint start = base < 0 ? full : uint(base);
+        const uint stop = base < 0 ? n : full;
+        const uint pos = start + 8 * lane;
+        bool active = false;
+        for (uint r = 0; r < R; ++r) {
+            active |= (pos < stop && mask[r * n + pos])
+                || (pos + 4 < stop && mask[r * n + pos + 4]);
+        }
+        uint tiles = uint(uint64_t(simd_ballot(active)));
+        while (tiles) {
+            const uint j = start + 8 * ctz(tiles);
+            tiles &= tiles - 1;
+            simdgroup_float8x8 a, b;
+            for (uint t = 0; t < 2; ++t) {
+                a.thread_elements()[t] = y < R * 2 && j + x + t < n
+                    ? float(probs[(head * R + y) * n + j + x + t]) : 0.0f;
+                b.thread_elements()[t] = j + y < n
+                    ? float(v[(j + y) * values_strides[2] + t]) : 0.0f;
+            }
+            simdgroup_multiply_accumulate(acc, a, b, acc);
+        }
+    }
+    if (y < R * 2) {
+        for (uint t = 0; t < 2; ++t) {
+            out[(head * R + y) * 256 + col + x + t] = T(acc.thread_elements()[t]);
+        }
+    }
+"""
+
+
+@functools.cache
+def _head_kernels():
+    return (
+        mx.fast.metal_kernel(
+            name="omlx_qwen4_mtp_qk",
+            input_names=["queries", "keys", "mask"],
+            output_names=["scores"],
+            source=_HEAD_QK,
+            ensure_row_contiguous=False,
+        ),
+        mx.fast.metal_kernel(
+            name="omlx_qwen4_mtp_pv",
+            input_names=["probs", "values", "mask"],
+            output_names=["out"],
+            source=_HEAD_PV,
+            header="#include <metal_simdgroup_matrix>\n",
+            ensure_row_contiguous=False,
+        ),
+    )
+
+
+_HEAD_VERIFIED: dict[tuple, bool] = {}
+
+
+def mtp_sparse_sdpa(queries, keys, values, mask, scale):
+    """Attend an embedded head's three or four committed rows with a QSA mask."""
+    rows, n = queries.shape[2], keys.shape[2]
+    if not (
+        _gpu_class() == "d"
+        and rows in (3, 4)
+        and queries.shape == (1, 24, rows, 256)
+        and keys.shape == values.shape == (1, 2, n, 256)
+        and queries.dtype == keys.dtype == values.dtype == mx.bfloat16
+        and mask.shape == (1, 1, rows, n)
+        and mask.dtype == mx.bool_
+    ):
+        return None
+
+    signature = (rows, n % 16 != 0)
+    if _HEAD_VERIFIED.get(signature) is False:
+        return None
+    try:
+        qk, pv = _head_kernels()
+        mask = mx.contiguous(mask)
+        template = [("T", queries.dtype), ("R", rows)]
+        scores = qk(
+            inputs=[queries * scale, keys, mask],
+            template=template,
+            grid=(32, -(-n // 8) * 8, 24),
+            threadgroup=(32, 8, 1),
+            output_shapes=[(1, 24, rows, n)],
+            output_dtypes=[queries.dtype],
+        )[0]
+        output = pv(
+            inputs=[mx.softmax(scores, axis=-1, precise=True), values, mask],
+            template=template,
+            grid=(1024, 12, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[queries.shape],
+            output_dtypes=[queries.dtype],
+        )[0]
+        if signature not in _HEAD_VERIFIED:
+            with _DECODE_SDPA_LOCK:
+                if signature in _HEAD_VERIFIED:
+                    return output if _HEAD_VERIFIED[signature] else None
+                expected = mx.fast.scaled_dot_product_attention(
+                    queries, keys, values, mask=mask, scale=scale
+                )
+                exact = mx.array_equal(output.view(mx.uint16), expected.view(mx.uint16))
+                _HEAD_VERIFIED[signature] = exact.item()
+                if not _HEAD_VERIFIED[signature]:
+                    logging.getLogger(__name__).warning(
+                        "Qwen4 MTP sparse attention mismatch for %d rows, using MLX",
+                        rows,
+                    )
+                    return expected
+                logging.getLogger(__name__).info(
+                    "Qwen4 MTP sparse attention active (rows=%d, keys=%d)", rows, n
+                )
+        return output
+    except RuntimeError as error:
+        logging.getLogger(__name__).warning(
+            "Qwen4 MTP attention unavailable: %s", error
+        )
+        _HEAD_VERIFIED[signature] = False
         return None
 
 

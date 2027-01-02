@@ -92,6 +92,7 @@ from .qsa_fast import (
     indexer_products,
     masked_decode_sdpa,
     masked_decode_sdpa_rows,
+    mtp_sparse_sdpa,
     pool_completed_index_keys,
 )
 from . import attn_fused, hc_fused, qsa_nax, qsa_rows, qsa_verify
@@ -2582,6 +2583,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.head_dim, eps=config.rms_norm_eps, cache_scale=True
         )
         self.indexer = Qwen4ExpQSAIndexer(config, self.rotary_emb)
+        self._is_mtp_head = getattr(config, "_is_mtp_head", False)
 
     def _gathered_text_prefill_eligible(
         self,
@@ -3840,7 +3842,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if (
             qsa_mask is not None
             and mask is qsa_mask
-            and x.shape[:2] == (1, 1)
+            and x.shape[0] == 1
+            and (
+                x.shape[1] == 1
+                or (
+                    self._is_mtp_head
+                    and not target_verify
+                    and x.shape[1] in (3, 4)
+                    and self.indexer.compress_ratio == 4
+                )
+            )
             and type(cache) is QSAKVCache
             and position_embeddings is None
         ):
@@ -4232,8 +4243,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         cache: QSAKVCache,
         position_ids: Optional[mx.array],
     ) -> mx.array:
-        """``Qwen3_5Attention.__call__`` for one QSA-masked decode row, with an
-        SDPA that visits only the selected keys (same bits as MLX's)."""
+        """Masked SDPA for one decode row or an embedded head history fold."""
 
         batch, length, _ = x.shape
         queries, keys, values, gate, mask = self._prepare_projected_qkv(
@@ -4245,7 +4255,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             None,
             mask,
         )
-        output = masked_decode_sdpa(queries, keys, values, mask, self.scale)
+        if length == 1:
+            output = masked_decode_sdpa(queries, keys, values, mask, self.scale)
+        else:
+            output = mtp_sparse_sdpa(queries, keys, values, mask, self.scale)
         if output is None:
             output = q35_language.scaled_dot_product_attention(
                 queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -7121,6 +7134,7 @@ class Qwen4ExpMTPModule(nn.Module):
             full_attention_interval=1,
             ple_layer_ids=[],
         )
+        layer_config._is_mtp_head = True
         self.layers = [Qwen4ExpDecoderLayer(layer_config, layer_idx=0)]
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(
             layer_config,

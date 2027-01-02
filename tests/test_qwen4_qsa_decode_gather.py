@@ -3307,3 +3307,99 @@ def test_qsa_generation_batch_filter_to_singleton_unwraps_and_matches(
         )
         assert mx.array_equal(got, want).item()
     assert survivor.offset == reference.offset == 84
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize(
+    ("past", "tied", "live"),
+    [
+        (4094, True, 3),
+        (63095, False, 4),
+        (131073, True, 2),
+        (261987, False, 4),
+        (262143, True, 3),
+    ],
+)
+def test_qsa_score_order_matches_each_causal_prefix(past, tied, live):
+    mx.random.seed(1047)
+    rows = 4
+    blocks = (past + rows) // RATIO
+    queries = mx.random.normal((1, 4, rows, HEAD_DIM)).astype(mx.bfloat16)
+    pool = mx.random.normal((1, blocks + 2, HEAD_DIM)).astype(mx.bfloat16)
+    if tied:
+        pool = mx.tile(pool[:, :17], (1, (blocks + 16) // 17, 1))
+    expected = []
+    for i in range(rows):
+        n = past + i + 1
+        scores = qsa_fast.indexer_products(queries[:, :, i], pool[:, : n // RATIO])
+        row = _official_mask(scores[:, :, None], n).reshape(-1)
+        expected.append(mx.pad(row, [(0, rows - i - 1)]))
+    reference = mx.stack(expected)
+    args = dict(head_dim=HEAD_DIM, past_len=past, compress_ratio=RATIO, block_topk=TOPK)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), rows):
+        partial = qsa_fast.decode_block_selection_scores_masks(queries, pool, **args)
+    assert mx.array_equal(_require_selection(partial)[:live], reference[:live]).item()
+    actual = qsa_fast.decode_block_selection_scores_masks(queries, pool, **args)
+    assert mx.array_equal(_require_selection(actual), reference).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize(("rows", "n"), [(3, 4101), (4, 4111), (4, 16384)])
+def test_mtp_history_attention_preserves_the_partial_gemm_tile(monkeypatch, rows, n):
+    if qsa_fast._gpu_class() != "d":
+        pytest.skip("requires desktop GPU layout")
+    monkeypatch.setattr(qsa_fast, "_HEAD_VERIFIED", {})
+    mx.random.seed(861 + n)
+    dtype = mx.bfloat16
+    q = mx.random.normal((1, rows, 24, 256)).astype(dtype).transpose(0, 2, 1, 3)
+    k = mx.random.normal((1, 2, n + 8, 256)).astype(dtype)[:, :, :n]
+    v = mx.random.normal((1, 2, n + 8, 256)).astype(dtype)[:, :, :n]
+    pos = mx.arange(n)
+    ends = mx.arange(n - rows + 1, n + 1)[:, None]
+    allowed = mx.random.uniform(shape=(rows, n // 4 + 1)) < 0.33
+    mask = (mx.repeat(allowed, 4, axis=-1)[:, :n] | (pos // 4 == ends // 4)) & (
+        pos < ends
+    )
+    mask = mask[None, None]
+    for queries in (q, q * 2):
+        want = mx.fast.scaled_dot_product_attention(
+            queries, k, v, mask=mask, scale=0.0625
+        )
+        got = qsa_fast.mtp_sparse_sdpa(queries, k, v, mask, 0.0625)
+        assert got is not None
+        assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize(
+    ("past", "rows", "extra_mask"),
+    [(4095, 3, False), (4096, 4, False), (4093, 3, True)],
+)
+def test_mtp_history_attention_preserves_index_and_next_token(
+    monkeypatch, past, rows, extra_mask
+):
+    config, attention, (reference, cache) = _attention_and_caches(past)
+    head = language.Qwen4ExpMTPModule(config).layers[0].self_attn
+    head.set_dtype(mx.bfloat16)
+    head.update(attention.parameters())
+    x = mx.random.normal((1, rows, config.hidden_size)).astype(mx.bfloat16)
+    following = mx.random.normal((1, 1, config.hidden_size)).astype(mx.bfloat16)
+    pos = mx.arange(past, past + rows)[None]
+    mask = "causal"
+    if extra_mask:
+        # A per-token user mask can remove the first key of a visible block.
+        mask = (mx.arange(past + rows) % 4 != 0)[None, None, None, :]
+    record = Mock(wraps=language.mtp_sparse_sdpa)
+    monkeypatch.setattr(language, "mtp_sparse_sdpa", record)
+    expected = attention(x, mask=mask, cache=reference, position_ids=pos)
+    assert record.call_count == 0
+    actual = head(x, mask=mask, cache=cache, position_ids=pos)
+    assert record.call_count == (0 if extra_mask else 1)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+    for left, right in zip(cache.state, reference.state, strict=True):
+        assert mx.array_equal(left.view(mx.uint8), right.view(mx.uint8)).item()
+    next_pos = mx.array([[past + rows]])
+    actual = head(following, cache=cache, position_ids=next_pos)
+    expected = attention(following, cache=reference, position_ids=next_pos)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+    assert cache.offset == reference.offset == past + rows + 1
