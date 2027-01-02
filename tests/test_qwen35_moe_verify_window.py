@@ -18,6 +18,7 @@ import omlx.patches.qwen35_moe_routed_decode as routed
 from omlx.custom_kernels import matrix_rows_qmm
 from omlx.patches import live_rows, qwen35_verify_qmm
 from omlx.patches import qwen35_moe_router as router
+from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -655,7 +656,10 @@ def test_row_exact_windows_and_odd_widths_keep_the_one_row_kernels(
         (True, 17, 512, 256, True, True, True),
         (True, 17, 321, 384, False, False, False),
         (False, 15, 24, 256, False, False, True),
-        (False, 16, 24, 256, False, False, False),
+        (False, 16, 15, 256, False, False, False),
+        (False, 16, 16, 256, True, True, True),
+        (False, 16, 512, 256, True, True, True),
+        (False, 16, 513, 256, False, False, False),
     ],
 )
 def test_grouped_rows_run_where_they_are_faster(
@@ -668,6 +672,43 @@ def test_grouped_rows_run_where_they_are_faster(
     assert grouped.beats_stock_kernels(rows, experts) is verify
     assert grouped.beats_stock_kernels(rows, experts, sampled=True) is sampled
     assert grouped.beats_stock_kernels(rows, experts, prompt=True) is prompt
+
+
+def test_m4_runs_the_down_projections_in_their_own_launch(monkeypatch, engaged):
+    monkeypatch.setattr(grouped, "is_nax_available", lambda: False)
+    monkeypatch.setattr(grouped, "get_apple_gpu_generation", lambda: 16)
+    make_tiles, _, *others = grouped._kernels(False)
+    monkeypatch.setattr(grouped, "_kernels", lambda nax: (make_tiles, None, *others))
+    block = _block(24, bits=4, hidden=2048, inter=512, top_k=8)
+    x = _inputs(16, 1, hidden=2048)
+    got, one = _verify(block, x, window=True, row_exact=False), _serial(block, x)
+    want = _fp32_block(block, x[0])
+    assert mx.linalg.norm(got[0] - want) < 1.1 * mx.linalg.norm(one[0] - want)
+    assert not engaged
+
+
+@pytest.mark.parametrize("norm_topk_prob", [False, True])
+def test_m4_grouped_prefill_preserves_router_weights(monkeypatch, norm_topk_prob):
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language
+
+    monkeypatch.setattr(grouped, "is_nax_available", lambda: False)
+    for module in (grouped, matrix_rows_qmm):
+        monkeypatch.setattr(module, "get_apple_gpu_generation", lambda: 16)
+    monkeypatch.setattr(
+        language, "routed_nax_moe", lambda *_: pytest.fail("expected grouped prefill")
+    )
+    block = _block(24, bits=4, hidden=2048, inter=512, top_k=8)
+    monkeypatch.setattr(block, "norm_topk_prob", norm_topk_prob)
+    weight = mx.zeros_like(block.gate.weight)
+    weight[:block.top_k, 0] = 2
+    monkeypatch.setitem(block.gate, "weight", weight)
+    x = _inputs(16, 1, hidden=2048)
+    x[..., 0] = 1
+
+    got = language._prefill_moe(block, x).astype(mx.float32)
+    want = block(x).astype(mx.float32)
+    assert (mx.linalg.norm(got - want) / mx.linalg.norm(want)).item() < 0.03
 
 
 @pytest.mark.parametrize("cores,rows", [(40, 8), (80, 10)])
