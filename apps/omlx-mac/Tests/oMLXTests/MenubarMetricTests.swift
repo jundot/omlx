@@ -363,7 +363,6 @@ final class MenubarVisibilityWatcherTests: XCTestCase {
     func testAlertStaysOpenWithoutAModalSessionUntilAButtonIsClicked() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         defer { NSStatusBar.system.removeStatusItem(item) }
-        let watcher = MenubarVisibilityWatcher(initial: item) { item }
         let alert = NSAlert()
         for title in ["First", "Second", "Third", "Fourth"] {
             alert.addButton(withTitle: title)
@@ -371,7 +370,8 @@ final class MenubarVisibilityWatcherTests: XCTestCase {
 
         var responses: [Int] = []
         for button in alert.buttons {
-            watcher.present(alert) { responses.append($0.rawValue) }
+            MenubarVisibilityWatcher(initial: item) { item }
+                .present(alert) { responses.append($0.rawValue) }
             XCTAssertTrue(alert.window.isVisible)
             XCTAssertNil(NSApp.modalWindow)
             button.performClick(nil)
@@ -381,7 +381,6 @@ final class MenubarVisibilityWatcherTests: XCTestCase {
     }
 }
 
-/// Item frame and window bounds come from three 1504x846 displays side by side.
 final class MenubarFullScreenTests: XCTestCase {
     private let item = CGRect(x: 811, y: 816, width: 38, height: 30)
 

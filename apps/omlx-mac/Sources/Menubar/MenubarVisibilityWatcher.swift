@@ -26,8 +26,7 @@ final class MenubarVisibilityWatcher {
     private var didCheckOnce = false
     private var didRecreate = false
     private var didAlertOnce = false
-    private var openAlert: NSAlert?
-    private var alertResponse: ((NSApplication.ModalResponse) -> Void)?
+    private var finishAlert: ((NSApplication.ModalResponse) -> Void)?
 
     init(initial: NSStatusItem, recreate: @escaping () -> NSStatusItem) {
         self.statusItem = initial
@@ -89,8 +88,7 @@ final class MenubarVisibilityWatcher {
         menuBarVisible || !onScreen || underNotch
     }
 
-    /// `NSMenu.menuBarVisible()` stays true while another app's full-screen
-    /// Space hides the menu bar on the item's display.
+    // AppKit: menuBarVisible() stays true while another app's full-screen Space hides the menu bar.
     private func isUnderFullScreenApp() -> Bool {
         guard let window = statusItem?.button?.window,
               let primaryScreen = NSScreen.screens.first,
@@ -214,11 +212,13 @@ final class MenubarVisibilityWatcher {
         }
     }
 
-    /// Shows the alert without a modal session, which would block Quit and
-    /// every main-actor task, including the control socket, until dismissed.
+    // AppKit: runModal() inside a main-actor task blocks all other main-actor work until dismissed.
     func present(_ alert: NSAlert, onResponse: @escaping (NSApplication.ModalResponse) -> Void) {
-        openAlert = alert
-        alertResponse = onResponse
+        finishAlert = { [self] response in
+            alert.window.close()
+            finishAlert = nil
+            onResponse(response)
+        }
         for button in alert.buttons {
             button.target = self
             button.action = #selector(alertButtonClicked(_:))
@@ -230,11 +230,7 @@ final class MenubarVisibilityWatcher {
     }
 
     @objc private func alertButtonClicked(_ sender: NSButton) {
-        let onResponse = alertResponse
-        openAlert?.window.close()
-        openAlert = nil
-        alertResponse = nil
-        onResponse?(NSApplication.ModalResponse(rawValue: sender.tag))
+        finishAlert?(NSApplication.ModalResponse(rawValue: sender.tag))
     }
 
     /// No Auto-Fix here: the approval is fine, the menu bar is just full.
@@ -301,10 +297,6 @@ enum MenubarNotch {
 }
 
 enum MenubarFullScreen {
-    /// Normal-level windows sit below the menu bar, so one that fills the
-    /// item's spot means a full-screen Space has replaced the bar there.
-    /// `windows` comes from `CGWindowListCopyWindowInfo`, whose bounds
-    /// start at the top left of the primary screen.
     static func covers(
         itemFrame: CGRect,
         primaryScreenHeight: CGFloat,
