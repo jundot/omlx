@@ -584,14 +584,6 @@ def _hermetic_metal_release_accounting(monkeypatch):
             monkeypatch.setattr(module, "get_graphics_footprint", lambda: 0)
         if module is not None and hasattr(module, "get_graphics_footprint_compressed"):
             monkeypatch.setattr(module, "get_graphics_footprint_compressed", lambda: 0)
-        if module is not None and hasattr(module, "get_non_graphics_footprint"):
-            monkeypatch.setattr(
-                module,
-                "get_non_graphics_footprint",
-                lambda module=module: (
-                    module.get_phys_footprint() - module.get_graphics_footprint()
-                ),
-            )
     metal_sync = sys.modules.get("omlx.utils.metal_sync")
     if metal_sync is not None:
         metal_sync._residuals.clear()

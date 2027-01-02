@@ -19,11 +19,11 @@ struct OMLXDSATopKParams {
 #include "steel_dsa_indexer_score.h"
 #undef DSATopKParams
 
-#define instantiate_dsa_indexer_score(iname, itype, bm, bn, bk, wm, wn) \
+#define instantiate_dsa_indexer_score(iname, itype, otype, bm, bn, bk, wm, wn) \
   instantiate_kernel(                                                   \
       "steel_dsa_indexer_score_" #iname                                 \
       "_bm" #bm "_bn" #bn "_bk" #bk "_wm" #wm "_wn" #wn,              \
-      dsa_indexer_score, itype, bm, bn, bk, wm, wn)
+      dsa_indexer_score, itype, otype, bm, bn, bk, wm, wn)
 
 #define instantiate_qwen4_qsa_indexer_score(iname, itype, bm, bn, bk, wm, wn) \
   instantiate_kernel(                                                        \
@@ -48,8 +48,10 @@ struct OMLXDSATopKParams {
 // NOTE: a K-panel hoist (resident B tile across heads) was tried and
 // REVERTED: the 27KB threadgroup footprint collapses occupancy to 1
 // threadgroup/core (32KB budget) and costs ~18% despite the traffic saving.
-instantiate_dsa_indexer_score(float16, half, 64, 64, 16, 2, 2);
-instantiate_dsa_indexer_score(bfloat16, bfloat16_t, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(float16, half, half, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(bfloat16, bfloat16_t, bfloat16_t, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(float16_f32, half, float, 64, 64, 16, 2, 2);
+instantiate_dsa_indexer_score(bfloat16_f32, bfloat16_t, float, 64, 64, 16, 2, 2);
 
 // Qwen4 QSA scores use the same validated M3 Steel tile, but write fp32 after
 // reducing the fixed four heads. Keeping this in the existing metallib also
@@ -199,6 +201,10 @@ template <typename T, typename OutT, int HEADS, int DIM, int THREADS>
 
 // same-dtype scores (default: feeds the native 16-bit radix top-k) and fp32
 // scores (opt-in: selection then matches fp32 ground truth exactly).
+instantiate_dsa_decode_scores(float16, half, same, half, 16, 128, 256);
+instantiate_dsa_decode_scores(bfloat16, bfloat16_t, same, bfloat16_t, 16, 128, 256);
+instantiate_dsa_decode_scores(float16, half, f32, float, 16, 128, 256);
+instantiate_dsa_decode_scores(bfloat16, bfloat16_t, f32, float, 16, 128, 256);
 instantiate_dsa_decode_scores(float16, half, same, half, 32, 128, 256);
 instantiate_dsa_decode_scores(bfloat16, bfloat16_t, same, bfloat16_t, 32, 128, 256);
 instantiate_dsa_decode_scores(float16, half, f32, float, 32, 128, 256);

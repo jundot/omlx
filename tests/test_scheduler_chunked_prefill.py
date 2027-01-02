@@ -187,8 +187,9 @@ def test_prefill_interrupts_mtp_cost_timing(chunked):
 
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("other_engine", ["idle", "joins", "already running"])
-def test_flat_overhead_is_the_peak_of_a_chunk_that_ran_alone(
-    chunked, other_engine, monkeypatch
+@pytest.mark.parametrize("flat", [False, True])
+def test_prefill_sample_is_the_peak_of_a_chunk_that_ran_alone(
+    flat, chunked, other_engine, monkeypatch
 ):
     mb = 1024**2
 
@@ -201,7 +202,7 @@ def test_flat_overhead_is_the_peak_of_a_chunk_that_ran_alone(
         max_kv_cache_memory=1024 * mb, eviction_enabled=False
     )
     scheduler._prefill_min_chunk_tokens = 32
-    monkeypatch.setattr(MemoryMonitor, "uses_flat_overhead_accounting", lambda _: True)
+    monkeypatch.setattr(MemoryMonitor, "uses_flat_overhead_accounting", lambda _: flat)
     forward = type(model).__call__
 
     def leave_many_sizes_in_the_pool(self, *args, **kwargs):
@@ -214,6 +215,7 @@ def test_flat_overhead_is_the_peak_of_a_chunk_that_ran_alone(
     reset_peak_memory()
     active = mx.get_active_memory()
     allocate(300)
+    mx.clear_cache()
     request = _make_request("peak", n_tokens=33)
     with (
         patch("omlx.scheduler._sync_and_clear_cache"),
@@ -226,11 +228,14 @@ def test_flat_overhead_is_the_peak_of_a_chunk_that_ran_alone(
             cache = [SimpleNamespace(state=mx.array([0]))]
             scheduler._do_external_prefill(request, list(range(33)), cache)
 
-    overhead = scheduler._prefill_transient_tracker.flat_overhead_bytes_for(False)
+    tracker = scheduler._prefill_transient_tracker
+    sample = (
+        tracker.flat_overhead_bytes_for(False) if flat else tracker.last_delta_bytes
+    )
     if other_engine == "idle":
-        assert 144 * mb <= overhead < 160 * mb
+        assert 144 * mb <= sample < 160 * mb
     else:
-        assert overhead == 0
+        assert sample == 0
     assert get_peak_memory() - active >= 300 * mb
 
 

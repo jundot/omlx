@@ -608,6 +608,52 @@ class TestParserBackedThinkingBudgetWiring:
             closes.append(mx.argmax(budget(tokens, zeros)).item() == 200007)
         assert closes == forced
 
+    @pytest.mark.parametrize("tools", [None, [{"function": {"name": "run"}}]])
+    def test_muse_budget_close_lets_a_request_with_tools_pick_the_recipient(
+        self, tools
+    ):
+        to, run, to_self, to_user = 328, 10773, 19669, 76976
+        message, eom, start, assistant = 200023, 200007, 200022, 140680
+        answer = [start, assistant, to, to_user, message]
+        ids = {
+            "=self<|message|>": [to_self, message],
+            "<|eom|>": [eom],
+            "<|start|>assistant": answer[:2],
+            "<|start|>assistant to=user<|message|>": answer,
+        }
+        tokenizer = MagicMock()
+        tokenizer.encode.side_effect = lambda text, **kwargs: ids.get(text, [1])
+        factory = detect_output_parser(
+            "muse-glimmer", tokenizer, {"model_type": "muse_glimmer"}
+        )
+        scheduler = self._make_scheduler(factory, ids)
+        scheduler.tokenizer.think_start_id = None
+        request = self._make_request()
+        request.tools = tools
+        request.sampling_params.thinking_budget = 2
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+
+        tokens = list(request.prompt_token_ids)
+        thought = [to, to_self, message]
+        for preferred in [*thought, 7, 7, 7, 7, *thought, to_self, 7]:
+            logits = mx.zeros((1, 200100))
+            logits[0, run] = 1.0
+            logits[0, preferred] = 2.0
+            inert = budget.inert_for(1)
+            out = budget(tokens, logits)
+            assert not inert or mx.array_equal(out, logits)
+            tokens.append(mx.argmax(out).item())
+            snapshot = budget.snapshot_state()
+            budget([*tokens, message], logits)
+            budget.restore_state(snapshot)
+
+        recipient = run if tools else to_user
+        closed = [eom, start, assistant, to, recipient, message]
+        assert tokens[3:] == [*thought, 7, *closed, to_self, 7]
+
     def test_harmony_uses_parser_thinking_close_and_final_header(self):
         final_header = "<|start|>assistant<|channel|>final<|message|>"
         factory = OutputParserFactory(

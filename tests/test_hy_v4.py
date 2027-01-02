@@ -1176,6 +1176,27 @@ def test_native_index_selection_matches_mlx(monkeypatch, kind):
     assert np.mean(overlap) > 0.995 and np.min(overlap) > 0.95
 
 
+@pytest.mark.skipif(not indexing.available(), reason="needs sparse_index kernels")
+@pytest.mark.parametrize(
+    ("batch", "length", "count"), [(1, 1, 4096), (2, 1, 2048), (1, 5, 32768)]
+)
+def test_flash_decode_16h_matches_mlx(batch, length, count):
+    mx.random.seed(17 + batch + length)
+    q = (mx.random.normal((batch, 16, length, 128)) * 0.3).astype(mx.bfloat16)
+    keys = (mx.random.normal((batch, count, 128)) * 0.3).astype(mx.bfloat16)
+    w = mx.random.normal((batch, length, 16)) * 0.3
+    own = mx.full((batch, length), count)
+    valid = mx.ones((batch, count), dtype=mx.bool_)
+    indexer = CompressedIndexer(ModelConfig.from_dict(_flash_config()).text_config)
+    native = indexer._native_select(q, keys, w, own, valid, 511)
+    assert native is not None
+    dots = q.astype(mx.float32) @ keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+    ref = (mx.maximum(dots, 0) * w.swapaxes(-1, -2)[..., None]).sum(axis=1)
+    want = np.array(mx.argpartition(-ref, kth=510, axis=-1)[..., :511])
+    for a, b in zip(np.array(native[0]).reshape(-1, 511), want.reshape(-1, 511)):
+        assert len(set(a) & set(b)) / 511 > 0.98
+
+
 def _sparse_reference(q, kv, idx, scale, q_pe, k_pe, sinks):
     """fp32 sparse MLA with sinks: softmax over each row's usable slots."""
     total, length = kv.shape[2], q.shape[2]

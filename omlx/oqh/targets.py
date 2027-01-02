@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import heapq
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import format as fmt
 
@@ -124,6 +124,21 @@ _ERNIE5_5_ROLES = {
     "ffn.switch_mlp.up_proj": "post",
     "ffn.switch_mlp.down_proj": "own",
 }
+_BAILING_ROLES = {
+    "attention.q_proj": "in",
+    "attention.k_proj": "in",
+    "attention.v_proj": "in",
+    "attention.f_proj": "in",
+    "attention.g_proj": "in",
+    "attention.o_proj": "own",
+    "attention.q_a_proj": "in",
+    "attention.q_b_proj": "q",
+    "attention.dense": "own",
+    "attention.indexer.wq_b": "q",
+    "attention.indexer.wk": "in",
+    "attention.indexer.wk_gate": "in",
+    **{k: v for k, v in _GLM5_NEXT_ROLES.items() if k.startswith("mlp.")},
+}
 _LFM3_ROLES = {
     "self_attn.q_proj": "in",
     "self_attn.k_proj": "in",
@@ -181,6 +196,7 @@ class Scheme:
     group_scales: bool = False
     interleaved_gate_up: bool = False
     gated_experts: bool = True
+    source_precision: dict = field(default_factory=dict)
 
     def group_size(self, oq_level) -> int | None:
         """Group size of the rotated weights at this level, None for row scales."""
@@ -208,6 +224,12 @@ class Scheme:
             return False
         return shape is None or trellis_fits(shape)
 
+    def keeps_source(self, path: str, planned) -> bool:
+        """A small projection left unquantized beside its planned target."""
+        m = _split(path)
+        target = m and self.source_precision.get(m.group("rest"))
+        return bool(target) and path.removesuffix(m.group("rest")) + target in planned
+
 
 # Qwen3.5, Qwen3.6 and Qwen3.8 checkpoints all use qwen3_5 / qwen3_5_moe. Their
 # blocks also fit two ranks; at the 256 cap that costs nothing, although the
@@ -220,6 +242,15 @@ HY_V4 = Scheme(_HY_V4_ROLES, tensor_parallel=False, group_scales=True)
 ERNIE5_5 = Scheme(_ERNIE5_5_ROLES, tensor_parallel=False, max_level=4)
 INKLING2 = Scheme(_INKLING2_ROLES, tensor_parallel=False, interleaved_gate_up=True)
 _SCHEMES = {
+    "bailing_moe_v3_vl": Scheme(
+        _BAILING_ROLES,
+        tensor_parallel=False,
+        group_scales=True,
+        source_precision={
+            "attention.b_proj": "attention.q_proj",
+            "attention.g_proj": "attention.dense",
+        },
+    ),
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
     "flint": Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True),

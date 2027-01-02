@@ -47,6 +47,7 @@ from transformers import AutoTokenizer
 from ..api.utils import _consolidate_system_messages, has_nonleading_system_message
 from ..exceptions import InvalidRequestError, RequestAbortedError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
+from ..model_discovery import _vision_weight_bytes
 from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
 from ..oqh.format import TRELLIS_VERSION, is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
@@ -935,7 +936,9 @@ def _splash_projector_rank(name: str) -> int:
     return len(_SPLASH_PROJECTOR_ORDER)
 
 
-def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
+def _weight_bytes(
+    path: Path, splash_version: str | None = None, language_only: bool = False
+) -> int:
     """Bytes of the weights Splash loads: the safetensors, or for a GGUF its
     file and the projector Splash pairs it with."""
     config = _read_config(path) or {}
@@ -949,10 +952,13 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     if source is None:
         nested = sum((path / name).stat().st_size for name in _nested_shards(path))
         size = _safetensors_bytes(path) + nested
+        if language_only:
+            size -= _vision_weight_bytes(path, config.get("model_type", ""))
         table = qwen4_exp_residency_estimate(path).ple_bytes if streams_ple else 0
     else:
         projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
-        loaded = projectors[:1] if splash_has_vision(config) else []
+        vision = splash_has_vision(config) and not language_only
+        loaded = projectors[:1] if vision else []
         parts = source.get("parts") or []
         size = sum((path / name).stat().st_size for name in [*parts, *loaded])
         table = (
@@ -987,6 +993,7 @@ def splash_memory_estimate(
     max_context: int | None,
     kv_format: str,
     splash_version: str | None = None,
+    language_only: bool = False,
 ) -> int:
     """Memory for Splash to hold ``max_context`` tokens of context.
 
@@ -995,13 +1002,15 @@ def splash_memory_estimate(
     for image input. Splash's context limit is its whole KV pool, and
     concurrent requests that outgrow the pool wait for pages, so one window
     is enough. Splash spends a larger budget on its prefix cache.
+    ``language_only`` leaves the vision tower out.
     """
     path = Path(model_path)
     text = _text_config(_read_config(path) or {}) or {}
     context = max_context or SPLASH_NATIVE_CONTEXT
     kv = _kv_bytes_per_token(text, kv_format) * context
     draft = int(_safetensors_bytes(draft_path) * _DRAFT_LOAD_RATIO)
-    return _weight_bytes(path, splash_version) + draft + _RUNTIME_RESERVE_BYTES + kv
+    weights = _weight_bytes(path, splash_version, language_only)
+    return weights + draft + _RUNTIME_RESERVE_BYTES + kv
 
 
 # -- model staging -------------------------------------------------------------
@@ -1462,6 +1471,7 @@ class SplashOptions:
     sparse_kv_memory_bytes: int = 0
     strict_thinking: bool = False
     exact_cached_states: bool = False
+    language_only: bool = False
     lora_adapter: str | None = None
 
 
@@ -1511,7 +1521,9 @@ class SplashEngine(BaseEngine):
         self._status: dict[str, Any] | None = None
         self._status_task: asyncio.Task | None = None
         self._status_refresh: asyncio.Task | None = None
-        self._vision = splash_has_vision(_read_config(self._path) or {})
+        self._vision = not options.language_only and splash_has_vision(
+            _read_config(self._path) or {}
+        )
 
     # -- identity ------------------------------------------------------------------
 
@@ -1633,7 +1645,6 @@ class SplashEngine(BaseEngine):
         if model != self._repo_id:
             command += ["--served-model-name", self._repo_id]
         if not self._vision:
-            # Text-only checkpoint: skip Splash's vision preparation.
             command.append("--language-only")
         # Without a limit Splash fits its context to the memory budget; a
         # limit the budget cannot hold makes it refuse to start.
@@ -2274,7 +2285,9 @@ class SplashEngine(BaseEngine):
 
     def _weights_bytes(self) -> int:
         if self._weights_size is None:
-            self._weights_size = _weight_bytes(self._path, self._target.binary.version)
+            self._weights_size = _weight_bytes(
+                self._path, self._target.binary.version, self._options.language_only
+            )
         return self._weights_size
 
     def _reported_memory(self, key: str) -> int:

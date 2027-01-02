@@ -148,7 +148,7 @@ def leading_thinking_only(tokenizer) -> bool:
     return isinstance(name, str) and (
         is_qwen3_model(name)
         or "qwen4" in name.lower()
-        or "agnes-3.1-pro" in name.lower()
+        or "agnes-3.1" in name.lower()
         or is_gemma4_model(name)
     )
 
@@ -636,6 +636,8 @@ class ThinkingBudgetProcessor:
         think_start_token_ids: Token ID(s) for the open-think tag (re-entry detection).
         start_in_thinking: False when the model, not the prompt, opens
             thinking. Counting then starts after ``think_start_token_ids``.
+        open_header_start_ids: Open-think tokens to keep out of the message
+            header that ``trailing_token_ids`` leaves open.
     """
 
     def __init__(
@@ -647,6 +649,7 @@ class ThinkingBudgetProcessor:
         trailing_token_ids: Optional[List[int]] = None,
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
         start_in_thinking: bool = True,
+        open_header_start_ids: Optional[List[int]] = None,
     ):
         self._think_end_ids = think_end_token_ids
         # Full force sequence: \n + </think> + \n\n (matches training pattern)
@@ -658,6 +661,7 @@ class ThinkingBudgetProcessor:
         self._budget = budget
         self._think_start_ids = think_start_token_ids or []
         self._token_to_piece = token_to_piece
+        self._open_header_start_ids = open_header_start_ids
 
         # State
         self._thinking_tokens: int = 0
@@ -666,6 +670,7 @@ class ThinkingBudgetProcessor:
         self._waiting_utf8: bool = False
         self._force_idx: int = 0
         self._done: bool = False
+        self._header_open: bool = False
         self._first_call: bool = True
         # Sliding window for multi-token end detection
         self._recent_tokens: List[int] = []
@@ -691,6 +696,10 @@ class ThinkingBudgetProcessor:
             for i in range(self._accepted_up_to, n):
                 self._update_state(int(tokens[i]))
             self._accepted_up_to = n
+
+        if self._header_open:
+            reasoning = mx.arange(logits.shape[-1]) == self._open_header_start_ids[-2]
+            return mx.where(reasoning, float("-inf"), logits)
 
         # If state changed by _update_state, handle immediately
         if self._done:
@@ -721,6 +730,8 @@ class ThinkingBudgetProcessor:
         self._last_token_utf8_complete = self._is_utf8_complete(token_id)
 
         if self._done:
+            if self._header_open and token_id == self._open_header_start_ids[-1]:
+                self._header_open = False
             if self._completes_think_start(token_id):
                 self._in_thinking = True
                 self._done = False
@@ -734,6 +745,7 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = False
                 self._forcing = False
                 self._done = True
+                self._header_open = bool(self._open_header_start_ids)
             return
 
         # Detect natural close-think via sliding window
@@ -824,6 +836,7 @@ class ThinkingBudgetProcessor:
         "_waiting_utf8",
         "_force_idx",
         "_done",
+        "_header_open",
         "_first_call",
         "_recent_tokens",
         "_recent_start_tokens",
@@ -859,7 +872,7 @@ class ThinkingBudgetProcessor:
 
     def inert_for(self, positions: int) -> bool:
         """Whether the next ``positions`` calls leave every logit unchanged."""
-        if self._forcing or self._waiting_utf8:
+        if self._forcing or self._waiting_utf8 or self._header_open:
             return False
         if (self._done or not self._in_thinking) and not self._think_start_ids:
             return True

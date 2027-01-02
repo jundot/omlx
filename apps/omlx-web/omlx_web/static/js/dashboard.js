@@ -710,6 +710,7 @@
             benchPromptLengths: { 1024: true, 4096: true, 8192: false, 16384: false, 32768: false, 65536: false, 131072: false, 200000: false },
             benchBatchSizes: { 2: true, 4: true, 8: false },
             benchForceLmEngine: false,
+            benchHoldRequests: true,
             benchAdvancedOptionsOpen: false,
             benchExternalEnabled: false,
             // Shared external endpoint settings (persisted in localStorage,
@@ -3848,7 +3849,7 @@
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
                 }
-                if (this.selectedModel?.skip_vision_encoder_supported) {
+                if (this.visionEncoderBytes()) {
                     payload.skip_vision_encoder = !!ms.skip_vision_encoder;
                 }
                 if (isDiffusion) {
@@ -5030,6 +5031,14 @@
                 return this.firstUsableExternalEngine() || this.modelSettings.external_engines?.[0]?.id || '';
             },
 
+            visionEncoderBytes() {
+                const id = this.effectiveExternalEngine();
+                const server = id
+                    ? this.modelSettings.external_engines.find(e => e.id === id)
+                    : this.selectedModel;
+                return server?.vision_encoder_bytes || 0;
+            },
+
             externalEngineDraftRepo() {
                 const engines = this.modelSettings.external_engines || [];
                 const engine = engines.find(e => e.id === this.effectiveExternalEngine()) || engines[0];
@@ -5800,6 +5809,7 @@
                     generation_length: 128,
                     batch_sizes: batchSizes,
                     force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
+                    hold_other_requests: this.benchExternalEnabled ? false : this.benchHoldRequests,
                     external: this.benchExternalEnabled ? this.externalRequestBody() : null,
                 });
 
@@ -6501,6 +6511,7 @@
                             model_id: data.model_id,
                             context_profile: data.context_profile || 'code_python',
                             force_lm_engine: !!data.force_lm_engine,
+                            hold_other_requests: !!data.hold_other_requests,
                             external: !!data.external,
                         };
                         return;
@@ -6542,6 +6553,7 @@
                 } else {
                     this.benchModelId = data.model_id;
                     this.benchForceLmEngine = !!data.force_lm_engine;
+                    this.benchHoldRequests = !!data.hold_other_requests;
                     this.benchExternalEnabled = false;
                 }
             },
@@ -8889,7 +8901,7 @@
             oqSelectedModelHasNgramTable() {
                 const type = (this.oqSelectedModelType() || '')
                     .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
-                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro'].includes(type);
+                return ['deepseek_v41', 'qwen4_exp', 'qwen4_moe', 'agnes_pro', 'agnes_moe'].includes(type);
             },
 
             oqPreservesNgram() {
