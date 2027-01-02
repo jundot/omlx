@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -626,7 +627,7 @@ class TestCompatibility:
     @pytest.mark.parametrize(
         "text_config, quantization, match",
         [
-            ({**QWEN38_TEXT, "hidden_size": 4096}, None, "Splash serves"),
+            ({**QWEN38_TEXT, "hidden_size": 4096}, None, "models Splash supports"),
             (None, {"bits": 8, "group_size": 64, "lm_head": {"bits": 8}}, "4-bit"),
         ],
     )
@@ -2847,8 +2848,7 @@ class TestAdminAPI:
                 "id": "transformers",
                 "label": "Transformers",
                 "compatible": False,
-                "reason": "The Transformers engine loads Hugging Face weights, and "
-                "this checkpoint is quantized for MLX",
+                "reason": "Not available for models quantized for MLX",
                 "note": "",
                 "draft_repo": None,
             },
@@ -3309,7 +3309,7 @@ class TestProcessMemory:
 
 
 def _bench_engine(prompt_tokens=10_000) -> MagicMock:
-    engine = MagicMock(lora_adapters=None)
+    engine = MagicMock(lora_adapters=None, deployment=None)
     engine.benchmark_endpoint.return_value = {
         "base_url": "http://127.0.0.1:8123/v1",
         "api_key": "key",
@@ -3676,6 +3676,27 @@ class TestVision:
             {"type": "text", "text": "?"},
             {"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
         ]
+
+
+async def test_chat_request_renders_the_prompt_once_off_the_event_loop(tmp_path):
+    engine = _engine(tmp_path)
+    render_threads = []
+
+    def apply_chat_template(messages, **kwargs):
+        render_threads.append(threading.get_ident())
+        return [1, 2, 3]
+
+    engine._tokenizer = SimpleNamespace(apply_chat_template=apply_chat_template)
+    messages = [{"role": "user", "content": "hi"}]
+
+    count, prepared = await srv._prepare_prompt_off_loop(
+        engine, srv._prepare_chat_prompt_for_request, messages
+    )
+    srv._chat_prompt_opens_thinking(engine, messages, {"_prepared_prompt": prepared})
+
+    assert count == 3
+    assert len(render_threads) == 1
+    assert render_threads[0] != threading.get_ident()
 
 
 # -- later system messages (#4697) -------------------------------------------------

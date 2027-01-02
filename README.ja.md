@@ -87,7 +87,7 @@ make install                # Web UIとネイティブカスタムカーネル�
 make mcp                    # オプション: MCP サポートを追加。`omlx serve` の再起動で読み込み
 ```
 
-macOS 15.0+（Sequoia）、Python 3.11–3.13、Apple Silicon（M1/M2/M3/M4/M5）が必要です。
+macOS 15.0+（Sequoia）、Python 3.11–3.14、Apple Silicon（M1/M2/M3/M4/M5）が必要です。
 
 > **ネイティブカスタムカーネルについて:** GLM-5.2、MiniMax M3、Qwen3.5にはカーネルが必要で、ないと警告なしにかなり遅い汎用パスにフォールバックします。`make install`はカーネルもビルドし、すべて読み込めるか確認します。これにはMetalツールチェーン入りのフルXcodeが必要です（`xcodebuild -downloadComponent MetalToolchain`）。Command Line Toolsだけでは足りません。Xcodeがない場合は、カーネルがコンパイル済みで同梱されている公式DMGを使うか、`make install-no-kernels`を使ってください。`make kernels`はカーネルだけを最初からビルドし直します。インストールの確認:
 >

@@ -378,6 +378,7 @@ def convert_responses_input_to_messages(
                     "role": "tool",
                     "tool_call_id": item.call_id or "",
                     "content": output_content,
+                    **({"name": item.name} if item.name and not item.call_id else {}),
                 }
             )
 

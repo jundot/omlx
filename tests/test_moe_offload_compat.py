@@ -5,9 +5,12 @@ import json
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from fastapi import HTTPException
+from test_ernie5_5 import _release_values, _write_release
 
+from omlx.patches.moe_expert_offload import estimate_offload_admission_bytes
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 
@@ -497,3 +500,22 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, kind, flat):
     assert "switch_mlp.gate_proj.weight" in reason
     full = checkpoint.stat().st_size
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full
+
+
+def test_ernie_release_layouts_gate_by_expert_dtype(tmp_path, monkeypatch):
+    release = _write_release(
+        tmp_path / "fp4",
+        _release_values(np.random.default_rng(0), experts=16),
+        fp4_experts=True,
+        experts=16,
+    )
+    monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
+    assert moe_offload_compatibility(release) == (True, "")
+    savings = 2 * 8 * 3 * (64 * 32 + 64 * 2)
+    assert estimate_offload_admission_bytes(release, 10**9, 0.25) == 10**9 - savings
+    path = release / "config.json"
+    raw = json.loads(path.read_text())
+    del raw["quantization_config"]["expert_dtype"]
+    path.write_text(json.dumps(raw))
+    ok, reason = moe_offload_compatibility(release)
+    assert ok is False and "FP8 release" in reason

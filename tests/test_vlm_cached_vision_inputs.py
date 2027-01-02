@@ -207,6 +207,27 @@ def test_partial_miss_processes_only_missing(cache, monkeypatch):
     assert cache.get_grid(hashes[1], _MODEL) == [1, 2, 2]
 
 
+def test_changed_size_limits_miss_the_cached_features(cache, monkeypatch):
+    imgs = _images()
+    monkeypatch.setattr(
+        "mlx_vlm.utils.prepare_inputs",
+        lambda processor, images=None, prompts=None, **kw: {
+            "pixel_values": mx.full((4, 1536), 2.0),
+            "image_grid_thw": mx.array([[1, 2, 2]]),
+        },
+    )
+    eng = _make_engine(_FakeTower(), cache)
+    prompt = f"A{MARKER}B{MARKER}C"
+    cache.put(
+        compute_per_image_hashes(imgs)[0], _MODEL, mx.full((4, 8), 7.0), grid=[1, 4, 4]
+    )
+    assert eng._try_build_cached_vision_inputs(prompt, imgs) is not None
+
+    eng._processor.image_processor.min_pixels = 2359296
+
+    assert eng._try_build_cached_vision_inputs(prompt, imgs) is None
+
+
 # ── guards: every failure must fall back to the full path ─────────────
 
 
