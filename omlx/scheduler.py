@@ -12587,7 +12587,7 @@ class Scheduler:
                 exc,
             )
 
-        if not request.bypass_prefix_cache:
+        if prefix_cache is not None:
             self._log_prefix_divergence(request)
             self._resolve_junction_end(request)
 
