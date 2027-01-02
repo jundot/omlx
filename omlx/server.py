@@ -9500,9 +9500,6 @@ def _store_response_state(
 
 
 def _reject_responses_file_parts(request: ResponsesRequest) -> None:
-    # The Responses input conversion drops file-referenced parts silently
-    # (this route has no MarkItDown preprocessing and no file resolution),
-    # so reject them at the request boundary.
     items = request.input if isinstance(request.input, list) else []
     for i, item in enumerate(items):
         content = item.content
@@ -9516,7 +9513,8 @@ def _reject_responses_file_parts(request: ResponsesRequest) -> None:
             if part_type in ("input_file", "file"):
                 raise InvalidRequestError(
                     f"Invalid content part in '{field}': file parts are not "
-                    "supported by /v1/responses; use /v1/chat/completions",
+                    "supported by /v1/responses; send a 'file' part with inline "
+                    "file_data to /v1/chat/completions",
                     field=field,
                 )
             if part_type == "input_image" and not (
