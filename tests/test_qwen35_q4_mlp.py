@@ -7,12 +7,23 @@ import sys
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx_lm.models import qwen3_5
 from mlx_vlm.models import cache as vlm_cache
+from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
 
 from omlx.patches import mlx_vlm_muse_glimmer_compat
 from omlx.patches import qwen35_q4_mlp as q4patch
 from omlx.patches.mlx_lm_mtp import cache_rollback, packed_rows
 from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
+
+
+@pytest.fixture(autouse=True)
+def _fresh_mlp_patch(monkeypatch):
+    monkeypatch.setattr(q4patch, "_PATCHED", False)
+    for cls in (qwen3_5.MLP, Qwen3_5MLP):
+        stock = getattr(cls, "_omlx_q4_mlp_original_call", cls.__call__)
+        monkeypatch.setattr(cls, "__call__", stock)
+        monkeypatch.setattr(cls, "_omlx_q4_mlp_patched", False, raising=False)
 
 
 def _require_q4_kernel():

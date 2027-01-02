@@ -34,8 +34,11 @@ def _model_config(tmp_path, model_type):
     return model
 
 
-def test_standard_pipeline_mixin_has_an_explicit_assignment_contract(tmp_path):
-    model = _model_config(tmp_path, "deepseek_v3")
+@pytest.mark.parametrize("model_type", ["deepseek_v3", "kimi_k2"])
+def test_standard_pipeline_mixin_has_an_explicit_assignment_contract(
+    tmp_path, model_type
+):
+    model = _model_config(tmp_path, model_type)
 
     assert not pipeline_assignment_is_honored(model)
     with install_pipeline_compatibility(_assignment()):

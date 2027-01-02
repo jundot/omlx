@@ -34,6 +34,7 @@ NB_MODULE(_ext, m) {
       "causal_q_offset"_a = -1,
       "mask_ratio"_a = 0,
       "mask_q_offset"_a = 0,
+      "fp32_scores"_a = false,
       "stream"_a = nb::none());
   m.def(
       "dsa_indexer_scores_mma",
