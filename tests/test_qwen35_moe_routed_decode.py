@@ -354,9 +354,12 @@ def test_fast_down_and_top8_are_bit_identical(dtype, top_k, bits):
 @pytest.mark.parametrize(
     "quantized_shared,dtype", [(True, mx.float16), (False, mx.bfloat16)]
 )
-def test_top8_routing_folded_into_gate_up_is_bit_identical(dtype, quantized_shared):
+def test_top8_routing_folded_into_gate_up_is_bit_identical(
+    monkeypatch, dtype, quantized_shared
+):
     """128 experts select inside the gate+up launch; an unquantized shared
     expert runs composed and enters the combine."""
+    monkeypatch.setattr(routed, "_TOPK_FOLD_MAX_ROWS", 3)
     block = _block(
         1024, 512, top_k=8, experts=128, quantized_shared=quantized_shared, dtype=dtype
     )
@@ -504,11 +507,12 @@ def test_reload_after_mtp_keeps_the_verify_window(monkeypatch, _patched_block):
         (2048, 640, mx.bfloat16),
     ],
 )
-def test_mxfp8_dense_shared_decode_is_bit_identical(hidden, inter, dtype):
+def test_mxfp8_dense_shared_decode_is_bit_identical(monkeypatch, hidden, inter, dtype):
     from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
     from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
 
+    monkeypatch.setattr(routed, "_TOPK_FOLD_MAX_ROWS", 3)
     mx.random.seed(90 + inter)
     args = SimpleNamespace(
         hidden_size=hidden,

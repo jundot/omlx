@@ -217,8 +217,7 @@ def _inputs(rows, step, batch=1, hidden=HIDDEN, dtype=mx.bfloat16):
 @pytest.fixture(params=[True, False], ids=["topk_fold", "topk_launch"])
 def topk_fold(request, monkeypatch):
     """Routing folded into the gate+up launch, or the separate routing launch."""
-    if not request.param:
-        monkeypatch.setattr(routed, "_topk_folds", lambda plan, logits: False)
+    monkeypatch.setattr(routed, "_TOPK_FOLD_MAX_ROWS", 3 if request.param else 0)
     return request.param
 
 

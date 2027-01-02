@@ -32,8 +32,9 @@ Its softmax and top-k run inside the gate+up launch where the shapes allow
 stores the row's selection and scores for the down launch, and every
 simdgroup of an expert block recomputes the selection it serves from the
 router logits with ``softmax_topk_row``'s arithmetic, so the block is three
-dependent launches instead of four. Other shapes run the softmax and top-k
-as their own launch (``qwen35_moe_router.softmax_topk_row``).
+dependent launches instead of four. Other shapes, and every shape on an M1
+(``_TOPK_FOLD_MAX_ROWS``), run the softmax and top-k as their own launch
+(``qwen35_moe_router.softmax_topk_row``).
 
 The result is bit-identical to the composed path. The quantized dot products
 reuse the MLX 0.32.4 transcription in ``moe_verify_gather`` (3, 4, 5, 6
@@ -57,7 +58,8 @@ in the same launches: the router gemv over all rows
 window variants of the launches above in which each threadgroup serves one
 row with the one-token source verbatim (threadgroups of one weight block for
 consecutive rows are adjacent, so shared experts are fetched once through
-the cache). Up to three rows select inside the gate+up launch; from four
+the cache). Up to three rows select inside the gate+up launch (none on an
+M1, see ``_TOPK_FOLD_MAX_ROWS``); from four
 rows on the recomputed selections cost more than the routing launch
 (``softmax_topk_rows``) they save, so it runs on its own. Every row is
 bit-identical to the fused one-token call on that row. This replaces the
@@ -86,6 +88,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..utils.hardware import get_apple_gpu_generation
 from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
@@ -119,8 +122,9 @@ _PROVEN = False
 # Every gate+up simdgroup recomputes its row's selection, so the folded
 # routing's ALU grows with the rows while the launch it saves does not: from
 # four rows on the gate+up launch runs out of ALU headroom and the separate
-# routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
-_TOPK_FOLD_MAX_ROWS = 3
+# routing launch is as fast or faster (M5 Ultra, oQ5e shapes). A 24-core M1 Max
+# has no such headroom at any row count.
+_TOPK_FOLD_MAX_ROWS = 0 if get_apple_gpu_generation() == 13 else 3
 WINDOW_MAX_ROWS = 64
 _ROUTER_MAX_ROWS = 32
 _WINDOW_DISABLED = False
@@ -1237,8 +1241,9 @@ def routed_verify_window(block, x):
     1..``WINDOW_MAX_ROWS`` rows), each row bit-identical to the fused
     one-token call on that row, or None outside the fused layout.
 
-    Router gemv, gate+up (with the softmax + top-k folded in) and
-    down/combine each run once for the whole window."""
+    Router gemv, gate+up (with the softmax + top-k folded in up to
+    ``_TOPK_FOLD_MAX_ROWS`` rows) and down/combine each run once for the whole
+    window."""
     global _WINDOW_DISABLED, _WINDOW_PROVEN
     if (
         _WINDOW_DISABLED
