@@ -4,7 +4,8 @@
 Registers the running oMLX server as an ``omlx`` provider route in the harness
 profile patch layers — the desktop app's (``~/.dsh/profiles/desktop``) and the
 web build's (``profiles/web``, which ``dsh web`` boots) — and opens the
-desktop app. The ``llm-pi-ai`` entry gets ``config.providers.omlx``
+desktop app, or runs ``dsh web`` when only the CLI is installed. The
+``llm-pi-ai`` entry gets ``config.providers.omlx``
 (``api`` + ``baseURL`` + every model the server lists, with real capacity so
 the harness never falls back to its 262k default context window); a named
 ``--model`` also sets ``agent-default-model``. The API key goes to the
@@ -24,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -645,7 +647,8 @@ class DshIntegration(Integration):
             install_check="dsh",
             install_hint=(
                 "Install the DeepSeek Harness desktop app "
-                "(https://www.deepseek.com/harness/en/)"
+                "(https://www.deepseek.com/harness/en/), or: "
+                "npm install -g @deepseek-ai/dsh"
             ),
             # The route carries the whole model catalog; --model only picks
             # the session default, so there is nothing to prompt for.
@@ -653,9 +656,10 @@ class DshIntegration(Integration):
         )
 
     def is_installed(self) -> bool:
-        # Desktop app only: dsh ships a web build and a preview desktop app,
-        # but no CLI to launch.
-        return find_dsh_app_bundle() is not None
+        return (
+            find_dsh_app_bundle() is not None
+            or shutil.which(self.install_check) is not None
+        )
 
     def get_command(self, ctx: IntegrationContext) -> str:
         cmd = f"{get_cli_command_prefix()} launch dsh"
@@ -706,22 +710,29 @@ class DshIntegration(Integration):
     def launch(self, ctx: IntegrationContext) -> None:
         self.configure(ctx)
 
+        env = self._scrubbed_env()
+        for key in _DSH_LAUNCH_ENV_SCRUB:
+            env.pop(key, None)
+
         bundle = find_dsh_app_bundle()
-        if bundle is None:
+        if bundle is not None:
+            was_running = _app_is_running()
+            subprocess.run(["open", str(bundle)], env=env, check=False)
+            if was_running:
+                print(
+                    f"{DSH_APP_NAME} is already running — restart it to load the "
+                    "updated provider."
+                )
+            else:
+                print(f"Opened {DSH_APP_NAME}.")
+            return
+
+        cli = shutil.which(self.install_check, path=env.get("PATH"))
+        if cli is None:
             # launch_command checks is_installed() first; this guards direct calls.
             print(f"{DSH_APP_NAME} is not installed.")
             print(f"Install: {self.install_hint}")
             sys.exit(1)
 
-        env = self._scrubbed_env()
-        was_running = _app_is_running()
-        for key in _DSH_LAUNCH_ENV_SCRUB:
-            env.pop(key, None)
-        subprocess.run(["open", str(bundle)], env=env, check=False)
-        if was_running:
-            print(
-                f"{DSH_APP_NAME} is already running — restart it to load the "
-                "updated provider."
-            )
-        else:
-            print(f"Opened {DSH_APP_NAME}.")
+        print(f"Launching {DSH_APP_NAME} web UI...")
+        os.execvpe(cli, [cli, "web", *ctx.extra_args], env)
