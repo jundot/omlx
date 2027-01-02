@@ -156,7 +156,6 @@ from .utils.metal_sync import (
 from .utils.proc_memory import (
     get_graphics_footprint,
     get_graphics_footprint_compressed,
-    get_non_graphics_footprint,
     get_phys_footprint,
 )
 from .utils.sampling import (
@@ -3082,8 +3081,6 @@ class Scheduler:
         self._prefill_transient_tracker = PrefillTransientTracker(
             model_id=_tracker_model_id
         )
-        # (pool bytes, tokens) left by the last prefill chunk until a clear.
-        self._prefill_chunk_pool: tuple[int, int] | None = None
         self._pool_release: tuple[float, int] | None = None
         # One-shot probe of the GDN/Mamba fixed recurrent-state footprint,
         # armed by _set_model_info_for_monitor when ArraysCache layers exist
@@ -5239,7 +5236,7 @@ class Scheduler:
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
 
-            _pre_active, _pre_total, _pre_cpu = Scheduler._chunk_memory_sample()
+            _pre_active = max(0, int(mx.get_active_memory()))
             # External prefill bypasses BatchGenerator, so it must establish
             # the per-engine stream context itself. Native lazy primitives
             # otherwise bind to the worker's unrelated default stream and can
@@ -5361,9 +5358,6 @@ class Scheduler:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
             _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
             Scheduler._note_prefill_speed(self, n_to_process, _trace_model_ms)
-            _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
-            _throttle_pre = _pre_active + _pre_cpu
-            _throttle_post = _post_total + max(_pre_cpu, _post_cpu)
             if Scheduler._qwen4_prefill_accounting_enabled(self):
                 actual_gathered_core = Scheduler._qwen4_actual_gathered_pricing(
                     prompt_cache, gathered_core
@@ -5381,8 +5375,6 @@ class Scheduler:
                 gathered_core = actual_gathered_core
             self._record_chunk_transient(
                 n_to_process,
-                _throttle_pre,
-                _throttle_post,
                 request_id=request.request_id,
                 loop_label="external",
                 kv_len=base_size + processed_tokens,
@@ -5390,12 +5382,6 @@ class Scheduler:
                 throttled=throttled,
                 gathered_core=gathered_core,
                 peak_growth_bytes=peak.growth_bytes,
-                unowned_pool_bytes=Scheduler._unowned_pool_bytes(
-                    self,
-                    n_to_process,
-                    _pre_total - _pre_active,
-                    _post_total - _post_active,
-                ),
             )
             self._maybe_record_fixed_state_bytes(prompt_cache)
             # Enforcer-requested hard-pressure drain. The flag's normal
@@ -5638,7 +5624,8 @@ class Scheduler:
             ewma = tracker.bytes_per_token_for(gathered_core)
             recent_reclaim = tracker.recent_reclaim_bytes
             scaled = tracker.scaled_tokens_for(gathered_core, n_tokens) / n_tokens
-            per_token = max(per_token, ewma * scaled)
+            limit = tracker.width_limit_for(gathered_core, n_tokens) / n_tokens
+            per_token = max(per_token, min(ewma * scaled, limit))
             last_n_tokens = tracker.last_n_tokens_for(gathered_core)
             last_delta_bytes = tracker.last_delta_bytes_for(gathered_core)
             # Charge an EWMA outlier only while its own prefill runs. Once
@@ -5649,8 +5636,10 @@ class Scheduler:
                 if request is None or request.status != RequestStatus.WAITING:
                     last_delta_bytes = 0
             if last_n_tokens > 0 and last_delta_bytes > 0:
-                measured = last_delta_bytes / last_n_tokens
-                per_token = max(per_token, measured * scaled)
+                measured = last_delta_bytes / last_n_tokens * scaled
+                if last_n_tokens < n_tokens:
+                    measured = min(measured, limit)
+                per_token = max(per_token, measured)
         base_prediction = per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
         reallocation_prediction = (
             static_per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
@@ -6524,7 +6513,6 @@ class Scheduler:
                 # so a large restored prefix is never held twice across all
                 # layers. Nothing later reuses these sizes.
                 _sync_and_clear_cache(self._stream)
-        self._prefill_chunk_pool = None
         logger.info(
             "Reserved prefill capacity for %d tokens across %d caches (+%.2fGB)",
             int(tokens),
@@ -6845,7 +6833,6 @@ class Scheduler:
         _sync_and_clear_cache(self._stream)
         if residual is not None:
             Scheduler._note_pool_release(self, residual)
-        self._prefill_chunk_pool = None
         if track:
             tracker.record_flat_reclaim(max(0, pooled))
 
@@ -6913,48 +6900,19 @@ class Scheduler:
         finally:
             set_chunk_memory_limit(id(self), None)
 
-    @staticmethod
-    def _chunk_memory_sample() -> tuple[int, int, int]:
-        """Return (MLX active, MLX active + pool, CPU footprint) bytes.
-
-        MLX counters change as soon as buffers are allocated or pooled. The
-        kernel footprint keeps charging a cleared pool for a while, so only
-        its CPU part (phys minus graphics) is read.
-        """
-        active = max(0, int(mx.get_active_memory()))
-        pooled = max(0, int(mx.get_cache_memory()))
-        return active, active + pooled, get_non_graphics_footprint()
-
-    def _unowned_pool_bytes(self, n_tokens: int, pre_pool: int, post_pool: int) -> int:
-        """Return pre-chunk pool this chunk did not fill, and record what it owns.
-
-        Only a previous chunk of the same width leaves reusable buffers.
-        Decode buffers and a wider chunk's pool are already in current usage.
-        """
-        owned = 0
-        last = getattr(self, "_prefill_chunk_pool", None)
-        if last is not None and last[1] == n_tokens:
-            owned = last[0]
-        unowned = min(max(0, pre_pool - owned), post_pool)
-        self._prefill_chunk_pool = (post_pool - unowned, n_tokens)
-        return unowned
-
     def _record_chunk_transient(
         self,
         n_tokens: int,
-        pre_bytes: int,
-        post_bytes: int,
         *,
+        peak_growth_bytes: int | None,
         request_id: str,
         loop_label: str,
         kv_len: int = 0,
         requested_step: int | None = None,
         throttled: bool = False,
         gathered_core: bool = False,
-        peak_growth_bytes: int | None = None,
-        unowned_pool_bytes: int = 0,
     ) -> None:
-        """Record footprint growth after a completed prefill chunk.
+        """Record peak memory growth of a completed prefill chunk.
 
         Qwen4 subtracts static work and records residual allocator overhead
         without scaling it by token count. Other models retain token-linear
@@ -6962,15 +6920,14 @@ class Scheduler:
         repay reallocation charges. Partial speed-priority chunks do not
         replace representative overhead or full-step measurements.
         """
-        delta = post_bytes - pre_bytes - unowned_pool_bytes
+        if peak_growth_bytes is None:
+            return
         monitor = getattr(self, "memory_monitor", None)
         if (
             MemoryMonitor is not None
             and isinstance(monitor, MemoryMonitor)
             and monitor.uses_flat_overhead_accounting()
         ):
-            if peak_growth_bytes is None:
-                return
             min_chunk = max(1, self._prefill_min_chunk_tokens)
             representative = n_tokens >= min_chunk and not (
                 getattr(self, "_prefill_speed_priority", False)
@@ -7008,6 +6965,7 @@ class Scheduler:
                 / 1024**2,
             )
             return
+        delta = peak_growth_bytes
         # The reclaim ledger sees every measurement, including samples the
         # EWMA gates below skip: a release on a sub-floor tail must still be
         # priced, and any positive growth confirms the pool reallocation and
@@ -7051,13 +7009,6 @@ class Scheduler:
                 requested_step,
             )
             return
-        if (
-            unowned_pool_bytes > 0
-            and delta
-            < self._prefill_transient_tracker.bytes_per_token_for(gathered_core)
-            * self._prefill_transient_tracker.scaled_tokens_for(gathered_core, n_tokens)
-        ):
-            return
         self._prefill_transient_tracker.update(
             n_tokens,
             delta,
@@ -7067,13 +7018,12 @@ class Scheduler:
             cut_short=partial and not throttled,
         )
         logger.debug(
-            "[throttle:%s] measure rid=%s n=%d kv_len=%d transient=%.2fMB unowned_pool=%.2fMB per_token=%.1fKB ewma=%.1fKB observed_max=%.1fMB samples=%d",
+            "[throttle:%s] measure rid=%s n=%d kv_len=%d transient=%.2fMB per_token=%.1fKB ewma=%.1fKB observed_max=%.1fMB samples=%d",
             loop_label,
             request_id,
             n_tokens,
             kv_len,
             delta / 1024**2,
-            unowned_pool_bytes / 1024**2,
             (delta / max(n_tokens, 1)) / 1024,
             self._prefill_transient_tracker.bytes_per_token_for(gathered_core)
             / 1024,
@@ -8138,7 +8088,7 @@ class Scheduler:
                     int(plan.requested_step)
                 )
 
-        _pre_active, _pre_total, _pre_cpu = Scheduler._chunk_memory_sample()
+        _pre_active = max(0, int(mx.get_active_memory()))
         # Chunked prefill also bypasses BatchGenerator and must establish the
         # same per-engine stream context as the regular external prefill path.
         # The chunk views stay inside it for the same reason (single-stream
@@ -8155,12 +8105,6 @@ class Scheduler:
                 Scheduler._forward_packed_prefill(self, plans)
         _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
         Scheduler._note_prefill_speed(self, total_tokens, _trace_model_ms)
-        _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
-        _throttle_pre = _pre_active + _pre_cpu
-        _throttle_post = _post_total + max(_pre_cpu, _post_cpu)
-        _unowned_pool = Scheduler._unowned_pool_bytes(
-            self, total_tokens, _pre_total - _pre_active, _post_total - _post_active
-        )
         for plan, before in zip(plans, processed_before):
             if not plan.qwen4_accounting:
                 continue
@@ -8183,8 +8127,6 @@ class Scheduler:
         # longest row context, which bounds the per-row attention transients.
         self._record_chunk_transient(
             total_tokens,
-            _throttle_pre,
-            _throttle_post,
             request_id=head.state.request.request_id,
             loop_label="chunked_step",
             kv_len=kv_len,
@@ -8192,7 +8134,6 @@ class Scheduler:
             throttled=head.throttled,
             gathered_core=all(plan.gathered_core for plan in plans),
             peak_growth_bytes=peak.growth_bytes,
-            unowned_pool_bytes=_unowned_pool,
         )
         for plan in plans:
             if len(plans) > 1:
