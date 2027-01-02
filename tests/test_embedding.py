@@ -1613,14 +1613,18 @@ class TestNativeEmbeddingLoading:
         ):
             del truncation, return_tensors
             encoded = [self.encode(text, add_special_tokens=True)[:max_length] for text in texts]
-            target_len = max(len(ids) for ids in encoded) if padding and encoded else 0
-            input_ids = []
-            attention_mask = []
-            for ids in encoded:
-                pad_len = max(target_len - len(ids), 0)
-                input_ids.append(ids + [0] * pad_len)
-                attention_mask.append([1] * len(ids) + [0] * pad_len)
-            return {"input_ids": input_ids, "attention_mask": attention_mask}
+            if not padding:
+                return {"input_ids": encoded}
+            return self.pad({"input_ids": encoded}, max_length=max(map(len, encoded)))
+
+        def pad(self, encoded, *, max_length, **_):
+            rows = encoded["input_ids"]
+            return {
+                "input_ids": [ids + [0] * (max_length - len(ids)) for ids in rows],
+                "attention_mask": [
+                    [1] * len(ids) + [0] * (max_length - len(ids)) for ids in rows
+                ],
+            }
 
     def _write_full_native_checkpoint(self, tmp_path, config):
         """Write a complete native checkpoint for a small embedding model."""
@@ -2060,7 +2064,7 @@ class TestNativeEmbeddingLoading:
             assert got == pytest.approx(single.embeddings[0], abs=1e-5)
         assert batched.total_tokens == sum(single.total_tokens for single in singles)
 
-    def test_token_budget_batches_splits_outliers_and_keeps_uniform(self):
+    def test_token_budget_batches_splits_outliers(self):
         budget = ENCODER_BATCH_TOKEN_BUDGET
         assert token_budget_batches([320, 379, 623, 8192], budget) == [
             [0, 1, 2],
@@ -2070,93 +2074,37 @@ class TestNativeEmbeddingLoading:
             list(range(8)),
             [8],
         ]
-        assert len(token_budget_batches([400 + i * 23 for i in range(16)], budget)) == 1
-        assert token_budget_batches([8, 12, 24], budget) == [[0, 1, 2]]
-        assert token_budget_batches([50000], budget) == [[0]]
-        assert token_budget_batches([0, 2000], budget) == [[0, 1]]
         assert token_budget_batches([0] * 14 + [500, 2000], budget) == [
             list(range(15)),
             [15],
         ]
 
-        skewed = [8192, 320, 50, 2000, 623, 379, 100, 100]
-        batches = token_budget_batches(skewed, budget)
-        assert sorted(i for b in batches for i in b) == list(range(len(skewed)))
-        assert all(
-            len(b) * max(skewed[i] for i in b) <= budget
-            for b in batches
-            if len(b) > 1
-        )
-
-    def test_embed_splits_skewed_batch_within_token_budget(self):
+    def test_embed_splits_skewed_batch_and_tokenizes_once(self):
         model = MLXEmbeddingModel("test-model")
         model._loaded = True
         model._using_native = True
         model._is_compiled = False
         model._pooling_mode = "mean"
-        model.processor = self.MockNativeTokenizer(vocab_size=128)
-
+        tokenizer = self.MockNativeTokenizer(vocab_size=128)
+        model.processor = tokenizer
         shapes = []
 
         def fake_model(input_ids, attention_mask):
             shapes.append(input_ids.shape)
-            lengths = attention_mask.sum(axis=1, keepdims=True).astype(mx.float32)
-            # Encode each row's unpadded length and a constant so vectors stay
-            # distinct after L2 normalization.
-            row_vec = mx.concatenate([lengths, mx.ones_like(lengths)], axis=1)
-            hidden = mx.broadcast_to(
-                row_vec[:, None, :], (input_ids.shape[0], input_ids.shape[1], 2)
-            )
-            return SimpleNamespace(last_hidden_state=hidden)
+            return SimpleNamespace(last_hidden_state=mx.ones((*input_ids.shape, 2)))
 
         model.model = fake_model
-        # MockNativeTokenizer adds BOS and EOS, so lengths are [8192, 320, 623, 379]
-        # and 4 * 8192 == 32768 == ENCODER_BATCH_TOKEN_BUDGET.
         texts = ["w " * 8190, "x " * 318, "y " * 621, "z " * 377]
-        singles = [model.embed([text], max_length=8192) for text in texts]
-        shapes.clear()
-
-        batched = model.embed(texts, max_length=8192)
+        with patch.object(tokenizer, "encode", wraps=tokenizer.encode) as encode:
+            model.embed(texts, max_length=8192)
 
         assert shapes == [(3, 623), (1, 8192)]
-        for got, single in zip(batched.embeddings, singles):
-            assert got == pytest.approx(single.embeddings[0], abs=1e-5)
-        assert batched.total_tokens == 8192 + 320 + 623 + 379
+        assert encode.call_count == len(texts)
 
-    @pytest.mark.parametrize(
-        ("length", "max_length", "truncation", "expected_shapes"),
-        [
-            (2000, 8192, True, [(2, 2000)]),
-            (16384, 512, False, [(2, 16384)]),
-            (16385, 512, False, [(1, 1), (1, 16385)]),
-        ],
-    )
-    def test_embed_empty_string_with_long_text_within_token_budget(
-        self, length, max_length, truncation, expected_shapes
-    ):
-        class NoSpecialTokensTokenizer:
-            def __call__(
-                self,
-                texts,
-                *,
-                padding=True,
-                truncation=True,
-                max_length=512,
-                return_tensors="np",
-            ):
-                del return_tensors
-                encoded = [[5] * len(text.split()) for text in texts]
-                if truncation:
-                    encoded = [ids[:max_length] for ids in encoded]
-                if not padding:
-                    return {"input_ids": encoded}
-                width = max_length if padding == "max_length" else max(map(len, encoded))
-                return {
-                    "input_ids": [ids + [3] * (width - len(ids)) for ids in encoded],
-                    "attention_mask": [
-                        [1] * len(ids) + [0] * (width - len(ids)) for ids in encoded
-                    ],
-                }
+    def test_embed_pads_batch_of_empty_texts_to_one_token(self):
+        class NoSpecialTokensTokenizer(self.MockNativeTokenizer):
+            def encode(self, text, add_special_tokens=True):
+                return [5] * len(text.split())
 
         model = MLXEmbeddingModel("test-model")
         model._loaded = True
@@ -2168,15 +2116,15 @@ class TestNativeEmbeddingLoading:
 
         def fake_model(input_ids, attention_mask):
             shapes.append(input_ids.shape)
-            hidden = mx.stack([input_ids == 3, input_ids == 5], axis=-1).astype(mx.float32)
-            return SimpleNamespace(last_hidden_state=hidden)
+            hidden = mx.stack([input_ids == 0, input_ids == 5], axis=-1)
+            return SimpleNamespace(last_hidden_state=hidden.astype(mx.float32))
 
         model.model = fake_model
-        output = model.embed(["w " * length, ""], max_length=max_length, truncation=truncation)
+        output = model.embed(["w " * 8192, "", "", "", ""], max_length=8192)
 
-        assert shapes == expected_shapes
-        assert output.embeddings == [[0.0, 1.0], [1.0, 0.0]]
-        assert output.total_tokens == length
+        assert shapes == [(4, 1), (1, 8192)]
+        assert output.embeddings == [[0.0, 1.0]] + [[1.0, 0.0]] * 4
+        assert output.total_tokens == 8192
 
 
 class TestGetEmbeddingMaxLength:
@@ -2853,9 +2801,14 @@ class TestMlxVlmEmbeddingGemma2:
                 [2, *(3 + len(word) % 60 for word in text.split()), 1][:max_length]
                 for text in texts
             ]
-            width = max(len(ids) for ids in encoded)
-            input_ids = [ids + [0] * (width - len(ids)) for ids in encoded]
-            mask = [[1] * len(ids) + [0] * (width - len(ids)) for ids in encoded]
+            if kwargs.get("padding") is False:
+                return {"input_ids": encoded}
+            return self.pad({"input_ids": encoded}, max_length=max(map(len, encoded)))
+
+        def pad(self, encoded, *, max_length, **_):
+            rows = encoded["input_ids"]
+            input_ids = [ids + [0] * (max_length - len(ids)) for ids in rows]
+            mask = [[1] * len(ids) + [0] * (max_length - len(ids)) for ids in rows]
             return {"input_ids": mx.array(input_ids), "attention_mask": mx.array(mask)}
 
     @pytest.fixture

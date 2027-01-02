@@ -15,8 +15,6 @@ import mlx.core as mx
 # softmax rows (heads x tokens) far below the Metal 2^32-thread grid limit.
 ENCODER_BATCH_TOKEN_BUDGET = 32768
 
-# Token-equivalent cost of an extra encoder forward; a split must save more
-# padded tokens than this overhead.
 ENCODER_BATCH_LAUNCH_OVERHEAD_TOKENS = 1536
 
 # mlx: mx.compile keeps one traced graph per input shape and never evicts it.
@@ -64,7 +62,7 @@ def token_budget_batches(lengths: list[int], budget: int) -> list[list[int]]:
     cost = [0] * (n + 1)
     stop = [n] * (n + 1)
     run_end = [n] * (n + 1)
-    # An optimal batch ends where the length changes or where it is full.
+    # Invariant: an optimal batch ends where the length changes or where it is full.
     for start in reversed(range(n)):
         if start + 1 < n and lengths[order[start]] != lengths[order[start + 1]]:
             run_end[start] = start + 1
