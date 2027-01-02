@@ -110,6 +110,13 @@ _BM_SPLIT_SWIGLU = 64
 _lock = threading.RLock()
 _kernel = None
 _kernel_failed = False
+_stage_a_nat_kernel = None
+_stage_a_nat_failed = False
+_q8_routed_kernel = None
+_q8_routed_failed = False
+# Threshold of routed rows M where BM=64 beats BM=32 on 256-expert Q8 MoE
+# (reduces expert weight reloads 2x once average rows/expert >= ~96).
+_Q8_BM64_MIN_ROWS = 24576
 
 _A8_HEADER_TEMPLATE = r"""
 using namespace metal;
@@ -506,31 +513,32 @@ METAL_FUNC void omlx_a8_gather_nax(
   }
 
   for (int g = 0; FMT == 0 && g < groups; ++g) {
-    // BITS 4: two words of nibbles in v8 slot order. BITS 2 / 3 / 6: the lane's
-    // 16 consecutive codes k = 16 cx .. 16 cx + 15. BITS 8 loads on demand.
+    // BITS 4: two words of nibbles in v8 slot order. BITS 2 / 3 / 6 / 8: the
+    // lane's 16 consecutive codes k = 16 cx .. 16 cx + 15.
     uint2 wg[4];
+    uint4 wg8[4];
     ulong wl[4];
     uint32_t w6[4][3];
-    if (BITS != 8) {
-      STEEL_PRAGMA_UNROLL
-      for (int q = 0; q < 4; ++q) {
-        const device uint32_t* wr =
-            ((q >> 1) ? wbase1 : wbase) + (q & 1) * w_stride8 + size_t(g) * words;
-        if (BITS == 4) {
-          wg[q] = reinterpret_cast<const device uint2*>(wr)[cx];
-        } else if (BITS == 2) {
-          wl[q] = ulong(wr[cx]);
-        } else if (BITS == 6) {
-          const device uint32_t* w6r = wr + 3 * cx;
-          w6[q][0] = w6r[0];
-          w6[q][1] = w6r[1];
-          w6[q][2] = w6r[2];
-        } else {
-          const int bit = 48 * cx;
-          const ulong pair =
-              ulong(wr[bit >> 5]) | (ulong(wr[(bit >> 5) + 1]) << 32);
-          wl[q] = pair >> (bit & 31);
-        }
+    STEEL_PRAGMA_UNROLL
+    for (int q = 0; q < 4; ++q) {
+      const device uint32_t* wr =
+          ((q >> 1) ? wbase1 : wbase) + (q & 1) * w_stride8 + size_t(g) * words;
+      if (BITS == 8) {
+        wg8[q] = reinterpret_cast<const device uint4*>(wr)[cx] ^ uint4(0x80808080u);
+      } else if (BITS == 4) {
+        wg[q] = reinterpret_cast<const device uint2*>(wr)[cx];
+      } else if (BITS == 2) {
+        wl[q] = ulong(wr[cx]);
+      } else if (BITS == 6) {
+        const device uint32_t* w6r = wr + 3 * cx;
+        w6[q][0] = w6r[0];
+        w6[q][1] = w6r[1];
+        w6[q][2] = w6r[2];
+      } else {
+        const int bit = 48 * cx;
+        const ulong pair =
+            ulong(wr[bit >> 5]) | (ulong(wr[(bit >> 5) + 1]) << 32);
+        wl[q] = pair >> (bit & 31);
       }
     }
 
@@ -564,9 +572,7 @@ METAL_FUNC void omlx_a8_gather_nax(
                 static_cast<int8_t>(metal::extract_bits(run, j * 6, 6));
           }
         } else if (BITS == 8) {
-          const device uint32_t* w8r = ((q >> 1) ? wbase1 : wbase) +
-              (q & 1) * w_stride8 + size_t(g) * words + 4 * cx;
-          const char4 quad = as_type<char4>(w8r[t] ^ 0x80808080u);
+          const char4 quad = as_type<char4>(wg8[q][t]);
           ct_b[base + 0] = quad.x;
           ct_b[base + 1] = quad.y;
           ct_b[base + 2] = quad.z;
@@ -865,17 +871,618 @@ def supports(
     return scales.shape == biases.shape and scales.shape == (E, N, K // _GROUP)
 
 
+# Single-launch Stage A for natural K order (GS64; ACT=0 per-row, ACT=1 per-group).
+# Bit-exact to ``fast.oq_a8_stage_a_natural`` while eliminating 2 extra kernel
+# dispatches and intermediate DRAM passes.
+_STAGE_A_NAT_SOURCE = r"""
+    constexpr int GS = 64;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+    const int M = params[0];
+    const int K = params[1];
+    if (int(row) >= M) {
+      return;
+    }
+    const int ng = K / GS;
+    const device T* xrow = x + size_t(row) * size_t(K);
+    device int8_t* qrow = qa + size_t(row) * size_t(K);
+
+    if constexpr (ACT == 0) {
+      threadgroup float sm_max[8];
+      float lmax = 0.0f;
+      for (int k = int(tid) * 4; k < K; k += 256 * 4) {
+        const float4 v =
+            float4(*reinterpret_cast<const device vec<T, 4>*>(xrow + k));
+        const float4 a = abs(v);
+        lmax = max(lmax, max(max(a.x, a.y), max(a.z, a.w)));
+      }
+      lmax = simd_max(lmax);
+      if ((tid & 31) == 0) {
+        sm_max[tid >> 5] = lmax;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float amax = (tid < 8) ? sm_max[tid] : 0.0f;
+      amax = simd_max(amax);
+      if (tid == 0) {
+        sm_max[0] = amax;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      amax = sm_max[0];
+      const float scale = amax / 127.0f;
+      const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      if (tid == 0) {
+        sa[row] = scale;
+      }
+      const int half_sg = int(tid) >> 4;
+      const int half_lane = int(tid) & 15;
+      for (int g = half_sg; g < ng; g += 16) {
+        const int k = g * GS + half_lane * 4;
+        const float4 v =
+            float4(*reinterpret_cast<const device vec<T, 4>*>(xrow + k));
+        const char4 q4 = char4(int4(clamp(rint(v * inv), -127.0f, 127.0f)));
+        *reinterpret_cast<device uint32_t*>(qrow + k) = as_type<uint32_t>(q4);
+        int s = int(q4.x) + int(q4.y) + int(q4.z) + int(q4.w);
+        s += simd_shuffle_xor(s, 1);
+        s += simd_shuffle_xor(s, 2);
+        s += simd_shuffle_xor(s, 4);
+        s += simd_shuffle_xor(s, 8);
+        if (half_lane == 0) {
+          ra[size_t(g) * size_t(M) + size_t(row)] = short(s);
+        }
+      }
+    } else {
+      const int g_base = int(tid) >> 2;
+      const int gl = int(tid) & 3;
+      for (int g = g_base; g < ng; g += 32) {
+        const int k = g * GS + gl * 16;
+        const float4 v0 =
+            float4(*reinterpret_cast<const device vec<T, 4>*>(xrow + k + 0));
+        const float4 v1 =
+            float4(*reinterpret_cast<const device vec<T, 4>*>(xrow + k + 4));
+        const float4 v2 =
+            float4(*reinterpret_cast<const device vec<T, 4>*>(xrow + k + 8));
+        const float4 v3 =
+            float4(*reinterpret_cast<const device vec<T, 4>*>(xrow + k + 12));
+        const float4 m4 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        float amax = max(max(m4.x, m4.y), max(m4.z, m4.w));
+        amax = max(amax, simd_shuffle_xor(amax, 1));
+        amax = max(amax, simd_shuffle_xor(amax, 2));
+        const float scale = amax / 127.0f;
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const char4 q0 = char4(int4(clamp(rint(v0 * inv), -127.0f, 127.0f)));
+        const char4 q1 = char4(int4(clamp(rint(v1 * inv), -127.0f, 127.0f)));
+        const char4 q2 = char4(int4(clamp(rint(v2 * inv), -127.0f, 127.0f)));
+        const char4 q3 = char4(int4(clamp(rint(v3 * inv), -127.0f, 127.0f)));
+        *reinterpret_cast<device uint4*>(qrow + k) = uint4(
+            as_type<uint32_t>(q0),
+            as_type<uint32_t>(q1),
+            as_type<uint32_t>(q2),
+            as_type<uint32_t>(q3));
+        int s = int(q0.x) + int(q0.y) + int(q0.z) + int(q0.w) + int(q1.x) +
+            int(q1.y) + int(q1.z) + int(q1.w) + int(q2.x) + int(q2.y) +
+            int(q2.z) + int(q2.w) + int(q3.x) + int(q3.y) + int(q3.z) +
+            int(q3.w);
+        s += simd_shuffle_xor(s, 1);
+        s += simd_shuffle_xor(s, 2);
+        if (gl == 0) {
+          const size_t at = size_t(g) * size_t(M) + size_t(row);
+          sa[at] = scale;
+          ra[at] = short(s);
+        }
+      }
+    }
+"""
+
+# Dedicated Q8 affine GS64 routed kernel using 16x32x32 INT8 NAX (2 ops/group):
+# - FUSED_QOUT=1 (EPI=1, WN=4, CONTIG_X=0, ACT=0): Gate+Up + SwiGLU + fused
+#   GS64 Stage A directly into (qa_h, sa_h, ra_h) with zero [M, half_n] T buffer.
+# - FUSED_QOUT=0 (EPI=0, WN=2|4, CONTIG_X=1, ACT=1): Down projection consuming
+#   pre-quantized contiguous sorted rows directly, reusing Gate+Up's tile scan.
+_A8_Q8_ROUTED_HEADER = r"""
+using namespace metal;
+using namespace mlx::steel;
+
+constant constexpr int kQ8FragM = 16;
+constant constexpr int kQ8FragN = 32;
+constant constexpr int kQ8FragK = 32;
+constant constexpr int kQ8Elems = BaseNAXFrag::kElemsPerFrag;
+constant constexpr int kQ8Dest = 2 * kQ8Elems;
+constant constexpr int kQ8Group = 64;
+
+template <
+    typename T,
+    int WM,
+    int WN,
+    int EPI,
+    int STAGED,
+    int SG,
+    int ACT,
+    int CONTIG_X,
+    int FUSED_QOUT>
+METAL_FUNC void omlx_a8_q8_routed_nax(
+    const device int8_t* qa,
+    const device float* sa,
+    const device short* ra,
+    const device uint32_t* w,
+    const device T* scales,
+    const device T* biases,
+    const device uint32_t* rmap,
+    const device uint32_t* tiles,
+    const uint32_t tile_count,
+    const int N,
+    const int K,
+    const int n_tok,
+    const int M_total,
+    device T* out,
+    device int8_t* q_out,
+    device float* s_out,
+    device short* r_out,
+    threadgroup T* meta_s,
+    threadgroup T* meta_b,
+    uint3 tid,
+    uint simd_gid,
+    uint tl) {
+  constexpr int TM = 2;
+  constexpr int BN = kQ8FragN * WN;
+  constexpr int words = (kQ8Group * 8) / 32;  // 16 uint32 per GS64 group
+  constexpr bool kPair = EPI != 0;
+  const int half_n = N / 2;
+  const int groups = K / kQ8Group;
+
+  const int tile_idx = int(tid.y);
+  if (tile_idx >= int(tile_count)) {
+    return;
+  }
+  const uint4 tile = *((const device uint4*)tiles + tile_idx);
+  const int row_start = int(tile.x);
+  const int expert = int(tile.y);
+  const int tile_rows = int(tile.z);
+
+  const int sg_m = int(simd_gid) / WN;
+  const int sg_n = int(simd_gid) % WN;
+  const int row_base = sg_m * (TM * kQ8FragM);
+  const int col_base = kPair ? int(tid.x) * (WN * kQ8FragM) + sg_n * kQ8FragM
+                             : int(tid.x) * BN + sg_n * kQ8FragN;
+  const int frag_n = kPair ? half_n : kQ8FragM;
+
+  const short2 coord = BaseNAXFrag::get_coord();
+  const int cx = int(coord.x) >> 2;
+
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      kQ8FragM,
+      kQ8FragN,
+      kQ8FragK,
+      false,
+      true,
+      false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+      kQ8FragM,
+      kQ8FragN,
+      kQ8FragK,
+      false,
+      true,
+      false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+
+  auto ct_a =
+      op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto ct_b =
+      op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto acc0 = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>,
+      metal::remove_addrspace_t<decltype(ct_b)>,
+      int32_t>();
+  auto acc1 = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>,
+      metal::remove_addrspace_t<decltype(ct_b)>,
+      int32_t>();
+
+  float Cf[TM][kQ8Dest];
+  STEEL_PRAGMA_UNROLL
+  for (int i = 0; i < TM; ++i) {
+    STEEL_PRAGMA_UNROLL
+    for (int e = 0; e < kQ8Dest; ++e) {
+      Cf[i][e] = 0.0f;
+    }
+  }
+
+  const int w_row = groups * words;
+  const int n_lane = col_base + int(coord.y);
+  const size_t w_exp = size_t(expert) * size_t(N) * size_t(w_row);
+  const device uint32_t* wbase = w + w_exp + size_t(n_lane) * size_t(w_row);
+  const int w_stride8 = 8 * w_row;
+  const device uint32_t* wbase1 = wbase + size_t(frag_n) * size_t(w_row);
+
+  const size_t m_exp = size_t(expert) * size_t(groups) * size_t(N);
+  const device T* s_exp = scales + m_exp;
+  const device T* b_exp = biases + m_exp;
+  const int n_run0 = col_base + int(coord.x);
+
+  constexpr int kMetaCols = BN;
+  constexpr int kHalfCols = BN / 2;
+
+  if (STAGED) {
+    constexpr int kThreads = WM * WN * 32;
+    constexpr int kU = 4;
+    const int q4 = groups / 4;
+    const int total = kMetaCols * q4;
+    const device uint2* s4 = reinterpret_cast<const device uint2*>(s_exp);
+    const device uint2* b4 = reinterpret_cast<const device uint2*>(b_exp);
+    for (int e0 = int(tl); e0 < total; e0 += kThreads * kU) {
+      uint2 vs[kU];
+      uint2 vb[kU];
+      STEEL_PRAGMA_UNROLL
+      for (int u = 0; u < kU; ++u) {
+        const int e = e0 + u * kThreads;
+        if (e < total) {
+          const int lr = e / q4;
+          const int c = e - lr * q4;
+          const bool up_row = kPair && lr >= kHalfCols;
+          const int wr = kPair
+              ? (up_row ? half_n + int(tid.x) * kHalfCols + (lr - kHalfCols)
+                        : int(tid.x) * kHalfCols + lr)
+              : int(tid.x) * BN + lr;
+          const size_t at = size_t(wr) * size_t(q4) + size_t(c);
+          vs[u] = s4[at];
+          vb[u] = b4[at];
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (int u = 0; u < kU; ++u) {
+        const int e = e0 + u * kThreads;
+        if (e < total) {
+          const int lr = e / q4;
+          const int c = e - lr * q4;
+          const vec<T, 4> a = as_type<vec<T, 4>>(vs[u]);
+          const vec<T, 4> b = as_type<vec<T, 4>>(vb[u]);
+          STEEL_PRAGMA_UNROLL
+          for (int k = 0; k < 4; ++k) {
+            meta_s[(c * 4 + k) * kMetaCols + lr] = a[k];
+            meta_b[(c * 4 + k) * kMetaCols + lr] = b[k];
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (!FUSED_QOUT && row_base >= tile_rows) {
+    return;
+  }
+
+  const int lr0 = (kPair ? sg_n * kQ8FragM : sg_n * kQ8FragN) + int(coord.x);
+  const int lr_h = kPair ? kHalfCols : kQ8FragM;
+
+  int mt_row[TM][2];
+  STEEL_PRAGMA_UNROLL
+  for (int i = 0; i < TM; ++i) {
+    STEEL_PRAGMA_UNROLL
+    for (int r = 0; r < 2; ++r) {
+      const int ms = min(
+          row_base + i * kQ8FragM + r * 8 + int(coord.y), tile_rows - 1);
+      mt_row[i][r] = CONTIG_X ? (row_start + ms) : int(rmap[row_start + ms]);
+    }
+  }
+
+  if (row_base < tile_rows) {
+    for (int g = 0; g < groups; ++g) {
+      uint4 wg8[4];
+      STEEL_PRAGMA_UNROLL
+      for (int q = 0; q < 4; ++q) {
+        const device uint32_t* w8r = ((q >> 1) ? wbase1 : wbase) +
+            (q & 1) * w_stride8 + size_t(g) * words + 4 * cx;
+        wg8[q] = *reinterpret_cast<const device uint4*>(w8r) ^
+            uint4(0x80808080u);
+      }
+
+      STEEL_PRAGMA_UNROLL
+      for (int s = 0; s < 2; ++s) {
+        STEEL_PRAGMA_UNROLL
+        for (int q = 0; q < 4; ++q) {
+          const int base = (q >> 1) * kQ8Elems + (q & 1) * 4;
+          const char4 q0 = as_type<char4>(wg8[q][s * 2 + 0]);
+          const char4 q1 = as_type<char4>(wg8[q][s * 2 + 1]);
+          ct_b[base + 0] = q0.x;
+          ct_b[base + 1] = q0.y;
+          ct_b[base + 2] = q0.z;
+          ct_b[base + 3] = q0.w;
+          ct_b[16 + base + 0] = q1.x;
+          ct_b[16 + base + 1] = q1.y;
+          ct_b[16 + base + 2] = q1.z;
+          ct_b[16 + base + 3] = q1.w;
+        }
+        STEEL_PRAGMA_UNROLL
+        for (int hf = 0; hf < 2; ++hf) {
+          STEEL_PRAGMA_UNROLL
+          for (int r = 0; r < 2; ++r) {
+            const uint2 pair = *reinterpret_cast<const device uint2*>(
+                qa + size_t(mt_row[hf][r]) * size_t(K) + size_t(g) * kQ8Group +
+                size_t(cx) * 16 + size_t(s) * 8);
+            const char4 q0 = as_type<char4>(pair.x);
+            const char4 q1 = as_type<char4>(pair.y);
+            ct_a[r * 4 + 0] = q0.x;
+            ct_a[r * 4 + 1] = q0.y;
+            ct_a[r * 4 + 2] = q0.z;
+            ct_a[r * 4 + 3] = q0.w;
+            ct_a[8 + r * 4 + 0] = q1.x;
+            ct_a[8 + r * 4 + 1] = q1.y;
+            ct_a[8 + r * 4 + 2] = q1.z;
+            ct_a[8 + r * 4 + 3] = q1.w;
+          }
+          if (s == 0) {
+            if (hf == 0) {
+              op_set.run(ct_a, ct_b, acc0);
+            } else {
+              op_set.run(ct_a, ct_b, acc1);
+            }
+          } else {
+            if (hf == 0) {
+              op.run(ct_a, ct_b, acc0);
+            } else {
+              op.run(ct_a, ct_b, acc1);
+            }
+          }
+        }
+      }
+
+      vec<T, 4> sv[2];
+      vec<T, 4> bv[2];
+      if (STAGED) {
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < 2; ++h) {
+          sv[h] = *reinterpret_cast<const threadgroup vec<T, 4>*>(
+              meta_s + g * kMetaCols + lr0 + h * lr_h);
+          bv[h] = *reinterpret_cast<const threadgroup vec<T, 4>*>(
+              meta_b + g * kMetaCols + lr0 + h * lr_h);
+        }
+      } else {
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < 2; ++h) {
+          const size_t n0 = size_t(n_run0 + h * frag_n);
+          STEEL_PRAGMA_UNROLL
+          for (int j = 0; j < 4; ++j) {
+            sv[h][j] = s_exp[(n0 + j) * size_t(groups) + size_t(g)];
+            bv[h][j] = b_exp[(n0 + j) * size_t(groups) + size_t(g)];
+          }
+        }
+      }
+
+      float s_g[TM][2];
+      float r_g[TM][2];
+      int ra_i[TM][2];
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < TM; ++i) {
+        STEEL_PRAGMA_UNROLL
+        for (int r = 0; r < 2; ++r) {
+          const size_t at = size_t(g) * size_t(n_tok) + size_t(mt_row[i][r]);
+          const int rraw = int(ra[at]);
+          ra_i[i][r] = rraw;
+          s_g[i][r] = ACT ? sa[at] : 1.0f;
+          r_g[i][r] = float(rraw) * s_g[i][r];
+        }
+      }
+
+      STEEL_PRAGMA_UNROLL
+      for (int e = 0; e < kQ8Dest; ++e) {
+        const int r = ((e & 7) >> 2);
+        const float swc = float(sv[e >> 3][e & 3]);
+        const float bwc = float(bv[e >> 3][e & 3]);
+        const float a0 = float(acc0[e] + (ra_i[0][r] << 7));
+        const float a1 = float(acc1[e] + (ra_i[1][r] << 7));
+        Cf[0][e] = metal::fma(
+            swc * s_g[0][r], a0, metal::fma(bwc, r_g[0][r], Cf[0][e]));
+        Cf[1][e] = metal::fma(
+            swc * s_g[1][r], a1, metal::fma(bwc, r_g[1][r], Cf[1][e]));
+      }
+    }
+  }
+
+  if constexpr (FUSED_QOUT == 1) {
+    // WN == 4, kPair == true -> 64 SwiGLU cols per TG = 1 exact GS64 group.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row_base < tile_rows) {
+      const int local_c0 = sg_n * kQ8FragM + int(coord.x);
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < TM; ++i) {
+        STEEL_PRAGMA_UNROLL
+        for (int e = 0; e < kQ8Elems; ++e) {
+          const int r = e >> 2;
+          const int ms = row_base + i * kQ8FragM + int(coord.y) + r * 8;
+          if (ms < tile_rows) {
+            const float sc = ACT ? 1.0f : sa[mt_row[i][r]];
+            const T g = static_cast<T>(sc * Cf[i][e]);
+            const T u = static_cast<T>(sc * Cf[i][e + kQ8Elems]);
+            meta_s[ms * 64 + local_c0 + (e & 3)] =
+                Multiply()(Multiply()(g, Sigmoid()(g)), u);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int ms = int(tl) >> 2;
+    const int gl = int(tl) & 3;
+    if (ms < tile_rows) {
+      const int m = row_start + ms;
+      const int g_col = int(tid.x);
+      const threadgroup T* src = meta_s + ms * 64 + gl * 16;
+      const float4 v0 =
+          float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(src + 0));
+      const float4 v1 =
+          float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(src + 4));
+      const float4 v2 =
+          float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(src + 8));
+      const float4 v3 =
+          float4(*reinterpret_cast<const threadgroup vec<T, 4>*>(src + 12));
+      const float4 m4 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+      float amax = max(max(m4.x, m4.y), max(m4.z, m4.w));
+      amax = max(amax, simd_shuffle_xor(amax, 1));
+      amax = max(amax, simd_shuffle_xor(amax, 2));
+      const float scale = amax / 127.0f;
+      const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      const char4 q0 = char4(int4(clamp(rint(v0 * inv), -127.0f, 127.0f)));
+      const char4 q1 = char4(int4(clamp(rint(v1 * inv), -127.0f, 127.0f)));
+      const char4 q2 = char4(int4(clamp(rint(v2 * inv), -127.0f, 127.0f)));
+      const char4 q3 = char4(int4(clamp(rint(v3 * inv), -127.0f, 127.0f)));
+      *reinterpret_cast<device uint4*>(
+          q_out + size_t(m) * size_t(half_n) + size_t(g_col) * 64 +
+          size_t(gl) * 16) = uint4(
+          as_type<uint32_t>(q0),
+          as_type<uint32_t>(q1),
+          as_type<uint32_t>(q2),
+          as_type<uint32_t>(q3));
+      int s = int(q0.x) + int(q0.y) + int(q0.z) + int(q0.w) + int(q1.x) +
+          int(q1.y) + int(q1.z) + int(q1.w) + int(q2.x) + int(q2.y) +
+          int(q2.z) + int(q2.w) + int(q3.x) + int(q3.y) + int(q3.z) +
+          int(q3.w);
+      s += simd_shuffle_xor(s, 1);
+      s += simd_shuffle_xor(s, 2);
+      if (gl == 0) {
+        const size_t at = size_t(g_col) * size_t(M_total) + size_t(m);
+        s_out[at] = scale;
+        r_out[at] = short(s);
+      }
+    }
+  } else {
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < TM; ++i) {
+      STEEL_PRAGMA_UNROLL
+      for (int e = 0; e < kQ8Dest; ++e) {
+        const int ee = e & 7;
+        const int r = ee >> 2;
+        const int ms = row_base + i * kQ8FragM + int(coord.y) + r * 8;
+        if (ms < tile_rows) {
+          const int n =
+              col_base + (e >> 3) * kQ8FragM + int(coord.x) + (ee & 3);
+          const int m = row_start + ms;
+          const float sc = ACT ? 1.0f : sa[mt_row[i][r]];
+          out[size_t(m) * size_t(N) + size_t(n)] = static_cast<T>(sc * Cf[i][e]);
+        }
+      }
+    }
+  }
+}
+"""
+
+_A8_Q8_ROUTED_SOURCE = """
+    constexpr int kMetaCols = 32 * WN;
+    constexpr int kMetaSize = (STAGED ? SG * kMetaCols : 1);
+    constexpr int kEpiSize = 32 * WM * 64;
+    constexpr int kS0 =
+        (FUSED_QOUT ? (kMetaSize > kEpiSize ? kMetaSize : kEpiSize) : kMetaSize);
+    threadgroup T meta_s[kS0];
+    threadgroup T meta_b[kMetaSize];
+    omlx_a8_q8_routed_nax<T, WM, WN, EPI, STAGED, SG, ACT, CONTIG_X, FUSED_QOUT>(
+        qa, sa, ra, w, scales, biases, rmap, tiles, tile_count[0],
+        params[0], params[1], params[2], params[3],
+        out, q_out, s_out, r_out, meta_s, meta_b,
+        threadgroup_position_in_grid,
+        simdgroup_index_in_threadgroup, thread_index_in_threadgroup);
+"""
+
+
+def _get_stage_a_nat_kernel():
+    """Build (once) the 1-launch natural-order Stage A kernel, or None."""
+    global _stage_a_nat_kernel, _stage_a_nat_failed
+    if _stage_a_nat_kernel is not None or _stage_a_nat_failed:
+        return _stage_a_nat_kernel
+    with _lock:
+        if _stage_a_nat_kernel is not None or _stage_a_nat_failed:
+            return _stage_a_nat_kernel
+        try:
+            _stage_a_nat_kernel = mx.fast.metal_kernel(
+                name="omlx_a8_stage_a_nat",
+                input_names=["x", "params"],
+                output_names=["qa", "sa", "ra"],
+                source=_STAGE_A_NAT_SOURCE,
+            )
+        except Exception:  # noqa: BLE001
+            _stage_a_nat_failed = True
+            logger.debug("1-launch Stage A kernel failed to build", exc_info=True)
+            return None
+        return _stage_a_nat_kernel
+
+
+def _get_q8_routed_kernel():
+    """Build (once) the fused Q8 routed NAX kernel (FK=32), or None."""
+    global _q8_routed_kernel, _q8_routed_failed
+    if _q8_routed_kernel is not None or _q8_routed_failed:
+        return _q8_routed_kernel
+    with _lock:
+        if _q8_routed_kernel is not None or _q8_routed_failed:
+            return _q8_routed_kernel
+        mlx_src = _nax._read_mlx_headers(
+            _nax._MLX_MM_HEADERS + _nax._MLX_OPS_HEADERS
+        )
+        if mlx_src is None:
+            _q8_routed_failed = True
+            return None
+        try:
+            _q8_routed_kernel = mx.fast.metal_kernel(
+                name="omlx_a8_q8_routed",
+                input_names=[
+                    "qa",
+                    "sa",
+                    "ra",
+                    "w",
+                    "scales",
+                    "biases",
+                    "rmap",
+                    "tiles",
+                    "tile_count",
+                    "params",
+                ],
+                output_names=["out", "q_out", "s_out", "r_out"],
+                header=mlx_src + _A8_Q8_ROUTED_HEADER,
+                source=_A8_Q8_ROUTED_SOURCE,
+            )
+        except Exception:  # noqa: BLE001
+            _q8_routed_failed = True
+            logger.debug("Q8 routed NAX kernel failed to build", exc_info=True)
+            return None
+        return _q8_routed_kernel
+
+
 def _stage_a(x, bits, act):
     from omlx.custom_kernels.quant_matmul import fast
 
-    stage = fast.oq_a8_stage_a_v8 if bits == 4 else fast.oq_a8_stage_a_natural
-    return stage(x, act)
+    if bits == 4:
+        return fast.oq_a8_stage_a_v8(x, act)
+    if (
+        x.ndim == 3
+        and x.shape[1] == 1
+        and x.dtype in (mx.bfloat16, mx.float16)
+        and int(x.shape[2]) % _GROUP == 0
+        and act in (_ACT_ROW, _ACT_G64)
+    ):
+        k_sa = _get_stage_a_nat_kernel()
+        if k_sa is not None:
+            M, K = int(x.shape[0]), int(x.shape[2])
+            ng = K // _GROUP
+            tg = 256 if act == _ACT_ROW else 128
+            sa_shape = (M,) if act == _ACT_ROW else (ng, M)
+            return k_sa(
+                inputs=[mx.contiguous(x), mx.array([M, K], dtype=mx.int32)],
+                template=[("T", x.dtype), ("ACT", act)],
+                grid=(tg, M, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[(M, 1, K), sa_shape, (ng, M)],
+                output_dtypes=[mx.int8, mx.float32, mx.int16],
+            )
+    return fast.oq_a8_stage_a_natural(x, act)
 
 
 def _staged(groups: int) -> bool:
     """Whether the tile metadata fits the staging buffers and the staging
     loads (four groups at a time) apply."""
     return groups % 4 == 0 and groups <= _STAGE_MAX_GROUPS
+
+
+def _staged_wn(groups: int, wn: int) -> bool:
+    return groups % 4 == 0 and groups <= (_STAGE_MAX_GROUPS * 2 // wn)
 
 
 def _launch(
@@ -1012,6 +1619,121 @@ def _launch(
     )[0]
 
 
+def _launch_q8_gate_up_fused_quant(
+    x, w, scales, biases, indices, row_map, *, bm
+):
+    """Fused Q8 Gate+Up + SwiGLU + GS64 Stage A (zero [M, half_n] T buffer).
+
+    Returns ``(qa_h, sa_h, ra_h, tiles, tile_count, bm, max_tiles)`` or None.
+    """
+    from omlx.custom_kernels.quant_matmul import fast
+
+    if not fast.oq_a8_available():
+        return None
+    kernel = _get_q8_routed_kernel()
+    scan = _nax._get_kernel("scan")
+    if kernel is None or scan is None:
+        return None
+
+    T, K = int(x.shape[0]), int(x.shape[2])
+    M = int(indices.shape[0])
+    E, N = int(w.shape[0]), int(w.shape[1])
+    half_n = N // 2
+    if half_n % _GROUP != 0 or N % 128 != 0:
+        return None
+
+    qa_x, sa_x, ra_x = _stage_a(x, 8, _ACT_ROW)
+    max_tiles = (M + bm - 1) // bm + min(E, M)
+    tiles, tile_count = scan(
+        inputs=[indices, mx.array([M, E, max_tiles], dtype=mx.int32)],
+        template=[("BM", bm), ("MAXE", _nax._MAX_EXPERTS)],
+        grid=(1024, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(max_tiles * 4,), (1,)],
+        output_dtypes=[mx.uint32, mx.uint32],
+    )
+
+    wm, wn = bm // 32, 4
+    groups = K // _GROUP
+    staged = _staged_wn(groups, wn)
+    stage_groups = groups if staged else 0
+    _, qa_h, sa_h, ra_h = kernel(
+        inputs=[
+            qa_x,
+            sa_x,
+            ra_x,
+            w,
+            scales,
+            biases,
+            row_map,
+            tiles,
+            tile_count,
+            mx.array([N, K, T, M], dtype=mx.int32),
+        ],
+        template=[
+            ("T", x.dtype),
+            ("WM", wm),
+            ("WN", wn),
+            ("EPI", 1),
+            ("STAGED", 1 if staged else 0),
+            ("SG", stage_groups),
+            ("ACT", _ACT_ROW),
+            ("CONTIG_X", 0),
+            ("FUSED_QOUT", 1),
+        ],
+        grid=((N // (32 * wn)) * 32, max_tiles * wn, wm),
+        threadgroup=(32, wn, wm),
+        output_shapes=[(1,), (M, 1, half_n), (half_n // _GROUP, M), (half_n // _GROUP, M)],
+        output_dtypes=[x.dtype, mx.int8, mx.float32, mx.int16],
+    )
+    return qa_h, sa_h, ra_h, tiles, tile_count, bm, max_tiles
+
+
+def _launch_q8_down_prequant(
+    qa_h, sa_h, ra_h, w, scales, biases, indices, tiles, tile_count, bm, max_tiles, dtype
+):
+    """Q8 Down projection consuming pre-quantized sorted rows directly."""
+    kernel = _get_q8_routed_kernel()
+    if kernel is None:
+        return None
+    M, K = int(qa_h.shape[0]), int(qa_h.shape[2])
+    N = int(w.shape[1])
+    groups = K // _GROUP
+    wn = 4 if (N % 128 == 0 and (_staged_wn(groups, 4) or not _staged_wn(groups, 2))) else 2
+    wm = bm // 32
+    staged = _staged_wn(groups, wn)
+    stage_groups = groups if staged else 0
+    return kernel(
+        inputs=[
+            qa_h,
+            sa_h,
+            ra_h,
+            w,
+            scales,
+            biases,
+            indices,
+            tiles,
+            tile_count,
+            mx.array([N, K, M, M], dtype=mx.int32),
+        ],
+        template=[
+            ("T", dtype),
+            ("WM", wm),
+            ("WN", wn),
+            ("EPI", 0),
+            ("STAGED", 1 if staged else 0),
+            ("SG", stage_groups),
+            ("ACT", _ACT_G64),
+            ("CONTIG_X", 1),
+            ("FUSED_QOUT", 0),
+        ],
+        grid=((N // (32 * wn)) * 32, max_tiles * wn, wm),
+        threadgroup=(32, wn, wm),
+        output_shapes=[(M, 1, N), (1,), (1,), (1,)],
+        output_dtypes=[dtype, mx.int8, mx.float32, mx.int16],
+    )[0]
+
+
 def sorted_gather_qmm_a8(
     x,
     w,
@@ -1032,6 +1754,7 @@ def sorted_gather_qmm_a8(
     swiglu_alpha=None,
     swiglu_beta=0.0,
     expert_scales=None,
+    _quant_out=None,
 ):
     """``activation(x[row_map]) @ w[indices].T`` with an INT8 activation.
 
@@ -1098,6 +1821,25 @@ def sorted_gather_qmm_a8(
             return None
     elif not _nax._checked(("a8", x.dtype, groups), _self_test):
         return None
+    if (
+        _quant_out is not None
+        and bits == 8
+        and swiglu
+        and up is None
+        and swiglu_limit is None
+        and route_weights is None
+        and not group_scales
+        and not oai
+        and init_value is None
+        and int(w.shape[1]) % 128 == 0
+    ):
+        bm = 64 if int(indices.shape[0]) >= _Q8_BM64_MIN_ROWS else _BM
+        res = _launch_q8_gate_up_fused_quant(
+            x, w, scales, biases, indices, row_map, bm=bm
+        )
+        if res is not None:
+            _quant_out.append(res)
+            return res[0]
     return _launch(
         x,
         w,
@@ -1582,6 +2324,94 @@ def tag_routed_a8_modules(model, min_tokens: int) -> int:
     return len(tagged)
 
 
+def _self_test_q8_pair(key: tuple):
+    """Canary verifying the fused Q8 Gate+Up->StageA + Q8 Down pair."""
+    _, dtype, groups_gu, groups_dn, bm = key
+    k_gu = groups_gu * _GROUP
+    k_dn = groups_dn * _GROUP
+    try:
+        experts = len(_CANARY_COUNTS)
+        n_dn = 128
+        keys = mx.random.split(mx.random.key(0xA88 + bm), 3)
+        x = (mx.random.normal((_CANARY_TOKENS, 1, k_gu), key=keys[0]) * 0.6).astype(
+            dtype
+        )
+        w_gu = (mx.random.normal((experts, 2 * k_dn, k_gu), key=keys[1]) * 0.05).astype(
+            dtype
+        )
+        w_dn = (mx.random.normal((experts, n_dn, k_dn), key=keys[2]) * 0.05).astype(
+            dtype
+        )
+        gu_q = mx.quantize(w_gu, group_size=_GROUP, bits=8)
+        dn_q = mx.quantize(w_dn, group_size=_GROUP, bits=8)
+        idx = mx.array(
+            [e for e, c in enumerate(_CANARY_COUNTS) for _ in range(c)],
+            dtype=mx.uint32,
+        )
+        rows = int(idx.shape[0])
+        rmap = ((mx.arange(rows, dtype=mx.uint32) * 7 + 3) % _CANARY_TOKENS).astype(
+            mx.uint32
+        )
+        packed = _launch_q8_gate_up_fused_quant(
+            x, *gu_q, idx, rmap, bm=bm
+        )
+        if packed is None:
+            return False
+        qa_h, sa_h, ra_h, tiles, tc, bm_used, max_tiles = packed
+        out = _launch_q8_down_prequant(
+            qa_h, sa_h, ra_h, *dn_q, idx, tiles, tc, bm_used, max_tiles, dtype
+        )
+        if out is None:
+            return False
+        gu_ref = mx.gather_qmm(
+            x[rmap], *gu_q, rhs_indices=idx, transpose=True,
+            group_size=_GROUP, bits=8, sorted_indices=True,
+        )
+        g, u = mx.split(gu_ref, 2, axis=-1)
+        h_ref = _nax.reference_activation(u, g)
+        ref = mx.gather_qmm(
+            h_ref, *dn_q, rhs_indices=idx, transpose=True,
+            group_size=_GROUP, bits=8, sorted_indices=True,
+        ).astype(mx.float32)
+        err = mx.abs(out.astype(mx.float32) - ref).max().item()
+        scale = mx.abs(ref).max().item()
+        ok = err <= _CANARY_TOLERANCE * scale
+    except Exception as e:  # noqa: BLE001
+        if "transformation" in str(e):
+            return None
+        logger.warning("routed A8 Q8 pair self-test raised for %s: %s", key[1:], e)
+        return False
+    if not ok:
+        logger.warning(
+            "routed A8 Q8 pair disabled for %s: canary max error %.3g (ref %.3g)",
+            key[1:],
+            err,
+            scale,
+        )
+    return ok
+
+
+def _down_q8_eligible(switch_mlp, dtype, half_n: int, experts: int) -> bool:
+    gate_up = switch_mlp.get("gate_up_proj")
+    down = switch_mlp.get("down_proj")
+    if gate_up is None or down is None:
+        return False
+    if gate_up.bits != 8 or down.bits != 8 or down.group_size != _GROUP or down.mode != "affine":
+        return False
+    if half_n % _GROUP != 0 or half_n < _GROUP:
+        return False
+    if any(down.get(k) is None for k in ("weight", "scales", "biases")):
+        return False
+    w, s, b = down["weight"], down["scales"], down["biases"]
+    if w.ndim != 3 or w.dtype != mx.uint32 or s.dtype != dtype or b.dtype != dtype:
+        return False
+    if int(w.shape[0]) != experts or int(w.shape[1]) == 0 or int(w.shape[1]) % _BN != 0:
+        return False
+    if int(w.shape[2]) * 32 != half_n * 8:
+        return False
+    return s.shape == b.shape and s.shape == (experts, int(w.shape[1]), half_n // _GROUP)
+
+
 def _eligible(switch_mlp, activation) -> bool:
     if not _is_fused_routed_glu(switch_mlp) or isinstance(switch_mlp, OffloadSwitchGLU):
         return False
@@ -1623,9 +2453,20 @@ def try_routed_a8(switch_mlp, token_rows, idx, seq_len=None):
         if not _eligible(switch_mlp, switch_mlp.activation):
             return None
         gate_up = switch_mlp.get("gate_up_proj")
+        w_gu = gate_up["weight"]
+        half_n = int(w_gu.shape[1]) // 2
+        bm_pair = 64 if int(idx.shape[0]) >= _Q8_BM64_MIN_ROWS else _BM
+        use_q8_pair = (
+            _down_q8_eligible(switch_mlp, x_tok.dtype, half_n, int(w_gu.shape[0]))
+            and _nax._checked(
+                ("a8_q8_pair", x_tok.dtype, int(x_tok.shape[2]) // _GROUP, half_n // _GROUP, bm_pair),
+                _self_test_q8_pair,
+            )
+        )
+        q_state = [] if use_q8_pair else None
         h = sorted_gather_qmm_a8(
             x_tok,
-            gate_up["weight"],
+            w_gu,
             gate_up["scales"],
             gate_up["biases"],
             idx,
@@ -1633,8 +2474,30 @@ def try_routed_a8(switch_mlp, token_rows, idx, seq_len=None):
             group_size=_GROUP,
             bits=gate_up.bits,
             swiglu=True,
+            _quant_out=q_state,
         )
         if h is None:
+            return None
+        if q_state:
+            down = switch_mlp.get("down_proj")
+            qa_h, sa_h, ra_h, tiles, tc, bm_used, max_tiles = q_state[0]
+            out = _launch_q8_down_prequant(
+                qa_h,
+                sa_h,
+                ra_h,
+                down["weight"],
+                down["scales"],
+                down["biases"],
+                idx,
+                tiles,
+                tc,
+                bm_used,
+                max_tiles,
+                x_tok.dtype,
+            )
+            if out is not None:
+                return out
+            # Fused gate_up returned quantized qa_h; fall back cleanly if down declined.
             return None
         return switch_mlp.down_proj(h, idx, sorted_indices=True)
     except Exception as exc:  # noqa: BLE001
