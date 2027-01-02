@@ -1688,11 +1688,13 @@ def extract_harmony_messages(
                     else:
                         # Not truncated - use parsed dict/list
                         parsed_content = parsed_json
-                else:
+                elif isinstance(tool_content, str):
                     # Not JSON - truncate raw text, keep as string
                     parsed_content = truncate_tool_result(
                         tool_content, max_tool_result_tokens, tokenizer
                     )
+                else:
+                    parsed_content = tool_content
             else:
                 # No truncation configured - just parse JSON if possible
                 parsed_content = _try_parse_json(tool_content)
